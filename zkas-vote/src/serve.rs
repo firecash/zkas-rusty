@@ -1,0 +1,382 @@
+//! `zkas-vote serve`: a small HTTP service for the polls an operator lists.
+//!
+//! - It keeps a running **tally** of every listed poll, recomputable by anyone with
+//!   `zkas-vote tally`: this service is a convenience, not an authority.
+//! - Optionally it is a **relay**: it accepts a finished ballot and posts it to the ballot box
+//!   from its own funded wallet, so a voter needs no second signature and no fee note of their
+//!   own on the carrier. A ballot is complete and self-authenticating, so the relay cannot change
+//!   a vote; it can only decline to post one, and then any other wallet can.
+//!
+//! Polls are listed by placing `<name>.poll` files (the poll definition as hex) in the polls
+//! directory. Each is checked against the node before it is served. A poll's spent set is read
+//! from `<poll id>.spent` in the same directory when that file is the set the poll names (so the
+//! service can run on a node that does not serve the chain from genesis), else rebuilt and
+//! written there.
+//!
+//!   GET  /health
+//!   GET  /polls                 every listed poll with its running count
+//!   GET  /polls/:id             one poll, with every ballot seen
+//!   POST /polls/:id/ballot      {"ballot_hex": "..."} -> {"txid": "..."}   (relay)
+
+use std::collections::{BTreeMap, HashMap};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::{
+    Json, Router,
+    extract::{Path, State},
+    http::StatusCode,
+    routing::{get, post},
+};
+use kaspa_shielded_core::vote::{BoxMessage, Offered, Poll, check_ballot};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use tokio::sync::{Mutex, RwLock};
+
+use crate::{Node, PayingWallet, SpentSet, TallyRun, hex, unhex};
+
+/// Blue-score units below the sink the running tally stays, so a shallow reorganization never
+/// has to be undone.
+const SETTLE: u64 = 30;
+/// How long a relayed ballot's notes stay reserved while its carrier is not yet counted.
+const RELAY_RESERVE: Duration = Duration::from_secs(1800);
+
+pub struct ServeConfig {
+    pub listen: std::net::SocketAddr,
+    pub polls_dir: PathBuf,
+    /// Seconds between passes over the chain.
+    pub tick: Duration,
+    /// Seed of the wallet that pays for relayed ballots; `None` = no relay.
+    pub relay_seed: Option<[u8; 32]>,
+    /// Smallest ballot weight the relay pays for, in sompi.
+    pub relay_min_weight: u64,
+    /// Most ballots the relay pays for per poll.
+    pub relay_max_per_poll: u64,
+}
+
+struct Listed {
+    poll: Poll,
+    /// `None` until the snapshot's spent set is rebuilt (minutes on mainnet, then cached).
+    spent: Option<Arc<SpentSet>>,
+    run: TallyRun,
+    is_final: bool,
+    /// Last problem seen for this poll, shown to clients.
+    problem: Option<String>,
+    /// Nullifiers of ballots this relay posted that the tally has not counted yet, and when. A
+    /// reservation lapses after [`RELAY_RESERVE`]: if the carrier was never mined, the voter can
+    /// hand the ballot in again.
+    relayed: HashMap<[u8; 32], std::time::Instant>,
+    relayed_count: u64,
+}
+
+struct App {
+    node: Node,
+    cfg: ServeConfig,
+    polls: RwLock<BTreeMap<String, Listed>>,
+    relay: Option<Mutex<PayingWallet>>,
+    tip_daa: std::sync::atomic::AtomicU64,
+}
+
+type ApiError = (StatusCode, Json<Value>);
+
+fn api_err(code: StatusCode, msg: impl Into<String>) -> ApiError {
+    (code, Json(json!({ "error": msg.into() })))
+}
+
+fn poll_json(poll: &Poll) -> Value {
+    json!({
+        "id": hex(&poll.id()),
+        "title": poll.title,
+        "choices": poll.choices,
+        "text_hash": hex(&poll.text_hash),
+        "snapshot_block": hex(&poll.snapshot_block),
+        "snapshot_daa": poll.snapshot_daa,
+        "snapshot_leaves": poll.snapshot_leaves,
+        "snapshot_root": hex(&poll.snapshot_root),
+        "snapshot_nullifiers": poll.snapshot_nullifiers,
+        "snapshot_spent_hash": hex(&poll.snapshot_spent_hash),
+        "open_daa": poll.open_daa,
+        "close_daa": poll.close_daa,
+        "min_weight_sompi": poll.min_weight.to_string(),
+        "poll_hex": hex(&poll.to_bytes()),
+    })
+}
+
+fn listed_json(l: &Listed, tip_daa: u64, relay: bool, with_ballots: bool) -> Value {
+    let counted = l.run.ballots.iter().filter(|b| matches!(b.outcome, Offered::Counted { .. })).count();
+    let mut v = poll_json(&l.poll);
+    let o = v.as_object_mut().expect("an object");
+    o.insert("tip_daa".into(), json!(tip_daa));
+    o.insert("ready".into(), json!(l.spent.is_some()));
+    o.insert("open".into(), json!(l.poll.is_open_at(tip_daa)));
+    o.insert("closed".into(), json!(l.run.closed));
+    o.insert("final".into(), json!(l.is_final));
+    o.insert("counted_to_daa".into(), json!(l.run.counted_to_daa));
+    // Sompi totals as strings: a JavaScript number loses precision above 2^53.
+    o.insert("totals_sompi".into(), json!(l.run.tally.totals().iter().map(|t| t.to_string()).collect::<Vec<_>>()));
+    o.insert("ballots_counted".into(), json!(counted));
+    o.insert("ballots_rejected".into(), json!(l.run.ballots.len() - counted));
+    o.insert("unreadable_carriers".into(), json!(l.run.unreadable));
+    o.insert("relay".into(), json!(relay && l.spent.is_some() && l.poll.is_open_at(tip_daa)));
+    if let Some(p) = &l.problem {
+        o.insert("problem".into(), json!(p));
+    }
+    if with_ballots {
+        let ballots: Vec<Value> = l
+            .run
+            .ballots
+            .iter()
+            .map(|b| match b.outcome {
+                Offered::Counted { choice, weight } => {
+                    json!({ "txid": hex(&b.txid), "accepted_daa": b.accepted_daa, "counted": true, "choice": choice, "weight_sompi": weight.to_string() })
+                }
+                Offered::Rejected(e) => json!({ "txid": hex(&b.txid), "accepted_daa": b.accepted_daa, "counted": false, "reason": e.to_string() }),
+                Offered::Ignored => Value::Null,
+            })
+            .collect();
+        o.insert("ballots".into(), json!(ballots));
+    }
+    v
+}
+
+async fn health(State(app): State<Arc<App>>) -> Json<Value> {
+    let relay = match &app.relay {
+        Some(w) => {
+            let (notes, value) = w.lock().await.free_notes();
+            json!({ "free_notes": notes, "free_sompi": value.to_string() })
+        }
+        None => Value::Null,
+    };
+    Json(json!({ "ok": true, "tip_daa": app.tip_daa.load(std::sync::atomic::Ordering::Relaxed), "polls": app.polls.read().await.len(), "relay": relay }))
+}
+
+async fn polls(State(app): State<Arc<App>>) -> Json<Value> {
+    let tip = app.tip_daa.load(std::sync::atomic::Ordering::Relaxed);
+    let map = app.polls.read().await;
+    Json(json!(map.values().map(|l| listed_json(l, tip, app.relay.is_some(), false)).collect::<Vec<_>>()))
+}
+
+async fn poll(State(app): State<Arc<App>>, Path(id): Path<String>) -> Result<Json<Value>, ApiError> {
+    let tip = app.tip_daa.load(std::sync::atomic::Ordering::Relaxed);
+    let map = app.polls.read().await;
+    let l = map.get(&id.to_ascii_lowercase()).ok_or_else(|| api_err(StatusCode::NOT_FOUND, "no such poll"))?;
+    Ok(Json(listed_json(l, tip, app.relay.is_some(), true)))
+}
+
+#[derive(Deserialize)]
+struct RelayReq {
+    ballot_hex: String,
+}
+
+/// Post a finished ballot from the relay wallet. Every check that makes the tally reject a
+/// ballot is made first, so the relay only pays for ballots that will count.
+async fn relay_ballot(State(app): State<Arc<App>>, Path(id): Path<String>, Json(req): Json<RelayReq>) -> Result<Json<Value>, ApiError> {
+    let id = id.to_ascii_lowercase();
+    let wallet = app.relay.as_ref().ok_or_else(|| api_err(StatusCode::NOT_FOUND, "this service does not relay ballots; post yours with any wallet"))?;
+    let body = unhex(&req.ballot_hex).ok_or_else(|| api_err(StatusCode::BAD_REQUEST, "ballot_hex is not hex"))?;
+    let tip = app.node.tip_daa().await.map_err(|e| api_err(StatusCode::BAD_GATEWAY, e))?;
+
+    let (poll, spent) = {
+        let map = app.polls.read().await;
+        let l = map.get(&id).ok_or_else(|| api_err(StatusCode::NOT_FOUND, "no such poll"))?;
+        let spent = l.spent.clone().ok_or_else(|| api_err(StatusCode::SERVICE_UNAVAILABLE, "this poll's snapshot is still being prepared; retry later"))?;
+        (l.poll.clone(), spent)
+    };
+    // The carrier must be ACCEPTED inside the window, some blocks from now.
+    if !poll.is_open_at(tip) || !poll.is_open_at(tip.saturating_add(SETTLE)) {
+        return Err(api_err(StatusCode::CONFLICT, "the poll is not open"));
+    }
+    let checked = {
+        let (poll, body) = (poll.clone(), body.clone());
+        tokio::task::spawn_blocking(move || check_ballot(&poll, &body))
+            .await
+            .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, format!("check task failed: {e}")))?
+            .map_err(|e| api_err(StatusCode::BAD_REQUEST, e.to_string()))?
+    };
+    if checked.weight < app.cfg.relay_min_weight {
+        return Err(api_err(
+            StatusCode::FORBIDDEN,
+            format!("this relay posts ballots of at least {} sompi; post yours with any wallet", app.cfg.relay_min_weight),
+        ));
+    }
+    if checked.nullifiers.iter().any(|n| spent.contains(n)) {
+        return Err(api_err(StatusCode::CONFLICT, "a note of this ballot was already spent at the snapshot"));
+    }
+    // One relay at a time: the wallet lock also orders the duplicate check below.
+    let mut wallet = wallet.lock().await;
+    {
+        let mut map = app.polls.write().await;
+        let l = map.get_mut(&id).ok_or_else(|| api_err(StatusCode::NOT_FOUND, "no such poll"))?;
+        l.relayed.retain(|_, at| at.elapsed() < RELAY_RESERVE);
+        if checked.nullifiers.iter().any(|n| l.run.tally.has_voted(n) || l.relayed.contains_key(n)) {
+            return Err(api_err(StatusCode::CONFLICT, "a note of this ballot has already voted"));
+        }
+        if l.relayed_count >= app.cfg.relay_max_per_poll {
+            return Err(api_err(StatusCode::FORBIDDEN, "this relay's budget for the poll is used up; post yours with any wallet"));
+        }
+        // Reserve before posting, so a second request with the same notes is refused meanwhile.
+        l.relayed.extend(checked.nullifiers.iter().map(|n| (*n, std::time::Instant::now())));
+        l.relayed_count += 1;
+    }
+    let posted = async {
+        app.node.advance_wallet(&mut wallet).await?;
+        app.node.post_one(&mut wallet, &BoxMessage::ballot(&poll.id(), body)).await
+    }
+    .await;
+    match posted {
+        Ok(txid) => {
+            log::info!("relayed a ballot of {} sompi for poll {} in {}", checked.weight, &id[..16], hex(&txid));
+            Ok(Json(json!({ "txid": hex(&txid), "weight_sompi": checked.weight.to_string(), "choice": checked.choice })))
+        }
+        Err(e) => {
+            let mut map = app.polls.write().await;
+            if let Some(l) = map.get_mut(&id) {
+                for n in &checked.nullifiers {
+                    l.relayed.remove(n);
+                }
+                l.relayed_count -= 1;
+            }
+            log::warn!("relay failed for poll {}: {e}", &id[..16]);
+            Err(api_err(StatusCode::BAD_GATEWAY, format!("the ballot was not posted: {e}")))
+        }
+    }
+}
+
+/// List any new `*.poll` file. A file that does not decode, is for another network or does not
+/// match the chain is logged and skipped.
+async fn load_polls(app: &App) {
+    let Ok(dir) = std::fs::read_dir(&app.cfg.polls_dir) else { return };
+    for entry in dir.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("poll") {
+            continue;
+        }
+        let Some(poll) = std::fs::read_to_string(&path).ok().and_then(|t| unhex(&t)).and_then(|b| Poll::from_bytes(&b).ok()) else {
+            log::warn!("{}: not a poll definition", path.display());
+            continue;
+        };
+        let id = hex(&poll.id());
+        if app.polls.read().await.contains_key(&id) {
+            continue;
+        }
+        match app.node.check_poll(&poll).await {
+            Err(e) => {
+                log::warn!("{}: {e}", path.display());
+                continue;
+            }
+            Ok(false) => log::warn!("{}: this node no longer keeps the snapshot block's tree; the poll's facts are taken as listed", path.display()),
+            Ok(true) => {}
+        }
+        log::info!("listing poll {id}: {}", poll.title);
+        let listed = Listed { run: TallyRun::new(poll.clone()), poll, spent: None, is_final: false, problem: None, relayed: HashMap::new(), relayed_count: 0 };
+        app.polls.write().await.insert(id, listed);
+    }
+}
+
+/// The spent set of a poll's snapshot: from its cache file, else rebuilt and cached.
+async fn spent_set(app: &App, poll: &Poll) -> Result<SpentSet, String> {
+    let path = app.cfg.polls_dir.join(format!("{}.spent", hex(&poll.id())));
+    if let Some(s) = std::fs::read(&path).ok().and_then(|b| SpentSet::from_file_bytes(&b, poll)) {
+        return Ok(s);
+    }
+    log::info!("rebuilding the spent set at the snapshot of poll {}...", hex(&poll.id()));
+    let s = app.node.spent_at_snapshot(poll, |at, to| log::info!("  daa {at} of {to}")).await?;
+    if let Err(e) = std::fs::write(&path, s.to_file_bytes()) {
+        log::warn!("cannot cache {}: {e}", path.display());
+    }
+    Ok(s)
+}
+
+/// One pass: list new polls, prepare snapshots, count further.
+async fn pass(app: &App) {
+    if let Ok(tip) = app.node.tip_daa().await {
+        app.tip_daa.store(tip, std::sync::atomic::Ordering::Relaxed);
+    }
+    // Keep the relay wallet current between ballots, so /health shows what it can pay for and
+    // a relay request has little left to scan. Skipped while a ballot is being posted.
+    if let Some(Ok(mut wallet)) = app.relay.as_ref().map(|w| w.try_lock()) {
+        if let Err(e) = app.node.advance_wallet(&mut wallet).await {
+            log::warn!("relay wallet: {e}");
+        }
+    }
+    load_polls(app).await;
+    let ids: Vec<String> = app.polls.read().await.keys().cloned().collect();
+    for id in ids {
+        // Work on copies, so readers are never held up by a chain walk.
+        let Some((poll, spent, mut run, was_final)) =
+            app.polls.read().await.get(&id).map(|l| (l.poll.clone(), l.spent.clone(), l.run.clone(), l.is_final))
+        else {
+            continue;
+        };
+        if was_final {
+            continue;
+        }
+        let spent = match spent {
+            Some(s) => s,
+            None => match spent_set(app, &poll).await {
+                Ok(s) => Arc::new(s),
+                Err(e) => {
+                    if let Some(l) = app.polls.write().await.get_mut(&id) {
+                        l.problem = Some(e);
+                    }
+                    continue;
+                }
+            },
+        };
+        let outcome = app.node.advance_tally(&mut run, &spent, SETTLE).await;
+        let is_final = run.closed && app.node.is_final(&poll).await.unwrap_or(false);
+        let mut map = app.polls.write().await;
+        let Some(l) = map.get_mut(&id) else { continue };
+        l.spent = Some(spent);
+        match outcome {
+            Ok(()) => {
+                // Ballots the tally has now seen no longer need the relay's own reservation.
+                l.relayed.retain(|n, _| !run.tally.has_voted(n));
+                l.run = run;
+                l.is_final = is_final;
+                l.problem = None;
+            }
+            Err(e) => {
+                // Includes a reorganization below the settle depth: count again from the start.
+                log::warn!("poll {}: {e}; counting again from the start", &id[..16]);
+                l.run = TallyRun::new(poll);
+                l.problem = Some(e);
+            }
+        }
+    }
+}
+
+pub async fn serve(node: Node, cfg: ServeConfig) -> Result<(), String> {
+    let relay = match cfg.relay_seed {
+        Some(seed) => {
+            log::info!("replaying the relay wallet...");
+            let w = node.paying_wallet(seed).await?;
+            let (notes, value) = w.free_notes();
+            log::info!("relay wallet: {notes} matured note(s), {value} sompi; address (raw hex) {}", hex(&w.address()));
+            Some(Mutex::new(w))
+        }
+        None => None,
+    };
+    let listen = cfg.listen;
+    let tick = cfg.tick;
+    let app = Arc::new(App { node, cfg, polls: RwLock::new(BTreeMap::new()), relay, tip_daa: 0.into() });
+    let background = app.clone();
+    tokio::spawn(async move {
+        loop {
+            pass(&background).await;
+            tokio::time::sleep(tick).await;
+        }
+    });
+    let router = Router::new()
+        .route("/health", get(health))
+        .route("/polls", get(polls))
+        .route("/polls/:id", get(poll))
+        .route("/polls/:id/ballot", post(relay_ballot))
+        // A four-note ballot is 31 KB of hex; nothing larger is a ballot.
+        .layer(axum::extract::DefaultBodyLimit::max(64 * 1024))
+        .with_state(app);
+    let listener = tokio::net::TcpListener::bind(listen).await.map_err(|e| format!("cannot listen on {listen}: {e}"))?;
+    log::info!("zkas-vote serving on {listen}");
+    axum::serve(listener, router).await.map_err(|e| format!("server stopped: {e}"))
+}

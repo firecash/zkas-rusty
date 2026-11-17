@@ -10224,6 +10224,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "zkas-vote"
+version = "2.0.1"
+dependencies = [
+ "axum 0.7.9",
+ "clap",
+ "kaspa-consensus-core",
+ "kaspa-core",
+ "kaspa-grpc-client",
+ "kaspa-rpc-core",
+ "kaspa-shielded-core",
+ "kaspa-shielded-wallet",
+ "log",
+ "serde",
+ "serde_json",
+ "tokio",
+ "zkas-wallet-engine",
+]
+
+[[package]]
 name = "zkas-wallet-engine"
 version = "2.0.1"
 dependencies = [

@@ -1,0 +1,39 @@
+[package]
+name = "zkas-vote"
+description = "ZKas coin-holder voting against a node: poll snapshots, ballots from a wallet seed, posting to the ballot box, and the tally any node operator can recompute"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "zkas-vote"
+path = "src/bin/zkas-vote.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+# Network parameters (genesis hash, activations, finality) and the transaction shape.
+kaspa-consensus-core.workspace = true
+kaspa-core.workspace = true
+# gRPC transport to a running kaspad (ZKas) node.
+kaspa-grpc-client.workspace = true
+kaspa-rpc-core.workspace = true
+# Polls, ballots, the ballot box and the tally (`vote`), plus the wallet database and the
+# Halo 2 builders (circuit feature).
+kaspa-shielded-core = { workspace = true, features = ["circuit"] }
+# Canonical shielded transaction shape and its sighash context.
+kaspa-shielded-wallet.workspace = true
+# Relay-fee formula shared with every wallet.
+zkas-wallet-engine.workspace = true
+
+# `zkas-vote serve`: the running tally and the ballot relay over HTTP.
+axum = "0.7"
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+
+clap.workspace = true
+log.workspace = true
+tokio = { workspace = true, features = ["rt", "macros", "rt-multi-thread", "time", "sync", "net"] }

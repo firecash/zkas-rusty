@@ -1,0 +1,886 @@
+//! Coin-holder voting against a running node.
+//!
+//! The protocol (polls, ballots, the ballot box, the counting rules) is
+//! [`kaspa_shielded_core::vote`] and needs no node. This crate is the part that talks to one:
+//!
+//! - the **snapshot facts** a poll is defined with, and their check against the node;
+//! - a **snapshot view** of a wallet: its notes as they stood at the snapshot block, whatever it
+//!   has spent since, each with a witness that leads to the snapshot root;
+//! - **posting** a ballot (or a poll definition) to the ballot box with an ordinary payment;
+//! - the **tally**: every carrier accepted in the poll's window, in chain order.
+//!
+//! Nothing here needs a consensus change. A ballot is never submitted as a transaction; only the
+//! carrier that publishes it is.
+
+use std::collections::HashSet;
+
+use kaspa_consensus_core::config::params::Params;
+use kaspa_consensus_core::tx::{TX_VERSION_SHIELDED, Transaction};
+use kaspa_grpc_client::GrpcClient;
+use kaspa_rpc_core::{
+    GetShieldedTreeStateRequest, GetShieldedTreeStateResponse, RpcHash, RpcShieldedChainBlock, RpcTransaction, api::rpc::RpcApi,
+    notify::mode::NotificationMode,
+};
+use kaspa_shielded_core::bundle::ShieldedBundle;
+use kaspa_shielded_core::coinbase::{CoinbaseNoteDesc, derive_coinbase_note_desc};
+use kaspa_shielded_core::tree::{FrontierState, GlobalTree, NoteCommitmentTree};
+use kaspa_shielded_core::vote::{
+    BoxKind, BoxMessage, CarrierError, MAX_BALLOT_NOTES, Offered, Poll, Tally, build_ballot, compact_box_hits, spent_set_hash,
+};
+use kaspa_shielded_core::wallet::CompactActionRecord;
+use kaspa_shielded_core::wallet::build::{SendShape, build_wallet_payment_multi_anchored_with};
+use kaspa_shielded_core::walletdb::WalletDb;
+use kaspa_shielded_core::{MerklePath, Note};
+use kaspa_shielded_wallet::{payment_tx, payment_tx_context};
+use zkas_wallet_engine::payment::min_relay_fee_for_actions;
+
+pub mod serve;
+
+/// Raw Orchard address length: what a shielded coinbase output carries in its script.
+const ORCHARD_SCRIPT_LEN: usize = 43;
+/// Chain blocks per `GetShieldedBlocks` page.
+const PAGE: u64 = 1000;
+/// Blue-score units held back, beyond the consensus anchor depth, when choosing the anchor of a
+/// carrier payment, so the anchor is still deep enough when the transaction is mined.
+const ANCHOR_SLACK: u64 = 30;
+/// How long a note stays set aside after a carrier spent it without the spend being seen on
+/// chain. Past the anchor age bound a carrier can no longer be mined, so the note is free again.
+const HOLD: std::time::Duration = std::time::Duration::from_secs(8 * 3600);
+
+/// The note tree and spent set after one selected-chain block, as the node reports them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Snapshot {
+    pub block: [u8; 32],
+    pub daa: u64,
+    pub leaves: u64,
+    pub root: [u8; 32],
+    /// `None` when the node keeps no count for that block (validated by an older build).
+    pub nullifiers: Option<u64>,
+}
+
+fn snapshot_of(ts: &GetShieldedTreeStateResponse) -> Result<Snapshot, String> {
+    let fs = FrontierState {
+        size: ts.size,
+        leaf: (ts.size > 0).then(|| ts.leaf.as_bytes()),
+        ommers: ts.ommers.iter().map(|h| h.as_bytes()).collect(),
+    };
+    let tree = GlobalTree::from_state(&fs).map_err(|e| format!("the node served an inconsistent tree frontier: {e:?}"))?;
+    Ok(Snapshot {
+        block: ts.block_hash.as_bytes(),
+        daa: ts.daa_score,
+        leaves: ts.size,
+        root: tree.anchor().to_bytes(),
+        nullifiers: ts.nullifier_count,
+    })
+}
+
+/// A sorted set of nullifiers: the chain's spent set after a poll's snapshot block.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SpentSet(Vec<[u8; 32]>);
+
+impl SpentSet {
+    pub fn from_unsorted(mut v: Vec<[u8; 32]>) -> Self {
+        v.sort_unstable();
+        v.dedup();
+        SpentSet(v)
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn contains(&self, nullifier: &[u8; 32]) -> bool {
+        self.0.binary_search(nullifier).is_ok()
+    }
+
+    /// The hash a poll carries of its snapshot's spent set (`vote::spent_set_hash`).
+    pub fn hash(&self) -> [u8; 32] {
+        spent_set_hash(&self.0)
+    }
+
+    /// Whether this is the spent set the poll names: the same count and the same hash.
+    pub fn matches(&self, poll: &Poll) -> bool {
+        self.0.len() as u64 == poll.snapshot_nullifiers && self.hash() == poll.snapshot_spent_hash
+    }
+
+    /// File form: the sorted nullifiers, 32 bytes each.
+    pub fn to_file_bytes(&self) -> Vec<u8> {
+        self.0.concat()
+    }
+
+    /// Read a file written by [`Self::to_file_bytes`], from any source. `None` unless it is
+    /// sorted, distinct and exactly the set `poll` names, so a copy of the set is never a
+    /// different answer than the replay, only a shortcut for it.
+    pub fn from_file_bytes(bytes: &[u8], poll: &Poll) -> Option<Self> {
+        if bytes.len() % 32 != 0 {
+            return None;
+        }
+        let v: Vec<[u8; 32]> = bytes.chunks_exact(32).map(|c| c.try_into().expect("32 bytes")).collect();
+        let set = SpentSet(v);
+        (set.0.windows(2).all(|w| w[0] < w[1]) && set.matches(poll)).then_some(set)
+    }
+}
+
+/// One ballot the tally looked at.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BallotRecord {
+    pub txid: [u8; 32],
+    /// DAA score of the chain block that accepted the carrier.
+    pub accepted_daa: u64,
+    pub outcome: Offered,
+}
+
+/// The result of counting a poll up to some point of the chain.
+#[derive(Clone, Debug)]
+pub struct TallyReport {
+    /// Weight per choice, in the poll's order.
+    pub totals: Vec<u64>,
+    pub ballots: Vec<BallotRecord>,
+    /// Carriers addressed to the ballot box in the window whose chunks do not form a message.
+    pub unreadable: u64,
+    /// DAA score of the last chain block counted.
+    pub counted_to_daa: u64,
+    /// The chain has passed the poll's closing score.
+    pub closed: bool,
+    /// The closing score is deeper than the finality depth: the result can no longer change.
+    pub is_final: bool,
+    /// This node checked the poll's snapshot against its own chain ([`Node::check_poll`]).
+    pub facts_checked: bool,
+}
+
+/// A poll's count in progress: feed it to [`Node::advance_tally`] as the chain grows.
+#[derive(Clone, Debug)]
+pub struct TallyRun {
+    pub tally: Tally,
+    /// The last chain block counted.
+    pub cursor: Option<[u8; 32]>,
+    pub counted_to_daa: u64,
+    pub ballots: Vec<BallotRecord>,
+    pub unreadable: u64,
+    /// The chain has passed the poll's closing score; nothing more will be counted.
+    pub closed: bool,
+}
+
+impl TallyRun {
+    pub fn new(poll: Poll) -> Self {
+        TallyRun { tally: Tally::new(poll), cursor: None, counted_to_daa: 0, ballots: Vec::new(), unreadable: 0, closed: false }
+    }
+}
+
+struct BoxBlocks {
+    hits: Vec<RpcShieldedChainBlock>,
+    last: Option<(RpcHash, u64)>,
+    passed: bool,
+}
+
+/// A wallet that pays for carriers: its notes up to the newest block a payment may anchor at.
+pub struct PayingWallet {
+    seed: [u8; 32],
+    db: WalletDb,
+    /// The last chain block ingested: the anchor block of the next payment.
+    cursor: RpcHash,
+    /// Notes spent by a carrier this process submitted, and when. A note leaves the wallet once
+    /// its carrier is mined and scanned; one whose carrier never was is freed after [`HOLD`].
+    held: Vec<(u64, std::time::Instant)>,
+    /// Nullifiers spent in the chain blocks above `cursor`, which the wallet's tree does not
+    /// hold yet: a note of this wallet among them is already spent (by an earlier run, or by
+    /// another program using the same seed).
+    recent_spent: HashSet<[u8; 32]>,
+}
+
+impl PayingWallet {
+    /// The wallet's receive address (raw), to fund it.
+    pub fn address(&self) -> [u8; 43] {
+        self.db.my_address_bytes()
+    }
+
+    /// Matured notes not yet used by a carrier, and their total value.
+    pub fn free_notes(&self) -> (usize, u64) {
+        let free = self.db.notes().iter().filter(|n| !self.held.iter().any(|(p, _)| *p == n.position) && !self.recent_spent.contains(&n.nullifier()));
+        free.fold((0, 0), |(c, v), n| (c + 1, v + n.value()))
+    }
+}
+
+/// A poll definition found on chain.
+#[derive(Clone, Debug)]
+pub struct Announcement {
+    pub poll: Poll,
+    pub txid: [u8; 32],
+    pub accepted_daa: u64,
+}
+
+/// A wallet's notes at a poll's snapshot.
+pub struct SnapshotView {
+    pub db: WalletDb,
+}
+
+impl SnapshotView {
+    /// The wallet's weight: everything it held unspent at the snapshot.
+    pub fn weight(&self) -> u64 {
+        self.db.notes().iter().map(|n| n.value()).sum()
+    }
+
+    /// Ballot inputs: the notes, largest first, in groups of at most [`MAX_BALLOT_NOTES`], each
+    /// with its witness at the snapshot root. One group is one ballot. Notes below `min_note` are
+    /// left out (a ballot costs a carrier fee; dust is not worth one).
+    ///
+    /// Notes whose nullifier is in `voted` are left out too: a ballot that shares a note with an
+    /// earlier one is rejected whole, so a wallet voting again must not repeat a note
+    /// ([`Node::posted_nullifiers`]).
+    pub fn ballot_groups(&self, min_note: u64, voted: &HashSet<[u8; 32]>) -> Result<Vec<Vec<(Note, MerklePath)>>, String> {
+        let mut notes: Vec<_> = self.db.notes().iter().filter(|n| n.value() >= min_note.max(1) && !voted.contains(&n.nullifier())).collect();
+        notes.sort_by(|a, b| b.value().cmp(&a.value()).then(a.position.cmp(&b.position)));
+        let mut inputs = Vec::with_capacity(notes.len());
+        for n in notes {
+            let path = self.db.witness_path(n.position).ok_or_else(|| format!("no witness for the note at position {}", n.position))?;
+            inputs.push((n.note.clone(), path));
+        }
+        Ok(inputs.chunks(MAX_BALLOT_NOTES).map(|c| c.to_vec()).collect())
+    }
+}
+
+/// A connection to a node, with the parameters of the network it serves.
+pub struct Node {
+    client: GrpcClient,
+    params: Params,
+}
+
+impl Node {
+    /// Connect to a node's gRPC endpoint (`host:port`).
+    pub async fn connect(address: &str) -> Result<Self, String> {
+        let client = GrpcClient::connect_with_args(
+            NotificationMode::Direct,
+            format!("grpc://{address}"),
+            None,
+            true,
+            None,
+            false,
+            Some(500_000),
+            Default::default(),
+        )
+        .await
+        .map_err(|e| format!("failed to connect to {address}: {e}"))?;
+        let dag = client.get_block_dag_info().await.map_err(|e| format!("get_block_dag_info failed: {e}"))?;
+        Ok(Node { client, params: Params::from(dag.network) })
+    }
+
+    pub fn params(&self) -> &Params {
+        &self.params
+    }
+
+    /// The domain payments on this network are signed for (the genesis hash). A poll names it.
+    pub fn network_domain(&self) -> [u8; 32] {
+        self.params.genesis.hash.as_bytes()
+    }
+
+    /// The node's virtual DAA score.
+    pub async fn tip_daa(&self) -> Result<u64, String> {
+        Ok(self.client.get_block_dag_info().await.map_err(|e| format!("get_block_dag_info failed: {e}"))?.virtual_daa_score)
+    }
+
+    /// The last selected-chain block strictly below `daa` that this node keeps a tree frontier
+    /// for, with its facts. A pruned node keeps one block per ~1,000 below its pruning point, so
+    /// the block it names can be older than the newest one below `daa`; the facts are those of
+    /// the block named.
+    pub async fn snapshot_below(&self, daa: u64) -> Result<Snapshot, String> {
+        let req = GetShieldedTreeStateRequest { block_hash: None, below_daa_score: Some(daa) };
+        let ts = self.client.get_shielded_tree_state_call(None, req).await.map_err(|e| format!("get_shielded_tree_state failed: {e}"))?;
+        if ts.daa_score >= daa {
+            return Err("the node ignored the DAA locator (update the node)".into());
+        }
+        snapshot_of(&ts)
+    }
+
+    /// The facts of one named block, or `None` when this node keeps no frontier for exactly that
+    /// block (a pruned node keeps one per ~1,000 blocks below its pruning point and would answer
+    /// with a later one).
+    pub async fn snapshot_at(&self, block: [u8; 32]) -> Result<Option<Snapshot>, String> {
+        let hash = RpcHash::from_bytes(block);
+        match self.client.get_shielded_tree_state(Some(hash)).await {
+            Ok(ts) if ts.block_hash == hash => snapshot_of(&ts).map(Some),
+            _ => Ok(None),
+        }
+    }
+
+    /// Check a poll against this node: it is for this network, and its snapshot block has the
+    /// tree the poll states. `Ok(true)` when checked. `Ok(false)` when this node no longer keeps
+    /// that block's tree and cannot tell: such a node takes the poll's facts from whoever listed
+    /// the poll (anyone with an archival node can check them). `Err` when the poll is wrong.
+    ///
+    /// The facts matter: a ballot is a proof against the STATED root, so a poll with a false
+    /// root would count ballots for coins that never existed.
+    pub async fn check_poll(&self, poll: &Poll) -> Result<bool, String> {
+        poll.validate().map_err(|e| e.to_string())?;
+        if poll.network != self.network_domain() {
+            return Err("the poll belongs to another network".into());
+        }
+        let Some(s) = self.snapshot_at(poll.snapshot_block).await? else { return Ok(false) };
+        if s.daa != poll.snapshot_daa || s.leaves != poll.snapshot_leaves || s.root != poll.snapshot_root {
+            return Err(format!(
+                "the poll's snapshot does not match the chain: block {} has daa {}, {} leaves, root {}",
+                hex(&s.block),
+                s.daa,
+                s.leaves,
+                hex(&s.root)
+            ));
+        }
+        match s.nullifiers {
+            Some(n) if n != poll.snapshot_nullifiers => {
+                Err(format!("the poll states {} spent notes at the snapshot, the chain has {n}", poll.snapshot_nullifiers))
+            }
+            _ => Ok(true),
+        }
+    }
+
+    /// Whether this node serves shielded history from genesis.
+    async fn serves_genesis(&self) -> bool {
+        let genesis = self.params.genesis.hash;
+        matches!(self.client.get_shielded_tree_state(Some(genesis)).await, Ok(ts) if ts.block_hash == genesis)
+    }
+
+    /// Visit the selected-chain blocks after `start`, oldest first, until `visit` returns `false`
+    /// or the tip is reached. Returns whether `visit` stopped the walk. `visit` also gets the
+    /// sink's blue score as of the page the block came in.
+    pub async fn walk(&self, start: RpcHash, mut visit: impl FnMut(&RpcShieldedChainBlock, u64) -> bool) -> Result<bool, String> {
+        let mut low = start;
+        loop {
+            let page = self.client.get_shielded_blocks(low, PAGE).await.map_err(|e| format!("get_shielded_blocks from {low} failed: {e}"))?;
+            if page.reorged {
+                return Err("the chain reorganized during the scan; run again".into());
+            }
+            let Some(last) = page.blocks.last() else { return Ok(false) };
+            low = last.hash;
+            for b in &page.blocks {
+                if !visit(b, page.sink_blue_score) {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+
+    /// Rebuild the spent set after a snapshot block by replaying every accepted action from
+    /// genesis. The replayed leaf count must equal the snapshot's, which ties the set to that
+    /// block. Needs a node that serves shielded history from genesis (`--archival`).
+    pub async fn spent_set_at(&self, snapshot: &Snapshot, mut progress: impl FnMut(u64, u64)) -> Result<SpentSet, String> {
+        if !self.serves_genesis().await {
+            return Err("this node does not serve shielded history from genesis; ask an archival node".into());
+        }
+        let mut nullifiers: Vec<[u8; 32]> = Vec::with_capacity(snapshot.nullifiers.unwrap_or(0) as usize);
+        let (mut leaves, mut blocks, mut bad, mut found) = (0u64, 0u64, false, false);
+        let target = RpcHash::from_bytes(snapshot.block);
+        self.walk(self.params.genesis.hash, |b, _| {
+            if b.daa_score > snapshot.daa {
+                return false;
+            }
+            leaves += b.coinbase_outputs.len() as u64;
+            for tx in &b.accepted_actions {
+                if tx.len() % CompactActionRecord::SERIALIZED_LEN != 0 {
+                    bad = true;
+                    return false;
+                }
+                for rec in tx.chunks_exact(CompactActionRecord::SERIALIZED_LEN) {
+                    nullifiers.push(rec[..32].try_into().expect("32 bytes"));
+                    leaves += 1;
+                }
+            }
+            blocks += 1;
+            if blocks % 100_000 == 0 {
+                progress(b.daa_score, snapshot.daa);
+            }
+            found = b.hash == target;
+            !found
+        })
+        .await?;
+        if bad {
+            return Err("the node served a malformed action record".into());
+        }
+        if !found || leaves != snapshot.leaves {
+            return Err(format!("the replay arrived at {leaves} leaves, the snapshot block has {}", snapshot.leaves));
+        }
+        let actions = nullifiers.len();
+        let set = SpentSet::from_unsorted(nullifiers);
+        // Consensus accepts a nullifier once; a repeat means the node served bad data.
+        if set.len() != actions || snapshot.nullifiers.is_some_and(|n| n != set.len() as u64) {
+            return Err("the replayed spent set does not match the node's own count".into());
+        }
+        Ok(set)
+    }
+
+    /// The spent set a poll names, rebuilt from this node and checked against the poll's count
+    /// and hash.
+    pub async fn spent_at_snapshot(&self, poll: &Poll, progress: impl FnMut(u64, u64)) -> Result<SpentSet, String> {
+        let snapshot = Snapshot { block: poll.snapshot_block, daa: poll.snapshot_daa, leaves: poll.snapshot_leaves, root: poll.snapshot_root, nullifiers: None };
+        let set = self.spent_set_at(&snapshot, progress).await?;
+        if !set.matches(poll) {
+            return Err(format!(
+                "the chain's spent set at the snapshot ({} notes) is not the one the poll states ({} notes): the poll's facts are wrong",
+                set.len(),
+                poll.snapshot_nullifiers
+            ));
+        }
+        Ok(set)
+    }
+
+    /// The full bundle of an accepted transaction. Its body sits in the accepting chain block or
+    /// in one of that block's mergeset blocks.
+    async fn accepted_bundle(&self, chain_block: RpcHash, txid: &RpcHash) -> Result<ShieldedBundle, String> {
+        let pruned = |e| format!("get_block failed: {e}; the node no longer holds this block body, use an archival node");
+        let first = self.client.get_block(chain_block, true).await.map_err(pruned)?;
+        let mut hashes = Vec::new();
+        if let Some(v) = &first.verbose_data {
+            hashes.extend(v.merge_set_blues_hashes.iter().copied());
+            hashes.extend(v.merge_set_reds_hashes.iter().copied());
+        }
+        let find = |b: &kaspa_rpc_core::RpcBlock| -> Option<ShieldedBundle> {
+            b.transactions
+                .iter()
+                .filter(|t| t.version == TX_VERSION_SHIELDED)
+                // Recompute the id from the transaction itself: the label the node attaches is not
+                // evidence, and a substituted body would be a different ballot under this id.
+                .find(|t| Transaction::try_from((*t).clone()).is_ok_and(|tx| tx.id() == *txid))
+                .and_then(|t| ShieldedBundle::from_bytes(&t.payload).ok())
+        };
+        if let Some(b) = find(&first) {
+            return Ok(b);
+        }
+        for h in hashes {
+            if h == chain_block {
+                continue;
+            }
+            let block = self.client.get_block(h, true).await.map_err(pruned)?;
+            if let Some(b) = find(&block) {
+                return Ok(b);
+            }
+        }
+        Err(format!("transaction {txid} was accepted by {chain_block} but its body is in none of that block's mergeset"))
+    }
+
+    /// Every ballot-box message the transactions accepted by `block` carry, in acceptance order.
+    /// The compact records the block already came with say which transactions address the box;
+    /// only those are fetched in full.
+    pub async fn box_messages(&self, block: &RpcShieldedChainBlock) -> Result<Vec<([u8; 32], Result<BoxMessage, CarrierError>)>, String> {
+        let mut out = Vec::new();
+        for (i, actions) in block.accepted_actions.iter().enumerate() {
+            let records: Option<Vec<CompactActionRecord>> =
+                actions.chunks(CompactActionRecord::SERIALIZED_LEN).map(CompactActionRecord::from_bytes).collect();
+            let records = records.ok_or("the node served a malformed action record")?;
+            if compact_box_hits(&records) == 0 {
+                continue;
+            }
+            let txid = block.accepted_txids.get(i).ok_or("the node did not name the accepted transactions (update the node)")?;
+            let bundle = self.accepted_bundle(block.hash, txid).await?;
+            if let Some(msg) = BoxMessage::read(&bundle) {
+                out.push((txid.as_bytes(), msg));
+            }
+        }
+        Ok(out)
+    }
+
+    /// The chain blocks after `start` with a DAA score in `from_daa..=to_daa` that accepted a
+    /// transaction to the ballot box, stopping `settle` blue-score units below the sink.
+    /// Returns them with the last block visited (hash, DAA score) and whether the walk went past
+    /// `to_daa`.
+    async fn box_blocks(&self, start: RpcHash, from_daa: u64, to_daa: u64, settle: u64) -> Result<BoxBlocks, String> {
+        let mut out = BoxBlocks { hits: Vec::new(), last: None, passed: false };
+        self.walk(start, |b, sink_blue| {
+            if b.daa_score > to_daa {
+                out.passed = true;
+                return false;
+            }
+            if b.blue_score.saturating_add(settle) > sink_blue {
+                return false;
+            }
+            out.last = Some((b.hash, b.daa_score));
+            let addressed = b.daa_score >= from_daa
+                && b.accepted_actions.iter().any(|a| {
+                    a.chunks(CompactActionRecord::SERIALIZED_LEN)
+                        .map(CompactActionRecord::from_bytes)
+                        .collect::<Option<Vec<_>>>()
+                        .is_some_and(|r| compact_box_hits(&r) > 0)
+                });
+            if addressed {
+                out.hits.push(b.clone());
+            }
+            true
+        })
+        .await?;
+        Ok(out)
+    }
+
+    /// Count further: every ballot whose carrier a chain block accepted since the last call, up
+    /// to `settle` blue-score units below the sink (0 = to the tip). `spent` is the spent set
+    /// after the snapshot block ([`Self::spent_at_snapshot`]).
+    ///
+    /// On an error nothing is lost but the count may be part-way through a batch; a caller that
+    /// keeps a running count starts again from [`TallyRun::new`] (a reorganization below the
+    /// settle depth reports itself as an error here).
+    pub async fn advance_tally(&self, run: &mut TallyRun, spent: &SpentSet, settle: u64) -> Result<(), String> {
+        if run.closed {
+            return Ok(());
+        }
+        let poll = run.tally.poll().clone();
+        let start = match run.cursor {
+            Some(h) => RpcHash::from_bytes(h),
+            None => RpcHash::from_bytes(self.snapshot_below(poll.open_daa).await?.block),
+        };
+        let found = self.box_blocks(start, poll.open_daa, poll.close_daa, settle).await?;
+        for b in &found.hits {
+            for (txid, msg) in self.box_messages(b).await? {
+                match msg {
+                    Err(_) => run.unreadable += 1,
+                    Ok(msg) => match run.tally.offer(&msg, b.daa_score, |n| spent.contains(n)) {
+                        Offered::Ignored => {}
+                        outcome => run.ballots.push(BallotRecord { txid, accepted_daa: b.daa_score, outcome }),
+                    },
+                }
+            }
+        }
+        if let Some((hash, daa)) = found.last {
+            run.cursor = Some(hash.as_bytes());
+            run.counted_to_daa = daa;
+        }
+        run.closed = found.passed;
+        Ok(())
+    }
+
+    /// Whether a closed poll's result can no longer change: its closing score is deeper than the
+    /// finality depth.
+    pub async fn is_final(&self, poll: &Poll) -> Result<bool, String> {
+        Ok(self.tip_daa().await? > poll.close_daa.saturating_add(self.params.finality_depth()))
+    }
+
+    /// Count a poll from scratch up to the tip.
+    pub async fn tally(&self, poll: &Poll, spent: &SpentSet) -> Result<TallyReport, String> {
+        let facts_checked = self.check_poll(poll).await?;
+        if !spent.matches(poll) {
+            return Err("this is not the spent set the poll names".into());
+        }
+        let mut run = TallyRun::new(poll.clone());
+        self.advance_tally(&mut run, spent, 0).await?;
+        let is_final = run.closed && self.is_final(poll).await?;
+        Ok(TallyReport {
+            totals: run.tally.totals().to_vec(),
+            ballots: run.ballots,
+            unreadable: run.unreadable,
+            counted_to_daa: run.counted_to_daa,
+            closed: run.closed,
+            is_final,
+            facts_checked,
+        })
+    }
+
+    /// The shielded bundles waiting in this node's mempool.
+    async fn mempool_bundles(&self) -> Result<Vec<ShieldedBundle>, String> {
+        let entries = self.client.get_mempool_entries(false, false).await.map_err(|e| format!("get_mempool_entries failed: {e}"))?;
+        Ok(entries
+            .into_iter()
+            .filter(|e| e.transaction.version == TX_VERSION_SHIELDED)
+            .filter_map(|e| ShieldedBundle::from_bytes(&e.transaction.payload).ok())
+            .collect())
+    }
+
+    /// Every nullifier that appears in a ballot already posted for `poll`: in a carrier accepted
+    /// since the poll opened, or waiting in the mempool. Nothing is verified, so this is a
+    /// superset of the notes that have voted: what a wallet must leave out of its next ballots.
+    /// (Nobody can put another wallet's unvoted note here: a note's nullifier is secret until
+    /// its owner votes or spends.)
+    pub async fn posted_nullifiers(&self, poll: &Poll) -> Result<HashSet<[u8; 32]>, String> {
+        let id = poll.id();
+        let mut out = HashSet::new();
+        let mut take = |msg: &BoxMessage| {
+            if msg.kind == BoxKind::Ballot && msg.poll_prefix == id[..8] {
+                if let Some(bundle) = msg.body.get(1..).and_then(|b| ShieldedBundle::from_bytes(b).ok()) {
+                    out.extend(bundle.actions.iter().map(|a| a.nullifier));
+                }
+            }
+        };
+        let start = RpcHash::from_bytes(self.snapshot_below(poll.open_daa).await?.block);
+        let found = self.box_blocks(start, poll.open_daa, poll.close_daa, 0).await?;
+        for b in &found.hits {
+            for (_, msg) in self.box_messages(b).await? {
+                if let Ok(msg) = msg {
+                    take(&msg);
+                }
+            }
+        }
+        for bundle in self.mempool_bundles().await? {
+            if let Some(Ok(msg)) = BoxMessage::read(&bundle) {
+                take(&msg);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Poll definitions announced on chain in `from_daa..=tip` for this network.
+    pub async fn announced_polls(&self, from_daa: u64) -> Result<Vec<Announcement>, String> {
+        let start = RpcHash::from_bytes(self.snapshot_below(from_daa).await?.block);
+        let found = self.box_blocks(start, from_daa, u64::MAX, 0).await?;
+        let mut out = Vec::new();
+        for b in &found.hits {
+            for (txid, msg) in self.box_messages(b).await? {
+                let Ok(msg) = msg else { continue };
+                if msg.kind != BoxKind::Poll {
+                    continue;
+                }
+                let Ok(poll) = Poll::from_bytes(&msg.body) else { continue };
+                if poll.network == self.network_domain() && msg.poll_prefix == poll.id()[..8] {
+                    out.push(Announcement { poll, txid, accepted_daa: b.daa_score });
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    fn ingest(&self, db: &mut WalletDb, b: &RpcShieldedChainBlock) -> Result<(), String> {
+        let with_block_hash = self.params.shielded_coinbase_seed_activation.is_active(b.daa_score);
+        let mut coinbase: Vec<(CoinbaseNoteDesc, u64)> = Vec::with_capacity(b.coinbase_outputs.len());
+        for (i, out) in b.coinbase_outputs.iter().enumerate() {
+            // Consensus reads the first 43 bytes of the script as the recipient and refuses a
+            // block with a shorter one, so a node can never have applied anything else.
+            let recipient: [u8; ORCHARD_SCRIPT_LEN] =
+                out.script_public_key.get(..ORCHARD_SCRIPT_LEN).and_then(|s| s.try_into().ok()).ok_or("the node served a short coinbase script")?;
+            let mut seed = Vec::with_capacity(68);
+            if with_block_hash {
+                seed.extend_from_slice(&b.hash.as_bytes());
+            }
+            seed.extend_from_slice(&b.coinbase_txid.as_bytes());
+            seed.extend_from_slice(&(i as u32).to_le_bytes());
+            coinbase.push((derive_coinbase_note_desc(recipient, &seed), out.value));
+        }
+        let mut compact = Vec::with_capacity(b.accepted_actions.len());
+        for tx in &b.accepted_actions {
+            let records: Option<Vec<CompactActionRecord>> = tx.chunks(CompactActionRecord::SERIALIZED_LEN).map(CompactActionRecord::from_bytes).collect();
+            compact.push(records.ok_or("the node served a malformed action record")?);
+        }
+        db.ingest_block_compact_with_meta(&coinbase, &compact, None);
+        Ok(())
+    }
+
+    /// Start a fresh wallet database as far back as this node serves: genesis, else its pruning
+    /// point (notes received before that are then invisible; `partial` says so).
+    async fn start_db(&self, mut db: WalletDb) -> Result<(WalletDb, RpcHash, bool), String> {
+        if self.serves_genesis().await {
+            return Ok((db, self.params.genesis.hash, false));
+        }
+        let dag = self.client.get_block_dag_info().await.map_err(|e| format!("get_block_dag_info failed: {e}"))?;
+        let start = dag.pruning_point_hash;
+        let ts = self.client.get_shielded_tree_state(Some(start)).await.map_err(|e| format!("get_shielded_tree_state({start}) failed: {e}"))?;
+        if ts.block_hash != start {
+            return Err("the node keeps no tree frontier at its pruning point".into());
+        }
+        let fs = FrontierState { size: ts.size, leaf: (ts.size > 0).then(|| ts.leaf.as_bytes()), ommers: ts.ommers.iter().map(|h| h.as_bytes()).collect() };
+        db.apply_frontier(&fs).ok_or("the node served an inconsistent tree frontier")?;
+        Ok((db, start, true))
+    }
+
+    /// Replay a wallet to the poll's snapshot block and stop there. The result holds every note
+    /// the wallet had unspent at the snapshot, including notes it has spent since, each with a
+    /// witness to the snapshot root. Its tree is checked against the poll, so a view is only
+    /// ever returned for the snapshot the poll names.
+    ///
+    /// `partial` in the result is true when the node could not serve history from genesis: notes
+    /// received before its pruning point are then missing from the view.
+    pub async fn snapshot_view(&self, seed: [u8; 32], poll: &Poll) -> Result<(SnapshotView, bool), String> {
+        // Whatever the node can say about the snapshot block, the replay below must itself
+        // arrive at the poll's leaf count and root.
+        self.check_poll(poll).await?;
+        let db = WalletDb::from_seed(seed).ok_or("the seed is not a valid spending key")?;
+        let (mut db, start, partial) = self.start_db(db).await?;
+        let target = RpcHash::from_bytes(poll.snapshot_block);
+        let mut failed = None;
+        let mut found = start == target;
+        if !found {
+            self.walk(start, |b, _| {
+                if b.daa_score > poll.snapshot_daa {
+                    return false;
+                }
+                if let Err(e) = self.ingest(&mut db, b) {
+                    failed = Some(e);
+                    return false;
+                }
+                found = b.hash == target;
+                !found
+            })
+            .await?;
+        }
+        if let Some(e) = failed {
+            return Err(e);
+        }
+        if !found || db.size() != poll.snapshot_leaves || db.anchor() != poll.snapshot_root {
+            return Err("the replay did not arrive at the poll's snapshot (is the snapshot block older than this node's history?)".into());
+        }
+        Ok((SnapshotView { db }, partial))
+    }
+
+    /// Build one ballot body per group of inputs from [`SnapshotView::ballot_groups`].
+    pub fn build_ballots(seed: [u8; 32], poll: &Poll, choice: u8, groups: Vec<Vec<(Note, MerklePath)>>) -> Result<Vec<Vec<u8>>, String> {
+        groups.into_iter().map(|inputs| build_ballot(seed, inputs, poll, choice).map_err(|e| e.to_string())).collect()
+    }
+
+    /// Bring a paying wallet up to the newest block a payment may anchor at (the consensus anchor
+    /// depth below the sink).
+    pub async fn advance_wallet(&self, wallet: &mut PayingWallet) -> Result<(), String> {
+        let depth = self.params.shielded_anchor_depth() + ANCHOR_SLACK;
+        let mut failed = None;
+        let (db, cursor) = (&mut wallet.db, &mut wallet.cursor);
+        self.walk(*cursor, |b, sink_blue| {
+            if b.blue_score > sink_blue.saturating_sub(depth) {
+                return false;
+            }
+            if let Err(e) = self.ingest(db, b) {
+                failed = Some(e);
+                return false;
+            }
+            *cursor = b.hash;
+            true
+        })
+        .await?;
+        if let Some(e) = failed {
+            return Err(e);
+        }
+        // The blocks above the anchor are not in the wallet's tree, but a spend of one of its
+        // notes may already sit in them. Without this a second payment within the anchor depth
+        // (about ten minutes on mainnet) would pick the note the first one spent.
+        let mut recent = HashSet::new();
+        self.walk(wallet.cursor, |b, _| {
+            for tx in &b.accepted_actions {
+                recent.extend(tx.chunks_exact(CompactActionRecord::SERIALIZED_LEN).map(|rec| <[u8; 32]>::try_from(&rec[..32]).expect("32 bytes")));
+            }
+            true
+        })
+        .await?;
+        wallet.recent_spent = recent;
+        Ok(())
+    }
+
+    /// A wallet to pay carriers with, replayed to the newest anchorable block.
+    pub async fn paying_wallet(&self, seed: [u8; 32]) -> Result<PayingWallet, String> {
+        let db = WalletDb::from_seed(seed).ok_or("the seed is not a valid spending key")?;
+        let (db, cursor, _) = self.start_db(db).await?;
+        let mut wallet = PayingWallet { seed, db, cursor, held: Vec::new(), recent_spent: HashSet::new() };
+        self.advance_wallet(&mut wallet).await?;
+        Ok(wallet)
+    }
+
+    /// Publish one message to the ballot box with an ordinary payment from `wallet`, which must
+    /// have been advanced ([`Self::advance_wallet`]). The carrier spends one matured note that
+    /// covers the fee and returns the rest to the wallet as change (spendable again once it
+    /// matures). The note is set aside so the next carrier takes another. Returns the
+    /// transaction id.
+    ///
+    /// The payer is visible on chain like the sender of any payment, and it need not be the
+    /// voter: a ballot is complete on its own, so anyone can post it.
+    pub async fn post_one(&self, wallet: &mut PayingWallet, message: &BoxMessage) -> Result<[u8; 32], String> {
+        let payees = message.payees().map_err(|e| e.to_string())?;
+        let fee = min_relay_fee_for_actions(payees.len() + 1);
+        let tip = self.tip_daa().await?;
+        // A note whose spend is waiting in the mempool (from another run of this wallet) is taken.
+        let in_mempool: HashSet<[u8; 32]> = self.mempool_bundles().await?.iter().flat_map(|b| b.actions.iter().map(|a| a.nullifier)).collect();
+        // Forget a held note the chain has since spent (it is gone from the wallet), and free
+        // one whose carrier was never mined.
+        wallet.held.retain(|(p, at)| at.elapsed() < HOLD && wallet.db.notes().iter().any(|n| n.position == *p));
+        let note = wallet
+            .db
+            .notes()
+            .iter()
+            .filter(|n| n.value() >= fee && !wallet.held.iter().any(|(p, _)| *p == n.position))
+            .filter(|n| !in_mempool.contains(&n.nullifier()) && !wallet.recent_spent.contains(&n.nullifier()))
+            .min_by_key(|n| n.value())
+            .ok_or_else(|| format!("the paying wallet has no free matured note of at least {fee} sompi"))?;
+        let position = note.position;
+        let path = wallet.db.witness_path(position).ok_or("the paying note has no witness")?;
+        // The rule applies by the DAA score of the block that will include the payment.
+        let anchor_block = self.params.security_fork_activation.is_active(tip).then_some(wallet.cursor.as_bytes());
+        let (seed, input, network, ctx) = (wallet.seed, (note.note.clone(), path), self.network_domain(), payment_tx_context());
+        // Proving takes seconds on every core: off the async runtime.
+        let payload = tokio::task::spawn_blocking(move || {
+            build_wallet_payment_multi_anchored_with(seed, vec![input], &payees, fee, &network, &ctx, false, anchor_block, SendShape::LEGACY)
+        })
+        .await
+        .map_err(|e| format!("the proving task failed: {e}"))?
+        .map_err(|e| format!("building the carrier failed: {e:?}"))?;
+        let tx = payment_tx(payload);
+        let id = self.client.submit_transaction(RpcTransaction::from(&tx), false).await.map_err(|e| format!("the node refused the carrier: {e}"))?;
+        wallet.held.push((position, std::time::Instant::now()));
+        Ok(id.as_bytes())
+    }
+
+    /// Publish messages to the ballot box, one payment each, paid by the wallet `seed`. Each
+    /// carrier spends its own matured note, so the wallet needs one note that covers the fee per
+    /// message. Returns the transaction ids in order; stops at the first failure.
+    pub async fn post(&self, seed: [u8; 32], messages: &[BoxMessage]) -> Result<Vec<[u8; 32]>, String> {
+        let mut wallet = self.paying_wallet(seed).await?;
+        let mut txids = Vec::with_capacity(messages.len());
+        for m in messages {
+            let id = self.post_one(&mut wallet, m).await.map_err(|e| format!("{e} ({} of {} posted)", txids.len(), messages.len()))?;
+            txids.push(id);
+        }
+        Ok(txids)
+    }
+}
+
+/// Lower-case hex.
+pub fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Decode hex; `None` on an odd length or a non-hex digit.
+pub fn unhex(s: &str) -> Option<Vec<u8>> {
+    let s = s.trim();
+    if s.len() % 2 != 0 {
+        return None;
+    }
+    (0..s.len()).step_by(2).map(|i| u8::from_str_radix(s.get(i..i + 2)?, 16).ok()).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn spent_set_file_round_trips_and_rejects_anything_else() {
+        let set = SpentSet::from_unsorted(vec![[3; 32], [1; 32], [2; 32], [1; 32]]);
+        assert_eq!(set.len(), 3);
+        assert!(set.contains(&[2; 32]) && !set.contains(&[4; 32]));
+        let poll = Poll {
+            network: [0; 32],
+            snapshot_block: [9; 32],
+            snapshot_daa: 5,
+            snapshot_leaves: 10,
+            snapshot_root: [0; 32],
+            snapshot_nullifiers: 3,
+            snapshot_spent_hash: set.hash(),
+            open_daa: 6,
+            close_daa: 7,
+            min_weight: 1,
+            text_hash: [0; 32],
+            title: "t".into(),
+            choices: vec!["a".into(), "b".into()],
+        };
+        let bytes = set.to_file_bytes();
+        assert_eq!(SpentSet::from_file_bytes(&bytes, &poll), Some(set.clone()));
+        assert_eq!(SpentSet::from_file_bytes(&bytes[..bytes.len() - 1], &poll), None, "cut short");
+        assert_eq!(SpentSet::from_file_bytes(&bytes[..64], &poll), None, "a nullifier missing");
+        let mut other = bytes.clone();
+        other[95] ^= 1;
+        assert_eq!(SpentSet::from_file_bytes(&other, &poll), None, "another set of the same size");
+        let mut unsorted = bytes.clone();
+        unsorted.swap(0, 32);
+        assert_eq!(SpentSet::from_file_bytes(&unsorted, &poll), None, "not sorted");
+        let mut wrong_count = poll.clone();
+        wrong_count.snapshot_nullifiers = 4;
+        assert_eq!(SpentSet::from_file_bytes(&bytes, &wrong_count), None);
+        assert_eq!(SpentSet::default().hash(), spent_set_hash([]));
+    }
+
+    #[test]
+    fn hex_round_trips() {
+        assert_eq!(unhex(&hex(&[0, 1, 0xab, 0xff])), Some(vec![0, 1, 0xab, 0xff]));
+        assert_eq!(unhex("abc"), None);
+        assert_eq!(unhex("zz"), None);
+    }
+}

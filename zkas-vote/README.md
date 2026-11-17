@@ -1,0 +1,110 @@
+# zkas-vote
+
+Coin-holder voting on ZKas. No consensus change, no committee, no separate chain: a vote is a
+proof that the voter held unspent coins at a snapshot block, published in ordinary transactions
+and counted by a rule anyone can run against their own node.
+
+The protocol lives in `kaspa_shielded_core::vote`. This crate is the part that talks to a node:
+a library (`zkas_vote::Node`), the `zkas-vote` command, and `zkas-vote serve` (a running tally
+over HTTP and an optional ballot relay). walletd builds ballots for the wallets it serves
+(`/api/vote/*`); the browser engine builds them on the device (`Engine::prepare_ballot`).
+
+## How it works
+
+**Poll.** A poll names a snapshot block, the note tree after it (leaf count and root), the notes
+spent by then (their count and a hash of the set), a window of DAA scores in which ballots count,
+a minimum weight, a title and 2 to 32 choices. Its id is the hash of its canonical bytes, so
+nothing about it can change. The snapshot facts are checkable by anyone with an archival node.
+
+**Ballot.** An Orchard spend bundle that is never broadcast. It spends up to 4 of the voter's
+notes against the snapshot root, pays zero to the voter, and declares the notes' total as its fee:
+the public value balance is the ballot's weight. It is signed for the poll's own domain
+(`BLAKE2b("zkas_vote_v1_dom", poll id)`) with the choice as context. The chain verifies every
+transaction under its genesis hash, so a ballot can never be mined as a payment, and a ballot for
+one poll or choice is invalid for any other.
+
+**Posting.** The ballot (9 to 15 KB) is cut into 496-byte chunks. Each chunk is the memo of a
+zero-value note sent to the **ballot box**: an Orchard account whose viewing key is a public
+constant and whose spend key nobody has. The address of each note carries the hash of its chunk.
+All chunks of a ballot go in one transaction (20 to 33 actions, 66 to 107 KB, 0.13 to 0.21 ZKAS at
+the minimum relay fee). Anyone can post anyone's ballot: it is complete on its own.
+
+**Tally.** Walk the selected chain through the poll's window. For each accepted transaction that
+pays the ballot box, read the ballot and count it when:
+
+1. the chain block that accepted it has a DAA score inside the window;
+2. it parses, names a choice of the poll, has no burn, and is anchored at the snapshot block and root;
+3. its weight is at least the poll's minimum;
+4. its proof and signatures verify under the poll's domain and that choice;
+5. none of its notes was already spent at the snapshot;
+6. none of its notes is in a ballot counted earlier (the first ballot for a note wins).
+
+The result is the weight per choice. It is final once the closing score is deeper than the
+finality depth.
+
+## What a ballot reveals
+
+Its weight, its choice, and the real nullifiers of the notes it votes with. A later spend of one of
+those notes can therefore be linked to the ballot, and notes voted in one ballot are shown to have
+one owner. The voter's address and other notes stay hidden. Whoever builds the ballot (a wallet
+service in the hosted flow) learns the vote before it is posted.
+
+## Limits
+
+- One ballot carries at most 4 notes; a wallet with more posts several. Holders of many small notes
+  (miners) should merge them before the snapshot.
+- A block holds one carrier, so the chain carries about one ballot per second.
+- Counting needs the bodies of the blocks in the poll's window (pruned after 30 hours on ordinary
+  nodes) and the spent set at the snapshot. The set is rebuilt from a node that serves shielded
+  history from genesis (`--archival`), or read from a file anyone can hand over
+  (`create --spent-out`, `tally --spent-file`): the poll carries the set's hash, so a wrong file is
+  refused. A node that no longer keeps the snapshot block's tree cannot check the poll's stated
+  root itself and says so.
+- A wallet service's live view no longer holds a note the wallet spent after the snapshot. Such a
+  note still counts: `zkas-vote cast` replays the wallet to the snapshot and votes with it.
+
+## Commands
+
+```
+zkas-vote -s HOST:PORT snapshot --below-daa N
+zkas-vote create --title T --choice yes --choice no --snapshot-below-daa N --open-daa A --close-daa B [--min-weight SOMPI] [--text FILE] [--spent-out FILE]
+zkas-vote show   --poll HEX|@FILE
+zkas-vote announce --poll HEX --seed-stdin          # publish the definition on chain
+zkas-vote polls  --since-daa N                      # definitions found on chain
+zkas-vote weight --poll HEX --seed-stdin
+zkas-vote cast   --poll HEX --choice yes --seed-stdin [--ballots K] [--out PREFIX]
+zkas-vote post   --poll HEX --ballot FILE --seed-stdin
+zkas-vote tally  --poll HEX [--spent-file FILE] [--verbose]
+zkas-vote serve  --polls-dir DIR [--relay-seed-file FILE]
+```
+
+A seed is always read from standard input, never from the command line.
+
+`serve` lists the polls whose definitions (hex) are in `DIR/*.poll` and answers:
+
+```
+GET  /health
+GET  /polls
+GET  /polls/:id
+POST /polls/:id/ballot   {"ballot_hex": "..."}   ->   {"txid": "..."}
+```
+
+The relay pays the carrier fee from its own wallet. It posts only ballots that will count (it runs
+the tally's checks first), of at least `--relay-min-weight`, at most `--relay-max-per-poll` per poll.
+It cannot change a vote; it can decline to post one, and then any wallet can.
+
+## Wallet service (walletd)
+
+```
+POST /api/vote/weight   {poll_hex}                               -> weight, groups of note positions (one per ballot)
+POST /api/vote/prepare  {fvk_hex, poll_hex, choice, positions}   -> session, bundle_hex, spend_auth, prepared_ballot
+POST /api/vote/finish   {session, sigs}                          -> ballot_hex
+POST /api/vote/ballot   {poll_hex, choice, positions}            custodial wallets only -> ballot_hex
+```
+
+`positions` is one group from `/weight`. Positions never change, so the ballots of a wallet stay
+disjoint while its notes come and go.
+
+The device signs a prepared ballot with `zkas_signer::SoftwareSigner::sign_ballot`, which recomputes
+the hash from the poll definition and refuses any other poll, choice, network or snapshot. The
+daemon never posts a ballot and never spends for one.
