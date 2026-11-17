@@ -41,6 +41,7 @@ pub mod state;
 pub mod tree;
 pub mod turnstile;
 pub mod verify;
+pub mod vote;
 pub mod wallet;
 pub mod walletdb;
 pub mod witness_chain;
