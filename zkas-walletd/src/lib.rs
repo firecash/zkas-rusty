@@ -420,6 +420,7 @@ const ANCHOR_SLACK: u64 = 30;
 /// represented as no selectable notes and becomes the existing conflict error.
 mod uniform;
 pub use uniform::{UniformPolicy, set_uniform_policy, uniform_policy};
+mod vote;
 
 fn select_spend_count(values: &[u64], amount: u64, base_fee: u64, max_per: usize) -> (usize, u64) {
     engine_select_spend_count(values, amount, base_fee, max_per).unwrap_or((0, chunk_fee(base_fee, 1)))
@@ -17455,6 +17456,11 @@ pub async fn serve(cfg: Config, mut shutdown: tokio::sync::oneshot::Receiver<()>
         .route("/api/wallet/submit", post(wallet_submit))
         .route("/api/wallet/sign", post(wallet_sign))
         .route("/api/verify", post(verify))
+        // Coin-holder voting: the daemon builds ballots, it never posts one (see `vote`).
+        .route("/api/vote/weight", post(vote::weight))
+        .route("/api/vote/prepare", post(vote::prepare))
+        .route("/api/vote/finish", post(vote::finish))
+        .route("/api/vote/ballot", post(vote::ballot))
         // Multi-party bundles: two or more parties settle atomically in ONE bundle.
         // Served only with --enable-multiparty; each handler re-checks.
         .route("/api/bundle/offer", get(bundle_offer))
