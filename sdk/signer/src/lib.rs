@@ -9,6 +9,7 @@ use kaspa_shielded_core::{
     message::{FVK_LEN, SignedMessage, fvk_bytes_from_seed, sign_message, sign_spend_auth_from_seed},
     payment_check::{ActionDisclosure, PaymentCheckError, check_prepared_payment},
     verify::sighash,
+    vote::{BallotError, Poll, PollError, ballot_sighash},
     wallet::address_bytes_from_seed,
 };
 use orchard::keys::FullViewingKey;
@@ -80,6 +81,43 @@ pub struct DeviceSignature {
     pub signature: [u8; 64],
 }
 
+/// The vote the user explicitly approved in the application UI.
+///
+/// `poll_id` is the id of the poll definition the application showed (title, choices, snapshot),
+/// computed by the application from that definition. The signer recomputes it from the
+/// definition in the envelope, so a prover cannot swap in another poll.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BallotIntent {
+    pub poll_id: [u8; 32],
+    /// Index of the approved choice in the poll's list.
+    pub choice: u8,
+}
+
+/// Material a prover gives a signer to authorize one ballot
+/// ([`kaspa_shielded_core::vote`]): the poll definition, the choice, the unsigned ballot bundle
+/// and the spends to authorize.
+#[derive(Clone, Debug)]
+pub struct PreparedBallot {
+    pub version: u16,
+    /// Canonical poll definition bytes.
+    pub poll: Vec<u8>,
+    pub choice: u8,
+    pub bundle: ShieldedBundle,
+    pub spend_auth: Vec<SpendAuthRequest>,
+}
+
+impl PreparedBallot {
+    pub const VERSION: u16 = 1;
+}
+
+/// A signed ballot authorization: the signatures, and the weight the ballot declares so the
+/// application can show what was voted.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BallotAuthorization {
+    pub signatures: Vec<DeviceSignature>,
+    pub weight: u64,
+}
+
 #[derive(Debug)]
 pub enum SignerError {
     InvalidSeed,
@@ -109,6 +147,12 @@ pub enum SignerError {
     /// The envelope's claimed intent does not match what the user approved or
     /// what the bundle actually pays.
     ClaimedIntentMismatch(&'static str),
+    /// The envelope's poll definition does not decode.
+    InvalidPoll(PollError),
+    /// The envelope's poll or choice is not the one the user approved.
+    BallotIntentMismatch(&'static str),
+    /// The bundle is not a ballot for the approved poll and choice.
+    BallotRejected(BallotError),
 }
 
 impl core::fmt::Display for SignerError {
@@ -131,6 +175,9 @@ impl core::fmt::Display for SignerError {
             Self::ClaimedIntentMismatch(what) => {
                 write!(f, "refusing to sign: the envelope's claimed {what} does not match the approved payment")
             }
+            Self::InvalidPoll(error) => write!(f, "refusing to sign: {error}"),
+            Self::BallotIntentMismatch(what) => write!(f, "refusing to sign: the envelope's {what} is not the one approved"),
+            Self::BallotRejected(error) => write!(f, "refusing to sign: {error}"),
         }
     }
 }
@@ -222,6 +269,62 @@ impl SoftwareSigner {
         }
         Ok(signatures)
     }
+
+    /// Verify user intent and authorize a prepared ballot.
+    ///
+    /// The hash signed is recomputed here from the poll definition and the choice
+    /// ([`ballot_sighash`]): the bundle under the poll's own domain. No chain verifies
+    /// transactions under that domain, so these signatures can never move funds, whatever the
+    /// prover put in the bundle. That is why a ballot needs no output disclosure, unlike a
+    /// payment. What the checks do protect is the vote: it is for the poll and the choice the
+    /// user approved, on this network, anchored at that poll's snapshot.
+    ///
+    /// A prover can still build a ballot that will not count (a wrong witness, fewer notes than
+    /// the wallet holds). The returned weight is what the ballot declares; whether it counts is
+    /// decided by the tally, which anyone can run.
+    pub fn sign_ballot(
+        &self,
+        expected_network: &[u8; 32],
+        intent: &BallotIntent,
+        prepared: &PreparedBallot,
+    ) -> Result<BallotAuthorization, SignerError> {
+        if prepared.version != PreparedBallot::VERSION {
+            return Err(SignerError::UnsupportedPreparedVersion(prepared.version));
+        }
+        let poll = Poll::from_bytes(&prepared.poll).map_err(SignerError::InvalidPoll)?;
+        if &poll.network != expected_network {
+            return Err(SignerError::WrongNetwork);
+        }
+        if poll.id() != intent.poll_id {
+            return Err(SignerError::BallotIntentMismatch("poll"));
+        }
+        if prepared.choice != intent.choice {
+            return Err(SignerError::BallotIntentMismatch("choice"));
+        }
+        let message = ballot_sighash(&poll, prepared.choice, &prepared.bundle).map_err(SignerError::BallotRejected)?;
+        // Defence in depth: the poll domain is a hash under its own personalization, so it is
+        // never the network's domain; if it were, this would be a payment signature.
+        if poll.domain() == *expected_network {
+            return Err(SignerError::WrongNetwork);
+        }
+        let weight = u64::try_from(prepared.bundle.value_balance).map_err(|_| SignerError::BallotRejected(BallotError::TooLight))?;
+
+        let action_count = prepared.bundle.actions.len();
+        let mut seen = vec![false; action_count];
+        let mut signatures = Vec::with_capacity(prepared.spend_auth.len());
+        for request in &prepared.spend_auth {
+            if request.action_index >= action_count {
+                return Err(SignerError::MissingAction { action_index: request.action_index });
+            }
+            if core::mem::replace(&mut seen[request.action_index], true) {
+                return Err(SignerError::DuplicateAction { action_index: request.action_index });
+            }
+            let signature = sign_spend_auth_from_seed(*self.seed, request.alpha, message)
+                .ok_or(SignerError::InvalidSpendRandomizer { action_index: request.action_index })?;
+            signatures.push(DeviceSignature { action_index: request.action_index, signature });
+        }
+        Ok(BallotAuthorization { signatures, weight })
+    }
 }
 
 #[cfg(test)]
@@ -311,6 +414,79 @@ mod tests {
         match signer.verify_and_sign(&[1; 32], &approved, &prepared(30, honest)) {
             Err(SignerError::PaymentRejected(PaymentCheckError::ValueImbalance)) => {}
             other => panic!("expected the payment check to run, got {other:?}"),
+        }
+    }
+
+    fn poll() -> Poll {
+        Poll {
+            network: [1; 32],
+            snapshot_block: [3; 32],
+            snapshot_daa: 10,
+            snapshot_leaves: 100,
+            snapshot_root: [4; 32],
+            snapshot_nullifiers: 5,
+            snapshot_spent_hash: [6; 32],
+            open_daa: 20,
+            close_daa: 30,
+            min_weight: 1,
+            text_hash: [0; 32],
+            title: "t".into(),
+            choices: vec!["yes".into(), "no".into()],
+        }
+    }
+
+    fn ballot(poll: &Poll, choice: u8) -> PreparedBallot {
+        let mut bundle = prepared(700, ClaimedIntent { recipient: [0; 43], amount: 0, fee: 0 }).bundle;
+        bundle.anchor = poll.snapshot_root;
+        bundle.set_anchor_block(poll.snapshot_block);
+        PreparedBallot { version: PreparedBallot::VERSION, poll: poll.to_bytes(), choice, bundle, spend_auth: vec![] }
+    }
+
+    #[test]
+    fn a_ballot_is_signed_only_for_the_approved_poll_and_choice() {
+        let signer = SoftwareSigner::new([7; 32]).unwrap();
+        let p = poll();
+        let intent = BallotIntent { poll_id: p.id(), choice: 1 };
+        assert_eq!(signer.sign_ballot(&[1; 32], &intent, &ballot(&p, 1)).unwrap().weight, 700);
+
+        // Another choice, another poll, another network.
+        assert!(matches!(signer.sign_ballot(&[1; 32], &intent, &ballot(&p, 0)), Err(SignerError::BallotIntentMismatch("choice"))));
+        let mut other = p.clone();
+        other.title = "u".into();
+        assert!(matches!(signer.sign_ballot(&[1; 32], &intent, &ballot(&other, 1)), Err(SignerError::BallotIntentMismatch("poll"))));
+        assert!(matches!(signer.sign_ballot(&[2; 32], &intent, &ballot(&p, 1)), Err(SignerError::WrongNetwork)));
+
+        // A bundle that is not anchored at the poll's snapshot, or carries no weight.
+        let mut elsewhere = ballot(&p, 1);
+        elsewhere.bundle.anchor = [9; 32];
+        assert!(matches!(
+            signer.sign_ballot(&[1; 32], &intent, &elsewhere),
+            Err(SignerError::BallotRejected(BallotError::WrongSnapshot))
+        ));
+        let mut empty = ballot(&p, 1);
+        empty.bundle.value_balance = 0;
+        assert!(matches!(signer.sign_ballot(&[1; 32], &intent, &empty), Err(SignerError::BallotRejected(BallotError::TooLight))));
+
+        // A poll definition with trailing bytes is not the poll.
+        let mut padded = ballot(&p, 1);
+        padded.poll.push(0);
+        assert!(matches!(signer.sign_ballot(&[1; 32], &intent, &padded), Err(SignerError::InvalidPoll(_))));
+
+        // An out-of-range or repeated action index is refused as for a payment.
+        let mut bad = ballot(&p, 1);
+        bad.spend_auth = vec![SpendAuthRequest { action_index: 0, alpha: [0; 32] }];
+        assert!(matches!(signer.sign_ballot(&[1; 32], &intent, &bad), Err(SignerError::MissingAction { action_index: 0 })));
+    }
+
+    /// The signatures a ballot gets are over a hash no payment has: the same bundle hashed as a
+    /// payment on the poll's own network gives a different message.
+    #[test]
+    fn a_ballot_hash_is_not_a_payment_hash() {
+        let p = poll();
+        let b = ballot(&p, 1);
+        let as_ballot = ballot_sighash(&p, 1, &b.bundle).unwrap();
+        for context in [&[2u8, 0][..], &[][..], &[1][..]] {
+            assert_ne!(as_ballot, sighash(&b.bundle, &p.network, context));
         }
     }
 

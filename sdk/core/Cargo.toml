@@ -31,3 +31,11 @@ path = "examples/payment_plan.rs"
 [[example]]
 name = "sign_prepared_payment"
 path = "examples/sign_prepared_payment.rs"
+
+[[example]]
+name = "sign_prepared_ballot"
+path = "examples/sign_prepared_ballot.rs"
+
+[[example]]
+name = "fvk_hex"
+path = "examples/fvk_hex.rs"

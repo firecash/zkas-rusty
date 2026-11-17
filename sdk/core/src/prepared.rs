@@ -2,7 +2,7 @@ use core::str::FromStr;
 
 use kaspa_shielded_core::{bundle::ShieldedBundle, payment_check::ActionDisclosure};
 use serde::{Deserialize, Serialize};
-use zkas_signer::{ClaimedIntent, PreparedPayment, SpendAuthRequest};
+use zkas_signer::{ClaimedIntent, PreparedBallot, PreparedPayment, SpendAuthRequest};
 
 use crate::{address::ShieldedAddress, network::Network};
 
@@ -156,6 +156,70 @@ impl PreparedPaymentEnvelope {
     }
 }
 
+/// Portable prepared-ballot envelope between an untrusted prover and a local SDK signer
+/// (`kaspa_shielded_core::vote`). Same conventions as [`PreparedPaymentEnvelope`].
+///
+/// It carries the whole poll definition, so a detached signer can display the question and the
+/// choice from the envelope alone and recompute the poll id it signs for.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PreparedBallotEnvelope {
+    pub format: String,
+    pub version: u16,
+    /// Canonical poll definition, hex.
+    pub poll: String,
+    /// Index of the choice in the poll's list.
+    pub choice: u8,
+    pub bundle: String,
+    pub spend_auth: Vec<SpendAuthV1>,
+    pub checksum: String,
+}
+
+impl PreparedBallotEnvelope {
+    pub const FORMAT: &'static str = "zkas-prepared-ballot";
+
+    pub fn from_typed(ballot: &PreparedBallot) -> Self {
+        let mut wire = Self {
+            format: Self::FORMAT.into(),
+            version: ballot.version,
+            poll: hex::encode(&ballot.poll),
+            choice: ballot.choice,
+            bundle: hex::encode(ballot.bundle.to_bytes()),
+            spend_auth: ballot.spend_auth.iter().map(|r| SpendAuthV1 { action_index: r.action_index, alpha: hex::encode(r.alpha) }).collect(),
+            checksum: String::new(),
+        };
+        wire.checksum = wire.calculate_checksum();
+        wire
+    }
+
+    pub fn to_typed(&self) -> Result<PreparedBallot, WireError> {
+        if self.format != Self::FORMAT {
+            return Err(WireError::WrongFormat);
+        }
+        if self.version != PreparedBallot::VERSION {
+            return Err(WireError::UnsupportedVersion(self.version));
+        }
+        if self.checksum != self.calculate_checksum() {
+            return Err(WireError::ChecksumMismatch);
+        }
+        let poll = decode(&self.poll, "poll")?;
+        let bundle = ShieldedBundle::from_bytes(&decode(&self.bundle, "bundle")?).map_err(|_| WireError::InvalidBundle)?;
+        let spend_auth = self
+            .spend_auth
+            .iter()
+            .map(|r| Ok(SpendAuthRequest { action_index: r.action_index, alpha: fixed::<32>(&r.alpha, "alpha")? }))
+            .collect::<Result<Vec<_>, WireError>>()?;
+        Ok(PreparedBallot { version: self.version, poll, choice: self.choice, bundle, spend_auth })
+    }
+
+    fn calculate_checksum(&self) -> String {
+        let mut copy = self.clone();
+        copy.checksum.clear();
+        let encoded = serde_json::to_vec(&copy).expect("serializing a fixed SDK structure cannot fail");
+        blake3::hash(&encoded).to_hex().to_string()
+    }
+}
+
 fn decode(value: &str, field: &'static str) -> Result<Vec<u8>, WireError> {
     hex::decode(value).map_err(|_| WireError::BadHex(field))
 }
@@ -229,6 +293,30 @@ mod tests {
         wire.checksum = String::new();
         wire.checksum = wire.calculate_checksum();
         assert!(matches!(wire.to_typed(), Err(WireError::UnsupportedVersion(1))));
+    }
+
+    #[test]
+    fn ballot_envelope_roundtrips_and_detects_tampering() {
+        let original = PreparedBallot {
+            version: PreparedBallot::VERSION,
+            poll: vec![1, 2, 3],
+            choice: 1,
+            bundle: typed().bundle,
+            spend_auth: vec![SpendAuthRequest { action_index: 0, alpha: [9; 32] }],
+        };
+        let wire = PreparedBallotEnvelope::from_typed(&original);
+        let json = serde_json::to_string(&wire).unwrap();
+        for key in ["\"format\":\"zkas-prepared-ballot\"", "\"version\":1", "\"poll\":\"010203\"", "\"choice\":1", "\"spendAuth\":[{\"actionIndex\":0,"] {
+            assert!(json.contains(key), "wire layout changed: {key} missing from {json}");
+        }
+        let restored = serde_json::from_str::<PreparedBallotEnvelope>(&json).unwrap().to_typed().unwrap();
+        assert_eq!((restored.poll, restored.choice, restored.bundle, restored.spend_auth), (original.poll, 1, original.bundle, original.spend_auth));
+        let mut flipped = wire.clone();
+        flipped.choice = 0;
+        assert!(matches!(flipped.to_typed(), Err(WireError::ChecksumMismatch)));
+        let mut as_payment = wire;
+        as_payment.format = PreparedPaymentEnvelope::FORMAT.into();
+        assert!(matches!(as_payment.to_typed(), Err(WireError::WrongFormat)));
     }
 
     /// The exact serialized form is a cross-language contract: the TypeScript
