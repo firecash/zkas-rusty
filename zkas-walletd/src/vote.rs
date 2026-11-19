@@ -28,7 +28,9 @@
 //! decision: building a ballot reveals the voting notes' nullifiers to whoever receives it.
 
 use super::*;
-use kaspa_shielded_core::vote::{MAX_BALLOT_NOTES, Poll, VoteBuildError, build_ballot, check_ballot, finalize_ballot, prepare_ballot};
+use kaspa_shielded_core::vote::{
+    MAX_BALLOT_NOTES, Poll, VoteBuildError, build_ballot, check_ballot, check_ballot_signatures, finalize_ballot, prepare_ballot,
+};
 use zkas_sdk::{PreparedBallot as SdkPreparedBallot, PreparedBallotEnvelope};
 
 type ApiError = (StatusCode, Json<serde_json::Value>);
@@ -207,7 +209,7 @@ async fn select(state: &Arc<AppState>, w: &Wallet, poll: &Poll, positions: &[u64
                     )
                 })?,
             };
-            inputs.push((n.note.clone(), path));
+            inputs.push((n.note, path));
         }
     }
     Ok(Selection { inputs, weight, all, all_weight, spent_since_snapshot })
@@ -274,12 +276,12 @@ pub(crate) async fn weight(
     headers: HeaderMap,
     Json(req): Json<VoteReq>,
 ) -> Result<Json<WeightResp>, ApiError> {
-    let poll = parse_poll(&state, &req.poll_hex)?;
-    let w = tracked_wallet(&state, &headers).await?;
-    let sel = select(&state, &w, &poll, &[]).await?;
     if req.exclude.len() > MAX_EXCLUDED {
         return Err(err(StatusCode::BAD_REQUEST, "too many excluded positions"));
     }
+    let poll = parse_poll(&state, &req.poll_hex)?;
+    let w = tracked_wallet(&state, &headers).await?;
+    let sel = select(&state, &w, &poll, &[]).await?;
     let free: Vec<_> = sel.all.iter().filter(|n| !req.exclude.contains(&n.0)).collect();
     let groups = free
         .chunks(MAX_BALLOT_NOTES)
@@ -381,26 +383,34 @@ pub(crate) struct FinishResp {
 }
 
 pub(crate) async fn finish(Json(req): Json<SubmitReq>) -> Result<Json<FinishResp>, ApiError> {
-    let session = {
-        let now = std::time::Instant::now();
-        let mut guard = BALLOT_SESSIONS.lock().await;
-        let map = guard.get_or_insert_with(HashMap::new);
-        map.retain(|_, s| now.duration_since(s.created) < PREPARED_TTL);
-        map.remove(&req.session)
-    };
-    let BallotSession { prepared, poll, choice, .. } =
-        session.ok_or_else(|| err(StatusCode::NOT_FOUND, "no such prepared ballot (expired or already finished)"))?;
-    let action_count = prepared.effects.actions.len();
     let mut sigs: Vec<(usize, [u8; SIG_LEN])> = Vec::with_capacity(req.sigs.len());
     for s in &req.sigs {
         let sig = unhex(&s.sig)
             .and_then(|b| <[u8; SIG_LEN]>::try_from(b.as_slice()).ok())
             .ok_or_else(|| err(StatusCode::BAD_REQUEST, "each sig must be 64 bytes of hex"))?;
-        if s.index >= action_count {
-            return Err(err(StatusCode::BAD_REQUEST, format!("signature names action {} but this ballot has {action_count}", s.index)));
-        }
         sigs.push((s.index, sig));
     }
+    // The session is taken only for signatures that will finalize: a malformed, missing or wrong
+    // signature is refused while the proved ballot stays, so the device can sign again without the
+    // daemon proving again. The check is a few signature verifications, no proof.
+    let session = {
+        let now = std::time::Instant::now();
+        let mut guard = BALLOT_SESSIONS.lock().await;
+        let map = guard.get_or_insert_with(HashMap::new);
+        map.retain(|_, s| now.duration_since(s.created) < PREPARED_TTL);
+        let s = map.get(&req.session).ok_or_else(|| err(StatusCode::NOT_FOUND, "no such prepared ballot (expired or already finished)"))?;
+        let mut wanted: Vec<usize> = s.prepared.spend_auth_requests.iter().map(|(i, _)| *i).collect();
+        let mut given: Vec<usize> = sigs.iter().map(|(i, _)| *i).collect();
+        wanted.sort_unstable();
+        given.sort_unstable();
+        if given != wanted {
+            return Err(err(StatusCode::BAD_REQUEST, format!("this ballot needs exactly one signature for each of actions {wanted:?}, got {given:?}")));
+        }
+        check_ballot_signatures(&s.poll, s.choice, &s.prepared.effects, &sigs)
+            .map_err(|_| err(StatusCode::BAD_REQUEST, "a signature does not verify for this ballot; nothing was used up, sign again"))?;
+        map.remove(&req.session).expect("present: looked up under the same lock")
+    };
+    let BallotSession { prepared, poll, choice, .. } = session;
     // Finalizing and the check below verify a Halo 2 proof: off the async runtime.
     let body = tokio::task::spawn_blocking(move || {
         let body = finalize_ballot(prepared, choice, sigs).map_err(|e| format!("{e}"))?;
