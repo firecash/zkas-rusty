@@ -15,6 +15,11 @@ over HTTP and an optional ballot relay). walletd builds ballots for the wallets 
 spent by then (their count and a hash of the set), a window of DAA scores in which ballots count,
 a minimum weight, a title and 2 to 32 choices. Its id is the hash of its canonical bytes, so
 nothing about it can change. The snapshot facts are checkable by anyone with an archival node.
+`create` takes a **checkpoint** block as the snapshot by default: a chain block whose DAA score is a
+multiple of 1,000. Every node keeps the tree of those blocks for good once it has run through them,
+so pruned nodes can check such a poll too (`--any-block` takes the last chain block instead; only
+archival nodes can then check it). About 4 in 10 multiples of 1,000 carry a chain block, so the
+snapshot usually lands a few thousand scores or less below the one asked for.
 
 **Ballot.** An Orchard spend bundle that is never broadcast. It spends up to 4 of the voter's
 notes against the snapshot root, pays zero to the voter, and declares the notes' total as its fee:
@@ -40,7 +45,9 @@ pays the ballot box, read the ballot and count it when:
 6. none of its notes is in a ballot counted earlier (the first ballot for a note wins).
 
 The result is the weight per choice. It is final once the closing score is deeper than the
-finality depth.
+finality depth. `serve` then counts the poll once more from the opening and marks it final only
+when that count reaches the close, so a reorganization after the close is never left in a final
+result.
 
 ## What a ballot reveals
 
@@ -54,8 +61,11 @@ service in the hosted flow) learns the vote before it is posted.
 - One ballot carries at most 4 notes; a wallet with more posts several. Holders of many small notes
   (miners) should merge them before the snapshot.
 - A block holds one carrier, so the chain carries about one ballot per second.
-- Counting needs the bodies of the blocks in the poll's window (pruned after 30 hours on ordinary
-  nodes) and the spent set at the snapshot. The set is rebuilt from a node that serves shielded
+- Counting needs the bodies of the carriers in the poll's window (pruned after 30 hours on ordinary
+  nodes) and the spent set at the snapshot. `serve` keeps every carrier it reads in
+  `DIR/carriers/`, and `tally --archive DIR` does the same, so a count can start again on a pruned
+  node. A kept body is used only if it matches, action for action, the compact records the node
+  keeps for good for that transaction; a damaged or altered archive cannot change a count. The set is rebuilt from a node that serves shielded
   history from genesis (`--archival`), or read from a file anyone can hand over
   (`create --spent-out`, `tally --spent-file`): the poll carries the set's hash, so a wrong file is
   refused. A node that no longer keeps the snapshot block's tree cannot check the poll's stated
@@ -67,20 +77,24 @@ service in the hosted flow) learns the vote before it is posted.
 
 ```
 zkas-vote -s HOST:PORT snapshot --below-daa N
-zkas-vote create --title T --choice yes --choice no --snapshot-below-daa N --open-daa A --close-daa B [--min-weight SOMPI] [--text FILE] [--spent-out FILE]
+zkas-vote create --title T --choice yes --choice no --snapshot-below-daa N [--any-block] --open-daa A --close-daa B [--min-weight SOMPI] [--text FILE] [--spent-out FILE]
 zkas-vote show   --poll HEX|@FILE
 zkas-vote announce --poll HEX --seed-stdin          # publish the definition on chain
 zkas-vote polls  --since-daa N                      # definitions found on chain
 zkas-vote weight --poll HEX --seed-stdin
 zkas-vote cast   --poll HEX --choice yes --seed-stdin [--ballots K] [--out PREFIX]
 zkas-vote post   --poll HEX --ballot FILE --seed-stdin
-zkas-vote tally  --poll HEX [--spent-file FILE] [--verbose]
-zkas-vote serve  --polls-dir DIR [--relay-seed-file FILE]
+zkas-vote tally  --poll HEX [--spent-file FILE] [--archive DIR] [--verbose]
+zkas-vote serve  --polls-dir DIR [--relay-seed-file FILE] [--list-unchecked]
 ```
 
 A seed is always read from standard input, never from the command line.
 
-`serve` lists the polls whose definitions (hex) are in `DIR/*.poll` and answers:
+`serve` lists the polls whose definitions (hex) are in `DIR/*.poll` and answers as below. A poll
+whose snapshot this node cannot check (it no longer keeps that block's tree) is not listed: a poll
+with a false root would count forged ballots. Check it on an archival node with `show`, then pass
+`--list-unchecked`. Every node call is bounded to 60 seconds, so a stalled node delays a pass or a
+request by that much at most.
 
 ```
 GET  /health
@@ -90,10 +104,20 @@ POST /polls/:id/ballot   {"ballot_hex": "..."}   ->   {"txid": "..."}
 ```
 
 A refused ballot answers `{"error": "...", "code": "..."}` with `code` one of `no_relay` (post it
-with a wallet), `not_open`, `already_voted`, `spent_at_snapshot`. Any origin may call the service.
+with a wallet), `not_open`, `already_voted` (a note of the ballot is in **another** ballot),
+`spent_at_snapshot`. The same ballot handed in again is not refused: the answer names the
+transaction that already carries it, with `"already_posted": true`, whoever posted it. So a wallet
+whose answer was lost hands the same ballot in again and learns where it is. Any origin may call
+the service.
+
+While a count starts again (after a reorganization or a failed node call), `/polls` keeps showing
+the last good count, with `"recounting": true`, until the new count has caught up.
 
 The relay pays the carrier fee from its own wallet. It posts only ballots that will count (it runs
 the tally's checks first), of at least `--relay-min-weight`, at most `--relay-max-per-poll` per poll.
+The checks that need no proof (shape, weight, spent and voted notes) come first; proofs are checked
+two at a time, and a request that waits more than 10 seconds for its turn is told to retry. Put the
+service behind a proxy with a per-address request limit before opening it to the public.
 It cannot change a vote; it can decline to post one, and then any wallet can.
 
 ## Wallet service (walletd)

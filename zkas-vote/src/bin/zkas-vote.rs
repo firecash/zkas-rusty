@@ -37,8 +37,10 @@ enum Cmd {
         #[arg(long)]
         below_daa: u64,
     },
-    /// Define a poll whose snapshot is the last chain block strictly below `--snapshot-below-daa`.
-    /// Prints the definition as hex (the form every other command takes) and its id.
+    /// Define a poll whose snapshot is the last checkpoint chain block (a DAA score that is a
+    /// multiple of 1,000) strictly below `--snapshot-below-daa`: every node that ran through that
+    /// block keeps its tree, so pruned nodes can check the poll too. Prints the definition as hex
+    /// (the form every other command takes) and its id.
     Create {
         #[arg(long)]
         title: String,
@@ -47,6 +49,10 @@ enum Cmd {
         choices: Vec<String>,
         #[arg(long)]
         snapshot_below_daa: u64,
+        /// Take the last chain block below `--snapshot-below-daa` even if it is not a checkpoint.
+        /// Only archival nodes can then check the poll.
+        #[arg(long)]
+        any_block: bool,
         /// First DAA score at which a posted ballot counts.
         #[arg(long)]
         open_daa: u64,
@@ -138,6 +144,11 @@ enum Cmd {
         /// Most ballots the relay pays for per poll.
         #[arg(long, default_value_t = 10_000)]
         relay_max_per_poll: u64,
+        /// List polls whose snapshot this node cannot check (it no longer keeps that block's
+        /// tree). Only after checking them on an archival node (`zkas-vote show`): a poll with a
+        /// false snapshot root would count forged ballots.
+        #[arg(long)]
+        list_unchecked: bool,
     },
     /// Count the poll. Needs the block bodies of the poll's window, and the snapshot's spent
     /// set: from `--spent-file`, else rebuilt from a node that serves history from genesis.
@@ -149,6 +160,11 @@ enum Cmd {
         /// rebuild.
         #[arg(long)]
         spent_file: Option<String>,
+        /// Keep the carrier bodies read here, and read them from here first (a body is used only
+        /// if it matches the chain's records). Lets a count run on a node that has pruned the
+        /// bodies, from an archive this or another tally kept.
+        #[arg(long)]
+        archive: Option<String>,
         /// List every ballot.
         #[arg(long)]
         verbose: bool,
@@ -250,8 +266,11 @@ async fn main() {
                 None => println!("spent notes: unknown to this node for that block"),
             }
         }
-        Cmd::Create { title, choices, snapshot_below_daa, open_daa, close_daa, min_weight, text, spent_out } => {
-            let s = ok(node.snapshot_below(snapshot_below_daa).await);
+        Cmd::Create { title, choices, snapshot_below_daa, any_block, open_daa, close_daa, min_weight, text, spent_out } => {
+            let s = ok(if any_block { node.snapshot_below(snapshot_below_daa).await } else { node.checkpoint_below(snapshot_below_daa).await });
+            if !kaspa_shielded_core::vote::is_checkpoint_snapshot(s.daa) {
+                eprintln!("warning: the snapshot is not a checkpoint block; only archival nodes will be able to check this poll");
+            }
             eprintln!("replaying the chain to the snapshot to fix its spent set...");
             let spent = ok(node.spent_set_at(&s, |at, to| eprintln!("  daa {at} of {to}")).await);
             if let Some(path) = &spent_out {
@@ -387,7 +406,7 @@ async fn main() {
                 println!("posted in transaction {}", hex(&txid));
             }
         }
-        Cmd::Serve { listen, polls_dir, tick_secs, relay_seed_file, relay_min_weight, relay_max_per_poll } => {
+        Cmd::Serve { listen, polls_dir, tick_secs, relay_seed_file, relay_min_weight, relay_max_per_poll, list_unchecked } => {
             let relay_seed = relay_seed_file.map(|path| {
                 let text = std::fs::read_to_string(&path).unwrap_or_else(|e| fatal(format!("cannot read {path}: {e}")));
                 unhex(&text).and_then(|v| <[u8; 32]>::try_from(v).ok()).unwrap_or_else(|| fatal(format!("{path} must hold 64 hex characters")))
@@ -399,10 +418,15 @@ async fn main() {
                 relay_seed,
                 relay_min_weight,
                 relay_max_per_poll,
+                list_unchecked,
             };
             ok(zkas_vote::serve::serve(node, cfg).await);
         }
-        Cmd::Tally { poll, spent_file, verbose } => {
+        Cmd::Tally { poll, spent_file, archive, verbose } => {
+            let node = match archive {
+                Some(dir) => ok(node.with_archive(dir.into())),
+                None => node,
+            };
             let poll = read_poll(&poll);
             let from_file = spent_file.as_ref().and_then(|p| std::fs::read(p).ok()).and_then(|b| SpentSet::from_file_bytes(&b, &poll));
             let spent = match from_file {

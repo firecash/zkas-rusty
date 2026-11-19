@@ -25,7 +25,7 @@ use kaspa_shielded_core::bundle::ShieldedBundle;
 use kaspa_shielded_core::coinbase::{CoinbaseNoteDesc, derive_coinbase_note_desc};
 use kaspa_shielded_core::tree::{FrontierState, GlobalTree, NoteCommitmentTree};
 use kaspa_shielded_core::vote::{
-    BoxKind, BoxMessage, CarrierError, MAX_BALLOT_NOTES, Offered, Poll, Tally, build_ballot, compact_box_hits, spent_set_hash,
+    BoxKind, BoxMessage, CarrierError, MAX_BALLOT_NOTES, Offered, Poll, Tally, ballot_id, build_ballot, compact_box_hits, spent_set_hash,
 };
 use kaspa_shielded_core::wallet::CompactActionRecord;
 use kaspa_shielded_core::wallet::build::{SendShape, build_wallet_payment_multi_anchored_with};
@@ -46,6 +46,30 @@ const ANCHOR_SLACK: u64 = 30;
 /// How long a note stays set aside after a carrier spent it without the spend being seen on
 /// chain. Past the anchor age bound a carrier can no longer be mined, so the note is free again.
 const HOLD: std::time::Duration = std::time::Duration::from_secs(8 * 3600);
+/// Longest one node call may take. The gRPC client fails a call only at its own 500 s timeout,
+/// so without this a half-open connection stalls a tally pass or a relay request for minutes
+/// (walletd bounds its node calls the same way).
+const CALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+/// Most selected-chain checkpoints [`Node::checkpoint_below`] steps back through before giving up.
+const CHECKPOINT_SEARCH: u64 = 64;
+
+/// Run one node call under [`CALL_TIMEOUT`].
+async fn deadline<T, E: std::fmt::Display>(what: &str, call: impl std::future::Future<Output = Result<T, E>>) -> Result<T, String> {
+    match tokio::time::timeout(CALL_TIMEOUT, call).await {
+        Ok(Ok(v)) => Ok(v),
+        Ok(Err(e)) => Err(format!("{what} failed: {e}")),
+        Err(_) => Err(format!("{what} did not answer within {} s", CALL_TIMEOUT.as_secs())),
+    }
+}
+
+/// Whether a full bundle is the one the chain's permanent compact records describe for its
+/// transaction: the same actions, field for field. The memos are not in the records, but every
+/// chunk the ballot box reads is bound to its memo by the note's diversifier
+/// ([`kaspa_shielded_core::vote::chunk_diversifier`]), and the diversifier is in the records.
+/// So a carrier body that passes this, from any source, reads to the same message the chain holds.
+fn matches_records(bundle: &ShieldedBundle, records: &[CompactActionRecord]) -> bool {
+    bundle.actions.len() == records.len() && bundle.actions.iter().zip(records).all(|(a, r)| CompactActionRecord::from_wire(a) == *r)
+}
 
 /// The note tree and spent set after one selected-chain block, as the node reports them.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -116,7 +140,7 @@ impl SpentSet {
     /// sorted, distinct and exactly the set `poll` names, so a copy of the set is never a
     /// different answer than the replay, only a shortcut for it.
     pub fn from_file_bytes(bytes: &[u8], poll: &Poll) -> Option<Self> {
-        if bytes.len() % 32 != 0 {
+        if !bytes.len().is_multiple_of(32) {
             return None;
         }
         let v: Vec<[u8; 32]> = bytes.chunks_exact(32).map(|c| c.try_into().expect("32 bytes")).collect();
@@ -163,11 +187,22 @@ pub struct TallyRun {
     pub unreadable: u64,
     /// The chain has passed the poll's closing score; nothing more will be counted.
     pub closed: bool,
+    /// Every counted ballot by its id ([`ballot_id`]), with the carrier that brought it. A wallet
+    /// that hands in a ballot already counted is answered with that carrier.
+    pub counted_ids: std::collections::HashMap<[u8; 32], [u8; 32]>,
 }
 
 impl TallyRun {
     pub fn new(poll: Poll) -> Self {
-        TallyRun { tally: Tally::new(poll), cursor: None, counted_to_daa: 0, ballots: Vec::new(), unreadable: 0, closed: false }
+        TallyRun {
+            tally: Tally::new(poll),
+            cursor: None,
+            counted_to_daa: 0,
+            ballots: Vec::new(),
+            unreadable: 0,
+            closed: false,
+            counted_ids: std::collections::HashMap::new(),
+        }
     }
 }
 
@@ -237,7 +272,7 @@ impl SnapshotView {
         let mut inputs = Vec::with_capacity(notes.len());
         for n in notes {
             let path = self.db.witness_path(n.position).ok_or_else(|| format!("no witness for the note at position {}", n.position))?;
-            inputs.push((n.note.clone(), path));
+            inputs.push((n.note, path));
         }
         Ok(inputs.chunks(MAX_BALLOT_NOTES).map(|c| c.to_vec()).collect())
     }
@@ -247,25 +282,42 @@ impl SnapshotView {
 pub struct Node {
     client: GrpcClient,
     params: Params,
+    /// Where carrier bodies are kept once read ([`Node::with_archive`]).
+    archive: Option<std::path::PathBuf>,
 }
 
 impl Node {
     /// Connect to a node's gRPC endpoint (`host:port`).
     pub async fn connect(address: &str) -> Result<Self, String> {
-        let client = GrpcClient::connect_with_args(
-            NotificationMode::Direct,
-            format!("grpc://{address}"),
-            None,
-            true,
-            None,
-            false,
-            Some(500_000),
-            Default::default(),
+        let client = deadline(
+            &format!("connecting to {address}"),
+            GrpcClient::connect_with_args(
+                NotificationMode::Direct,
+                format!("grpc://{address}"),
+                None,
+                true,
+                None,
+                false,
+                Some(500_000),
+                Default::default(),
+            ),
         )
-        .await
-        .map_err(|e| format!("failed to connect to {address}: {e}"))?;
-        let dag = client.get_block_dag_info().await.map_err(|e| format!("get_block_dag_info failed: {e}"))?;
-        Ok(Node { client, params: Params::from(dag.network) })
+        .await?;
+        let dag = deadline("get_block_dag_info", client.get_block_dag_info()).await?;
+        Ok(Node { client, params: Params::from(dag.network), archive: None })
+    }
+
+    /// Keep every carrier body this node reads in `dir`, and read it from there first.
+    ///
+    /// A pruned node drops block bodies after about 30 hours, and with them the memos a ballot
+    /// travels in; the permanent compact records keep only what proves which carriers existed. With
+    /// an archive, a count can start again (after a restart, or a reorganization) on a pruned node.
+    /// A body read back from the archive is used only if it matches the chain's records for its
+    /// transaction (see `matches_records`), so a copied or damaged archive cannot change a count.
+    pub fn with_archive(mut self, dir: std::path::PathBuf) -> Result<Self, String> {
+        std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create the carrier archive {}: {e}", dir.display()))?;
+        self.archive = Some(dir);
+        Ok(self)
     }
 
     pub fn params(&self) -> &Params {
@@ -279,7 +331,7 @@ impl Node {
 
     /// The node's virtual DAA score.
     pub async fn tip_daa(&self) -> Result<u64, String> {
-        Ok(self.client.get_block_dag_info().await.map_err(|e| format!("get_block_dag_info failed: {e}"))?.virtual_daa_score)
+        Ok(deadline("get_block_dag_info", self.client.get_block_dag_info()).await?.virtual_daa_score)
     }
 
     /// The last selected-chain block strictly below `daa` that this node keeps a tree frontier
@@ -288,11 +340,32 @@ impl Node {
     /// the block named.
     pub async fn snapshot_below(&self, daa: u64) -> Result<Snapshot, String> {
         let req = GetShieldedTreeStateRequest { block_hash: None, below_daa_score: Some(daa) };
-        let ts = self.client.get_shielded_tree_state_call(None, req).await.map_err(|e| format!("get_shielded_tree_state failed: {e}"))?;
+        let ts = deadline("get_shielded_tree_state", self.client.get_shielded_tree_state_call(None, req)).await?;
         if ts.daa_score >= daa {
             return Err("the node ignored the DAA locator (update the node)".into());
         }
         snapshot_of(&ts)
+    }
+
+    /// The facts of the last selected-chain block strictly below `daa` whose DAA score is a
+    /// multiple of [`kaspa_shielded_core::vote::SNAPSHOT_CHECKPOINT_INTERVAL`]: a block whose tree
+    /// every node that ran through it keeps, so a poll at it can be checked by pruned nodes too.
+    /// About 4 in 10 multiples carry a chain block, so this steps back a few multiples at most.
+    pub async fn checkpoint_below(&self, daa: u64) -> Result<Snapshot, String> {
+        use kaspa_shielded_core::vote::SNAPSHOT_CHECKPOINT_INTERVAL as STEP;
+        let mut k = daa.saturating_sub(1) / STEP;
+        for _ in 0..CHECKPOINT_SEARCH {
+            if k == 0 {
+                break;
+            }
+            // The last chain block at or below k*STEP; a checkpoint only if it sits exactly on it.
+            let s = self.snapshot_below(k * STEP + 1).await?;
+            if s.daa == k * STEP {
+                return Ok(s);
+            }
+            k = s.daa / STEP;
+        }
+        Err(format!("no chain block sits on a multiple of {STEP} below daa {daa} within {CHECKPOINT_SEARCH} tries; pass --any-block"))
     }
 
     /// The facts of one named block, or `None` when this node keeps no frontier for exactly that
@@ -300,9 +373,10 @@ impl Node {
     /// with a later one).
     pub async fn snapshot_at(&self, block: [u8; 32]) -> Result<Option<Snapshot>, String> {
         let hash = RpcHash::from_bytes(block);
-        match self.client.get_shielded_tree_state(Some(hash)).await {
-            Ok(ts) if ts.block_hash == hash => snapshot_of(&ts).map(Some),
-            _ => Ok(None),
+        match tokio::time::timeout(CALL_TIMEOUT, self.client.get_shielded_tree_state(Some(hash))).await {
+            Ok(Ok(ts)) if ts.block_hash == hash => snapshot_of(&ts).map(Some),
+            Ok(_) => Ok(None),
+            Err(_) => Err(format!("get_shielded_tree_state did not answer within {} s", CALL_TIMEOUT.as_secs())),
         }
     }
 
@@ -337,9 +411,12 @@ impl Node {
     }
 
     /// Whether this node serves shielded history from genesis.
-    async fn serves_genesis(&self) -> bool {
+    async fn serves_genesis(&self) -> Result<bool, String> {
         let genesis = self.params.genesis.hash;
-        matches!(self.client.get_shielded_tree_state(Some(genesis)).await, Ok(ts) if ts.block_hash == genesis)
+        match tokio::time::timeout(CALL_TIMEOUT, self.client.get_shielded_tree_state(Some(genesis))).await {
+            Ok(r) => Ok(matches!(r, Ok(ts) if ts.block_hash == genesis)),
+            Err(_) => Err(format!("get_shielded_tree_state did not answer within {} s", CALL_TIMEOUT.as_secs())),
+        }
     }
 
     /// Visit the selected-chain blocks after `start`, oldest first, until `visit` returns `false`
@@ -348,7 +425,7 @@ impl Node {
     pub async fn walk(&self, start: RpcHash, mut visit: impl FnMut(&RpcShieldedChainBlock, u64) -> bool) -> Result<bool, String> {
         let mut low = start;
         loop {
-            let page = self.client.get_shielded_blocks(low, PAGE).await.map_err(|e| format!("get_shielded_blocks from {low} failed: {e}"))?;
+            let page = deadline(&format!("get_shielded_blocks from {low}"), self.client.get_shielded_blocks(low, PAGE)).await?;
             if page.reorged {
                 return Err("the chain reorganized during the scan; run again".into());
             }
@@ -366,7 +443,7 @@ impl Node {
     /// genesis. The replayed leaf count must equal the snapshot's, which ties the set to that
     /// block. Needs a node that serves shielded history from genesis (`--archival`).
     pub async fn spent_set_at(&self, snapshot: &Snapshot, mut progress: impl FnMut(u64, u64)) -> Result<SpentSet, String> {
-        if !self.serves_genesis().await {
+        if !self.serves_genesis().await? {
             return Err("this node does not serve shielded history from genesis; ask an archival node".into());
         }
         let mut nullifiers: Vec<[u8; 32]> = Vec::with_capacity(snapshot.nullifiers.unwrap_or(0) as usize);
@@ -428,8 +505,8 @@ impl Node {
     /// The full bundle of an accepted transaction. Its body sits in the accepting chain block or
     /// in one of that block's mergeset blocks.
     async fn accepted_bundle(&self, chain_block: RpcHash, txid: &RpcHash) -> Result<ShieldedBundle, String> {
-        let pruned = |e| format!("get_block failed: {e}; the node no longer holds this block body, use an archival node");
-        let first = self.client.get_block(chain_block, true).await.map_err(pruned)?;
+        let pruned = |e: String| format!("{e}; the node no longer holds this block body: use an archival node, or a carrier archive (--archive)");
+        let first = deadline("get_block", self.client.get_block(chain_block, true)).await.map_err(pruned)?;
         let mut hashes = Vec::new();
         if let Some(v) = &first.verbose_data {
             hashes.extend(v.merge_set_blues_hashes.iter().copied());
@@ -451,7 +528,7 @@ impl Node {
             if h == chain_block {
                 continue;
             }
-            let block = self.client.get_block(h, true).await.map_err(pruned)?;
+            let block = deadline("get_block", self.client.get_block(h, true)).await.map_err(pruned)?;
             if let Some(b) = find(&block) {
                 return Ok(b);
             }
@@ -472,12 +549,39 @@ impl Node {
                 continue;
             }
             let txid = block.accepted_txids.get(i).ok_or("the node did not name the accepted transactions (update the node)")?;
-            let bundle = self.accepted_bundle(block.hash, txid).await?;
+            let bundle = self.carrier_bundle(block.hash, txid, &records).await?;
             if let Some(msg) = BoxMessage::read(&bundle) {
                 out.push((txid.as_bytes(), msg));
             }
         }
         Ok(out)
+    }
+
+    /// The full body of a carrier: from the archive when one is kept and its copy matches the
+    /// chain's records, else from the node (then archived). A body the node serves that does not
+    /// match its own records is refused.
+    async fn carrier_bundle(&self, chain_block: RpcHash, txid: &RpcHash, records: &[CompactActionRecord]) -> Result<ShieldedBundle, String> {
+        let path = self.archive.as_ref().map(|dir| dir.join(format!("{txid}.carrier")));
+        if let Some(path) = &path
+            && let Ok(bytes) = std::fs::read(path)
+        {
+            match ShieldedBundle::from_bytes(&bytes) {
+                Ok(b) if matches_records(&b, records) => return Ok(b),
+                _ => log::warn!("the archived carrier {txid} does not match the chain's records; reading it from the node"),
+            }
+        }
+        let bundle = self.accepted_bundle(chain_block, txid).await?;
+        if !matches_records(&bundle, records) {
+            return Err(format!("the node served a body for {txid} that does not match its own compact records"));
+        }
+        if let Some(path) = &path {
+            // Written whole or not at all: a reader never sees half a file.
+            let tmp = path.with_extension("carrier.tmp");
+            if let Err(e) = std::fs::write(&tmp, bundle.to_bytes()).and_then(|()| std::fs::rename(&tmp, path)) {
+                log::warn!("cannot archive the carrier {txid}: {e}");
+            }
+        }
+        Ok(bundle)
     }
 
     /// The chain blocks after `start` with a DAA score in `from_daa..=to_daa` that accepted a
@@ -534,7 +638,12 @@ impl Node {
                     Err(_) => run.unreadable += 1,
                     Ok(msg) => match run.tally.offer(&msg, b.daa_score, |n| spent.contains(n)) {
                         Offered::Ignored => {}
-                        outcome => run.ballots.push(BallotRecord { txid, accepted_daa: b.daa_score, outcome }),
+                        outcome => {
+                            if matches!(outcome, Offered::Counted { .. }) {
+                                run.counted_ids.insert(ballot_id(&msg.body), txid);
+                            }
+                            run.ballots.push(BallotRecord { txid, accepted_daa: b.daa_score, outcome })
+                        }
                     },
                 }
             }
@@ -575,7 +684,7 @@ impl Node {
 
     /// The shielded bundles waiting in this node's mempool.
     async fn mempool_bundles(&self) -> Result<Vec<ShieldedBundle>, String> {
-        let entries = self.client.get_mempool_entries(false, false).await.map_err(|e| format!("get_mempool_entries failed: {e}"))?;
+        let entries = deadline("get_mempool_entries", self.client.get_mempool_entries(false, false)).await?;
         Ok(entries
             .into_iter()
             .filter(|e| e.transaction.version == TX_VERSION_SHIELDED)
@@ -592,10 +701,11 @@ impl Node {
         let id = poll.id();
         let mut out = HashSet::new();
         let mut take = |msg: &BoxMessage| {
-            if msg.kind == BoxKind::Ballot && msg.poll_prefix == id[..8] {
-                if let Some(bundle) = msg.body.get(1..).and_then(|b| ShieldedBundle::from_bytes(b).ok()) {
-                    out.extend(bundle.actions.iter().map(|a| a.nullifier));
-                }
+            if msg.kind == BoxKind::Ballot
+                && msg.poll_prefix == id[..8]
+                && let Some(bundle) = msg.body.get(1..).and_then(|b| ShieldedBundle::from_bytes(b).ok())
+            {
+                out.extend(bundle.actions.iter().map(|a| a.nullifier));
             }
         };
         let start = RpcHash::from_bytes(self.snapshot_below(poll.open_daa).await?.block);
@@ -663,12 +773,12 @@ impl Node {
     /// Start a fresh wallet database as far back as this node serves: genesis, else its pruning
     /// point (notes received before that are then invisible; `partial` says so).
     async fn start_db(&self, mut db: WalletDb) -> Result<(WalletDb, RpcHash, bool), String> {
-        if self.serves_genesis().await {
+        if self.serves_genesis().await? {
             return Ok((db, self.params.genesis.hash, false));
         }
-        let dag = self.client.get_block_dag_info().await.map_err(|e| format!("get_block_dag_info failed: {e}"))?;
+        let dag = deadline("get_block_dag_info", self.client.get_block_dag_info()).await?;
         let start = dag.pruning_point_hash;
-        let ts = self.client.get_shielded_tree_state(Some(start)).await.map_err(|e| format!("get_shielded_tree_state({start}) failed: {e}"))?;
+        let ts = deadline(&format!("get_shielded_tree_state({start})"), self.client.get_shielded_tree_state(Some(start))).await?;
         if ts.block_hash != start {
             return Err("the node keeps no tree frontier at its pruning point".into());
         }
@@ -795,7 +905,7 @@ impl Node {
         let path = wallet.db.witness_path(position).ok_or("the paying note has no witness")?;
         // The rule applies by the DAA score of the block that will include the payment.
         let anchor_block = self.params.security_fork_activation.is_active(tip).then_some(wallet.cursor.as_bytes());
-        let (seed, input, network, ctx) = (wallet.seed, (note.note.clone(), path), self.network_domain(), payment_tx_context());
+        let (seed, input, network, ctx) = (wallet.seed, (note.note, path), self.network_domain(), payment_tx_context());
         // Proving takes seconds on every core: off the async runtime.
         let payload = tokio::task::spawn_blocking(move || {
             build_wallet_payment_multi_anchored_with(seed, vec![input], &payees, fee, &network, &ctx, false, anchor_block, SendShape::LEGACY)
@@ -804,7 +914,13 @@ impl Node {
         .map_err(|e| format!("the proving task failed: {e}"))?
         .map_err(|e| format!("building the carrier failed: {e:?}"))?;
         let tx = payment_tx(payload);
-        let id = self.client.submit_transaction(RpcTransaction::from(&tx), false).await.map_err(|e| format!("the node refused the carrier: {e}"))?;
+        // A submit that times out may still have reached the node: the note stays held (below)
+        // either way, so it is never offered to a second carrier while the first may be mined.
+        let submitted = deadline("submit_transaction", self.client.submit_transaction(RpcTransaction::from(&tx), false)).await;
+        if submitted.as_ref().is_err_and(|e| e.contains("did not answer")) {
+            wallet.held.push((position, std::time::Instant::now()));
+        }
+        let id = submitted.map_err(|e| format!("the carrier was not confirmed as submitted: {e}"))?;
         wallet.held.push((position, std::time::Instant::now()));
         Ok(id.as_bytes())
     }
@@ -831,7 +947,7 @@ pub fn hex(bytes: &[u8]) -> String {
 /// Decode hex; `None` on an odd length or a non-hex digit.
 pub fn unhex(s: &str) -> Option<Vec<u8>> {
     let s = s.trim();
-    if s.len() % 2 != 0 {
+    if !s.len().is_multiple_of(2) {
         return None;
     }
     (0..s.len()).step_by(2).map(|i| u8::from_str_radix(s.get(i..i + 2)?, 16).ok()).collect()
@@ -875,6 +991,47 @@ mod tests {
         wrong_count.snapshot_nullifiers = 4;
         assert_eq!(SpentSet::from_file_bytes(&bytes, &wrong_count), None);
         assert_eq!(SpentSet::default().hash(), spent_set_hash([]));
+    }
+
+    /// A carrier body is accepted from an archive only if it is, action for action, the body the
+    /// chain's records describe. The memo part of a ciphertext is not in the records; a change
+    /// there is caught later, by the chunk's diversifier, when the message is read.
+    #[test]
+    fn an_archived_carrier_must_match_the_records() {
+        use kaspa_shielded_core::bundle::{ActionWire, sizes};
+        let action = |seed: u8| ActionWire {
+            nullifier: [seed; 32],
+            rk: [seed.wrapping_add(1); 32],
+            cmx: [seed.wrapping_add(2); 32],
+            cv_net: [seed.wrapping_add(3); 32],
+            ephemeral_key: [seed.wrapping_add(4); 32],
+            enc_ciphertext: [seed.wrapping_add(5); sizes::ENC_CIPHERTEXT],
+            out_ciphertext: [seed.wrapping_add(6); sizes::OUT_CIPHERTEXT],
+            spend_auth_sig: [seed.wrapping_add(7); sizes::SIG],
+        };
+        let bundle = ShieldedBundle {
+            actions: vec![action(10), action(20)],
+            flags: 0,
+            value_balance: 1,
+            anchor: [0; 32],
+            proof: vec![],
+            binding_sig: [0; 64],
+            burn: None,
+            anchor_block: None,
+        };
+        let records: Vec<CompactActionRecord> = bundle.actions.iter().map(CompactActionRecord::from_wire).collect();
+        assert!(matches_records(&bundle, &records));
+        // Another action, one action fewer, a changed nullifier, a changed compact ciphertext prefix.
+        let mut other = bundle.clone();
+        other.actions[1] = action(30);
+        assert!(!matches_records(&other, &records));
+        assert!(!matches_records(&bundle, &records[..1]));
+        let mut nf = bundle.clone();
+        nf.actions[0].nullifier[0] ^= 1;
+        assert!(!matches_records(&nf, &records));
+        let mut enc = bundle.clone();
+        enc.actions[0].enc_ciphertext[0] ^= 1;
+        assert!(!matches_records(&enc, &records));
     }
 
     #[test]
