@@ -11,7 +11,7 @@ use kaspa_shielded_core::message::sign_spend_auth_from_seed;
 use kaspa_shielded_core::verify::{sighash, verify_bundle};
 use kaspa_shielded_core::vote::{
     BallotError, BoxKind, BoxMessage, MAX_BALLOT_NOTES, Offered, Poll, Tally, VoteBuildError, ballot_sighash, build_ballot, check_ballot,
-    chunk_diversifier, compact_box_hits, finalize_ballot, prepare_ballot,
+    check_ballot_signatures, chunk_diversifier, compact_box_hits, finalize_ballot, parse_ballot, prepare_ballot,
 };
 use kaspa_shielded_core::wallet::build::{SendShape, ShieldedKeys, build_wallet_payment_multi_anchored_with, fvk_from_bytes};
 use kaspa_shielded_core::wallet::{CompactActionRecord, fvk_bytes_from_seed};
@@ -80,7 +80,7 @@ fn vote_end_to_end() {
     let mut live = replay(A, &chain);
     let n = live.notes().iter().find(|n| n.value() == 10_000).unwrap();
     let a0_pos = n.position;
-    let pay0 = pay(A, (n.note.clone(), live.witness_path(n.position).unwrap()), &[(addr(B), 5_000, [0u8; 512])], 1_000, [1; 32]);
+    let pay0 = pay(A, (n.note, live.witness_path(n.position).unwrap()), &[(addr(B), 5_000, [0u8; 512])], 1_000, [1; 32]);
     chain.push(Blk { coinbase: vec![cb(A, "a2", 30_000), cb(A, "a3", 20_000)], txs: vec![pay0] });
     ingest(&mut live, &chain[1]);
 
@@ -114,7 +114,7 @@ fn vote_end_to_end() {
 
     // b2: AFTER the snapshot A pays B from a1, and receives a4 (used to pay for posting).
     let n = live.notes().iter().find(|n| n.value() == 50_000).unwrap();
-    let pay1 = pay(A, (n.note.clone(), live.witness_path(n.position).unwrap()), &[(addr(B), 49_000, [0u8; 512])], 1_000, poll.snapshot_block);
+    let pay1 = pay(A, (n.note, live.witness_path(n.position).unwrap()), &[(addr(B), 49_000, [0u8; 512])], 1_000, poll.snapshot_block);
     chain.push(Blk { coinbase: vec![cb(A, "a4", 10_000_000)], txs: vec![pay1] });
     ingest(&mut live, &chain[2]);
     assert!(live.size() > size_s);
@@ -124,13 +124,13 @@ fn vote_end_to_end() {
     let live_weight: u64 = old.iter().map(|n| n.value()).sum();
     assert_eq!(live_weight, 4_000 + 30_000 + 20_000, "a1 was spent after the snapshot: the live wallet lost its weight");
     let inputs_l: Vec<(Note, MerklePath)> =
-        old.iter().map(|n| (n.note.clone(), live.witness_path_at(n.position, size_s).expect("witness at a past size"))).collect();
+        old.iter().map(|n| (n.note, live.witness_path_at(n.position, size_s).expect("witness at a past size"))).collect();
     let t = Instant::now();
     let ballot_l = build_ballot(A, inputs_l.clone(), &poll, 1).expect("ballot from the live wallet");
     println!("ballot L (live wallet, 3 notes): {} bytes in {:.2?}", ballot_l.len(), t.elapsed());
 
     // A witness at the CURRENT size is refused before any proving.
-    let stale: Vec<(Note, MerklePath)> = old.iter().map(|n| (n.note.clone(), live.witness_path(n.position).unwrap())).collect();
+    let stale: Vec<(Note, MerklePath)> = old.iter().map(|n| (n.note, live.witness_path(n.position).unwrap())).collect();
     assert!(matches!(build_ballot(A, stale, &poll, 1), Err(VoteBuildError::NotInSnapshot)));
     assert!(matches!(build_ballot(A, inputs_l.clone(), &poll, 2), Err(VoteBuildError::UnknownChoice)));
     assert!(matches!(build_ballot(A, vec![], &poll, 0), Err(VoteBuildError::NoteCount(0))));
@@ -141,7 +141,7 @@ fn vote_end_to_end() {
         .iter()
         .filter(|n| n.value() == 7)
         .take(1)
-        .map(|n| (n.note.clone(), replay(B, &chain[..2]).witness_path(n.position).unwrap()))
+        .map(|n| (n.note, replay(B, &chain[..2]).witness_path(n.position).unwrap()))
         .collect();
     assert!(matches!(build_ballot(B, dust, &poll, 0), Err(VoteBuildError::TooLight { weight: 7, min: 1_000 })));
 
@@ -150,7 +150,7 @@ fn vote_end_to_end() {
     assert_eq!((view.size(), view.anchor()), (size_s, root_s));
     let view_weight: u64 = view.notes().iter().map(|n| n.value()).sum();
     assert_eq!(view_weight, 4_000 + 50_000 + 30_000 + 20_000, "the replay holds every note unspent at the snapshot, a1 included");
-    let inputs_v: Vec<(Note, MerklePath)> = view.notes().iter().map(|n| (n.note.clone(), view.witness_path(n.position).unwrap())).collect();
+    let inputs_v: Vec<(Note, MerklePath)> = view.notes().iter().map(|n| (n.note, view.witness_path(n.position).unwrap())).collect();
     let fvk = fvk_from_bytes(&fvk_bytes_from_seed(A).unwrap()).unwrap();
     let prepared = prepare_ballot(&fvk, inputs_v, &poll, 0).expect("prover role");
     assert_eq!(prepared.spend_auth_requests.len(), 4, "the device signs the four real spends");
@@ -159,6 +159,16 @@ fn vote_end_to_end() {
     assert_eq!(h, prepared.sighash);
     assert_ne!(h, sighash(&prepared.effects, &CHAIN, b"tx"));
     let sigs: Vec<(usize, [u8; 64])> = prepared.spend_auth_requests.iter().map(|(i, a)| (*i, sign_spend_auth_from_seed(A, *a, h).unwrap())).collect();
+    // The prover checks the signatures before using up its proof: the right ones pass; a flipped
+    // bit, signatures made for the other choice, or one naming an action that does not exist do not.
+    assert_eq!(check_ballot_signatures(&poll, 0, &prepared.effects, &sigs), Ok(()));
+    let mut flipped_bit = sigs.clone();
+    flipped_bit[0].1[5] ^= 1;
+    assert_eq!(check_ballot_signatures(&poll, 0, &prepared.effects, &flipped_bit), Err(BallotError::Invalid));
+    assert_eq!(check_ballot_signatures(&poll, 1, &prepared.effects, &sigs), Err(BallotError::Invalid));
+    let mut nowhere = sigs.clone();
+    nowhere[0].0 = prepared.effects.actions.len();
+    assert_eq!(check_ballot_signatures(&poll, 0, &prepared.effects, &nowhere), Err(BallotError::Invalid));
     let ballot_v = finalize_ballot(prepared, 0, sigs).expect("finalize");
     println!("ballot V (snapshot replay, 4 notes): {} bytes", ballot_v.len());
     assert_eq!(ballot_v.len(), 1 + 2869 + 3156 * 4);
@@ -171,6 +181,11 @@ fn vote_end_to_end() {
     let mut flipped = ballot_v.clone();
     flipped[0] = 1;
     assert_eq!(check_ballot(&poll, &flipped), Err(BallotError::Invalid));
+    // `parse_ballot` checks everything but the proof: it agrees on a good ballot and does NOT
+    // catch a flipped choice. A relay may use it only to refuse early, never to accept.
+    assert_eq!(parse_ballot(&poll, &ballot_v).unwrap().0, checked);
+    assert_eq!(parse_ballot(&poll, &flipped).unwrap().0.choice, 1);
+    assert_eq!(parse_ballot(&poll, &ballot_v[..ballot_v.len() - 1]).map(|p| p.0), Err(BallotError::Malformed));
     let mut other_poll = poll.clone();
     other_poll.title = "another poll at the same snapshot".into();
     assert_eq!(check_ballot(&other_poll, &ballot_v), Err(BallotError::Invalid));
@@ -193,7 +208,7 @@ fn vote_end_to_end() {
     let post = |msg: &BoxMessage| -> ShieldedBundle {
         let payees = msg.payees().unwrap();
         let t = Instant::now();
-        let b = pay(A, (payer.note.clone(), live.witness_path(payer.position).unwrap()), &payees, 50_000, [2; 32]);
+        let b = pay(A, (payer.note, live.witness_path(payer.position).unwrap()), &payees, 50_000, [2; 32]);
         println!("carrier: {} chunks, {} actions, {} bytes, built in {:.2?}", payees.len(), b.actions.len(), b.to_bytes().len(), t.elapsed());
         assert_eq!(BoxMessage::read(&b), Some(Ok(msg.clone())), "the carrier reads back to the message");
         // What survives pruning: the compact records still show one note per chunk in the box.
@@ -243,7 +258,7 @@ fn vote_end_to_end() {
     // A stranger re-posting A's ballot with the choice flipped changes nothing.
     let bdb = replay(B, &chain);
     let n = bdb.notes().iter().find(|n| n.value() == 49_000).unwrap();
-    let forged = pay(B, (n.note.clone(), bdb.witness_path(n.position).unwrap()), &BoxMessage::ballot(&id, flipped).payees().unwrap(), 1_000, [2; 32]);
+    let forged = pay(B, (n.note, bdb.witness_path(n.position).unwrap()), &BoxMessage::ballot(&id, flipped).payees().unwrap(), 1_000, [2; 32]);
     let (totals, offers) = run(&[(&forged, 5), (&c_v, 6)]);
     assert_eq!(totals, vec![104_000, 0]);
     assert_eq!(offers[0], Offered::Rejected(BallotError::Invalid));

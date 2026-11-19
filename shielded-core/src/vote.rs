@@ -59,6 +59,20 @@ pub const MAX_CHUNKS: usize = 37;
 pub const MAX_BODY_LEN: usize = MAX_CHUNKS * CHUNK_PAYLOAD_LEN;
 /// Most notes one ballot votes with: a five-action ballot no longer fits in [`MAX_CHUNKS`].
 pub const MAX_BALLOT_NOTES: usize = 4;
+/// Snapshots should be selected-chain blocks whose DAA score is a multiple of this.
+///
+/// A node deletes a chain block's tree frontier when it prunes the block, except at these
+/// scores (the node's `SHIELDED_FRONTIER_CHECKPOINT_INTERVAL`), which it keeps for as long as it
+/// runs. So any node that was running at such a snapshot, pruned or not, can check a poll's stated
+/// root and leaf count itself; for any other block only an archival node can. Measured on mainnet
+/// (19 Nov 2026): about 4 in 10 multiples of 1,000 carry a chain block, one every ~2,500 scores.
+/// A tool rule, not a validity rule: a poll at another block is still a poll.
+pub const SNAPSHOT_CHECKPOINT_INTERVAL: u64 = 1_000;
+
+/// Whether a snapshot at this DAA score is one every node that ran through it still keeps.
+pub fn is_checkpoint_snapshot(snapshot_daa: u64) -> bool {
+    snapshot_daa.is_multiple_of(SNAPSHOT_CHECKPOINT_INTERVAL)
+}
 /// Value of the note that carries a chunk. Zero: nothing is burned in the unspendable box.
 pub const CHUNK_VALUE: u64 = 0;
 
@@ -393,6 +407,9 @@ pub struct BoxMessage {
     pub body: Vec<u8>,
 }
 
+/// One output of a carrier transaction: the box address, the value, the memo (one chunk).
+pub type CarrierPayee = ([u8; 43], u64, [u8; MEMO_LEN]);
+
 /// Why a transaction that addresses the ballot box does not carry a readable message.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CarrierError {
@@ -444,7 +461,7 @@ impl BoxMessage {
 
     /// The payees of the carrier transaction: one zero-value note per chunk, each to the box
     /// address that commits to its chunk. The payer adds its own input, fee and change.
-    pub fn payees(&self) -> Result<Vec<([u8; 43], u64, [u8; MEMO_LEN])>, CarrierError> {
+    pub fn payees(&self) -> Result<Vec<CarrierPayee>, CarrierError> {
         Ok(self.chunks()?.into_iter().map(|c| (chunk_address(&c), CHUNK_VALUE, c)).collect())
     }
 
@@ -528,6 +545,13 @@ pub fn compact_box_hits(actions: &[crate::wallet::CompactActionRecord]) -> usize
 // Ballots
 // ------------------------------------------------------------------------------------------
 
+/// The identity of a ballot body: a hash of exactly the bytes posted. Two copies of one ballot
+/// have one id, so a relay asked to post a ballot it already posted answers with that carrier
+/// instead of paying for a second one.
+pub fn ballot_id(body: &[u8]) -> [u8; 32] {
+    hash32(b"zkas_vote_v1_bid", &[body])
+}
+
 /// The bytes posted for a ballot: the choice index, then the bundle.
 pub fn ballot_body(choice: u8, bundle: &ShieldedBundle) -> Vec<u8> {
     let mut v = vec![choice];
@@ -603,6 +627,22 @@ pub fn ballot_sighash(poll: &Poll, choice: u8, bundle: &ShieldedBundle) -> Resul
     Ok(crate::verify::sighash(bundle, &poll.domain(), &choice_context(choice)))
 }
 
+/// Check spend-authorization signatures for a ballot before they are applied: each names an action
+/// of `bundle` and must verify under that action's randomized key `rk` for the ballot's hash.
+///
+/// No proof is involved, so this is cheap. A prover that holds an unsigned ballot runs it before
+/// finalizing, so a wrong or malformed signature is refused without using up the proof it built.
+pub fn check_ballot_signatures(poll: &Poll, choice: u8, bundle: &ShieldedBundle, sigs: &[(usize, [u8; 64])]) -> Result<(), BallotError> {
+    use orchard::primitives::redpallas::{Signature, SpendAuth, VerificationKey};
+    let sighash = ballot_sighash(poll, choice, bundle)?;
+    for (index, sig) in sigs {
+        let action = bundle.actions.get(*index).ok_or(BallotError::Invalid)?;
+        let rk = VerificationKey::<SpendAuth>::try_from(action.rk).map_err(|_| BallotError::Invalid)?;
+        rk.verify(&sighash, &Signature::<SpendAuth>::from(*sig)).map_err(|_| BallotError::Invalid)?;
+    }
+    Ok(())
+}
+
 /// A ballot that passed every check that depends on the ballot alone.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CheckedBallot {
@@ -612,16 +652,28 @@ pub struct CheckedBallot {
     pub nullifiers: Vec<[u8; 32]>,
 }
 
+/// Parse a ballot body for `poll` and run every check that needs no proof verification: it
+/// parses, names an existing choice, is anchored at the snapshot, burns nothing and weighs
+/// enough. The result is NOT verified: its proof and signatures may still be invalid.
+///
+/// A relay uses this to refuse a ballot whose notes have already voted, or were spent at the
+/// snapshot, before paying for the proof check ([`check_ballot`]).
+pub fn parse_ballot(poll: &Poll, body: &[u8]) -> Result<(CheckedBallot, ShieldedBundle), BallotError> {
+    let (&choice, bytes) = body.split_first().ok_or(BallotError::Malformed)?;
+    let bundle = ShieldedBundle::from_bytes_at(bytes, true).map_err(|_| BallotError::Malformed)?;
+    let weight = check_ballot_shape(poll, choice, &bundle)?;
+    let checked = CheckedBallot { choice, weight, nullifiers: bundle.actions.iter().map(|a| a.nullifier).collect() };
+    Ok((checked, bundle))
+}
+
 /// Parse and fully verify a ballot body for `poll`: shape, proof and signatures. What remains for
 /// the tally is the state it alone knows: the spent set at the snapshot and earlier ballots.
 #[cfg(feature = "circuit-core")]
 pub fn check_ballot(poll: &Poll, body: &[u8]) -> Result<CheckedBallot, BallotError> {
-    let (&choice, bytes) = body.split_first().ok_or(BallotError::Malformed)?;
-    let bundle = ShieldedBundle::from_bytes_at(bytes, true).map_err(|_| BallotError::Malformed)?;
-    let sighash = ballot_sighash(poll, choice, &bundle)?;
-    let weight = check_ballot_shape(poll, choice, &bundle)?;
+    let (checked, bundle) = parse_ballot(poll, body)?;
+    let sighash = ballot_sighash(poll, checked.choice, &bundle)?;
     crate::verify::verify_bundle(&bundle, &sighash).map_err(|_| BallotError::Invalid)?;
-    Ok(CheckedBallot { choice, weight, nullifiers: bundle.actions.iter().map(|a| a.nullifier).collect() })
+    Ok(checked)
 }
 
 /// The running count of one poll. Feed it every ballot-box message in the order the chain
@@ -891,6 +943,9 @@ mod tests {
         assert_eq!(bad(&|p| p.close_daa = p.open_daa - 1), Err(PollError::BadWindow));
         assert_eq!(bad(&|p| p.snapshot_leaves = 0), Err(PollError::BadSnapshot));
         assert!(ok.is_open_at(1_600) && ok.is_open_at(90_000) && !ok.is_open_at(1_599) && !ok.is_open_at(90_001));
+        // The checkpoint rule is advice to the tools, not a validity rule.
+        assert!(is_checkpoint_snapshot(ok.snapshot_daa) && !is_checkpoint_snapshot(1_001));
+        assert_eq!(bad(&|p| p.snapshot_daa = 1_001), Ok(()));
     }
 
     /// The ballot box key is a consensus-like constant of the voting protocol: every wallet and
