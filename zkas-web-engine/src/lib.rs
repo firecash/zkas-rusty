@@ -916,11 +916,16 @@ impl Engine {
     /// snapshot still counts in the poll, but is no longer in this wallet and is not included.
     /// Returns `{poll_id, weight_sompi, notes, groups: [{positions, weight_sompi}]}`: one group
     /// (up to 4 notes, largest first) per ballot, to pass to [`Engine::prepare_ballot`].
-    pub fn vote_weight(&self, poll_hex: &str) -> Result<String, String> {
+    /// `exclude_json` is a list of positions to leave out of the groups (notes already voted
+    /// with): the grouping shifts when the wallet spends a note, so a caller names what it has
+    /// used instead of remembering old groups. `weight_sompi` and `notes` cover every note.
+    pub fn vote_weight(&self, poll_hex: &str, exclude_json: &str) -> Result<String, String> {
         let poll = self.vote_poll(poll_hex)?;
+        let exclude: Vec<u64> = serde_json::from_str(exclude_json).map_err(|e| format!("bad positions: {e}"))?;
         let notes = self.vote_notes(&poll);
         let weight: u128 = notes.iter().map(|n| n.value() as u128).sum();
-        let groups: Vec<serde_json::Value> = notes
+        let free: Vec<_> = notes.iter().filter(|n| !exclude.contains(&n.position)).collect();
+        let groups: Vec<serde_json::Value> = free
             .chunks(kaspa_shielded_core::vote::MAX_BALLOT_NOTES)
             .map(|g| {
                 serde_json::json!({
@@ -1366,8 +1371,13 @@ mod send_tests {
             choices: vec!["yes".into(), "no".into()],
         };
         let poll_hex = hex::encode(poll.to_bytes());
-        let w: serde_json::Value = serde_json::from_str(&e.vote_weight(&poll_hex).unwrap()).unwrap();
+        let w: serde_json::Value = serde_json::from_str(&e.vote_weight(&poll_hex, "[]").unwrap()).unwrap();
         assert_eq!((w["weight_sompi"].as_str().unwrap(), w["notes"].as_u64().unwrap(), w["groups"].as_array().unwrap().len()), ("3000000000", 6, 2));
+        // A coin already voted with is left out and the rest regrouped; the totals still cover it.
+        let used = w["groups"][0]["positions"][1].as_u64().unwrap();
+        let rest: serde_json::Value = serde_json::from_str(&e.vote_weight(&poll_hex, &format!("[{used}]")).unwrap()).unwrap();
+        let listed: Vec<u64> = rest["groups"].as_array().unwrap().iter().flat_map(|g| g["positions"].as_array().unwrap().iter().map(|p| p.as_u64().unwrap())).collect();
+        assert_eq!((listed.len(), listed.contains(&used), rest["notes"].as_u64().unwrap()), (5, false, 6));
 
         // Six coins are two ballots: four coins, then two. Both count; together the whole weight.
         let mut tally = Tally::new(poll.clone());
@@ -1405,7 +1415,7 @@ mod send_tests {
         // A poll of another network, or whose snapshot root is not this chain's, yields nothing.
         let mut other = poll.clone();
         other.network = [9; 32];
-        assert!(e.vote_weight(&hex::encode(other.to_bytes())).unwrap_err().contains("another network"));
+        assert!(e.vote_weight(&hex::encode(other.to_bytes()), "[]").unwrap_err().contains("another network"));
         let mut bogus = poll.clone();
         bogus.snapshot_root = [7; 32];
         assert!(e.prepare_ballot(&hex::encode(sk), &hex::encode(bogus.to_bytes()), 0, &first).unwrap_err().contains("snapshot root"));

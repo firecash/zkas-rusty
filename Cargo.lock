@@ -10239,6 +10239,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+ "tower-http",
  "zkas-wallet-engine",
 ]
 

@@ -46,6 +46,8 @@ static BALLOT_SESSIONS: Mutex<Option<HashMap<String, BallotSession>>> = Mutex::c
 const MAX_BALLOT_SESSIONS: usize = 64;
 /// Most ballot groups `/api/vote/weight` lists.
 const MAX_GROUPS_LISTED: usize = 256;
+/// Most positions `/api/vote/weight` takes in `exclude` (every note of the listed groups).
+const MAX_EXCLUDED: usize = MAX_GROUPS_LISTED * MAX_BALLOT_NOTES;
 
 #[derive(Deserialize)]
 pub(crate) struct VoteReq {
@@ -63,6 +65,11 @@ pub(crate) struct VoteReq {
     /// built from different groups never share a note.
     #[serde(default)]
     positions: Vec<u64>,
+    /// `/weight` only: positions to leave out of `groups` (the notes the caller already voted
+    /// with). The grouping shifts when the wallet spends a note, so a caller that casts its
+    /// ballots over time names what it has used instead of remembering old groups.
+    #[serde(default)]
+    exclude: Vec<u64>,
 }
 
 #[derive(Serialize)]
@@ -71,7 +78,7 @@ pub(crate) struct WeightResp {
     /// Value of every note the wallet still holds from the snapshot, in sompi.
     weight_sompi: String,
     notes: usize,
-    /// Ballots needed to vote with all of them.
+    /// Ballots needed to vote with all of them (all but the excluded ones).
     ballots: usize,
     /// The notes as ballots: groups of at most 4 tree positions, largest notes first. Pass one
     /// group to `/api/vote/prepare` (or `/api/vote/ballot`) per ballot. At most
@@ -270,8 +277,11 @@ pub(crate) async fn weight(
     let poll = parse_poll(&state, &req.poll_hex)?;
     let w = tracked_wallet(&state, &headers).await?;
     let sel = select(&state, &w, &poll, &[]).await?;
-    let groups = sel
-        .all
+    if req.exclude.len() > MAX_EXCLUDED {
+        return Err(err(StatusCode::BAD_REQUEST, "too many excluded positions"));
+    }
+    let free: Vec<_> = sel.all.iter().filter(|n| !req.exclude.contains(&n.0)).collect();
+    let groups = free
         .chunks(MAX_BALLOT_NOTES)
         .take(MAX_GROUPS_LISTED)
         .map(|g| VoteGroup { positions: g.iter().map(|n| n.0).collect(), weight_sompi: g.iter().map(|n| n.1).sum::<u64>().to_string() })
@@ -280,7 +290,7 @@ pub(crate) async fn weight(
         poll_id: hex(&poll.id()),
         weight_sompi: sel.all_weight.to_string(),
         notes: sel.all.len(),
-        ballots: sel.all.len().div_ceil(MAX_BALLOT_NOTES),
+        ballots: free.len().div_ceil(MAX_BALLOT_NOTES),
         groups,
         spent_since_snapshot: sel.spent_since_snapshot,
     }))

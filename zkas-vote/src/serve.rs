@@ -84,6 +84,12 @@ fn api_err(code: StatusCode, msg: impl Into<String>) -> ApiError {
     (code, Json(json!({ "error": msg.into() })))
 }
 
+/// A refusal a wallet acts on without reading the sentence: `code` is one of `no_relay` (post
+/// the ballot yourself), `not_open`, `already_voted` and `spent_at_snapshot`.
+fn refusal(status: StatusCode, code: &str, msg: impl Into<String>) -> ApiError {
+    (status, Json(json!({ "error": msg.into(), "code": code })))
+}
+
 fn poll_json(poll: &Poll) -> Value {
     json!({
         "id": hex(&poll.id()),
@@ -173,7 +179,7 @@ struct RelayReq {
 /// ballot is made first, so the relay only pays for ballots that will count.
 async fn relay_ballot(State(app): State<Arc<App>>, Path(id): Path<String>, Json(req): Json<RelayReq>) -> Result<Json<Value>, ApiError> {
     let id = id.to_ascii_lowercase();
-    let wallet = app.relay.as_ref().ok_or_else(|| api_err(StatusCode::NOT_FOUND, "this service does not relay ballots; post yours with any wallet"))?;
+    let wallet = app.relay.as_ref().ok_or_else(|| refusal(StatusCode::NOT_FOUND, "no_relay", "this service does not relay ballots; post yours with any wallet"))?;
     let body = unhex(&req.ballot_hex).ok_or_else(|| api_err(StatusCode::BAD_REQUEST, "ballot_hex is not hex"))?;
     let tip = app.node.tip_daa().await.map_err(|e| api_err(StatusCode::BAD_GATEWAY, e))?;
 
@@ -185,7 +191,7 @@ async fn relay_ballot(State(app): State<Arc<App>>, Path(id): Path<String>, Json(
     };
     // The carrier must be ACCEPTED inside the window, some blocks from now.
     if !poll.is_open_at(tip) || !poll.is_open_at(tip.saturating_add(SETTLE)) {
-        return Err(api_err(StatusCode::CONFLICT, "the poll is not open"));
+        return Err(refusal(StatusCode::CONFLICT, "not_open", "the poll is not open"));
     }
     let checked = {
         let (poll, body) = (poll.clone(), body.clone());
@@ -195,13 +201,14 @@ async fn relay_ballot(State(app): State<Arc<App>>, Path(id): Path<String>, Json(
             .map_err(|e| api_err(StatusCode::BAD_REQUEST, e.to_string()))?
     };
     if checked.weight < app.cfg.relay_min_weight {
-        return Err(api_err(
+        return Err(refusal(
             StatusCode::FORBIDDEN,
+            "no_relay",
             format!("this relay posts ballots of at least {} sompi; post yours with any wallet", app.cfg.relay_min_weight),
         ));
     }
     if checked.nullifiers.iter().any(|n| spent.contains(n)) {
-        return Err(api_err(StatusCode::CONFLICT, "a note of this ballot was already spent at the snapshot"));
+        return Err(refusal(StatusCode::CONFLICT, "spent_at_snapshot", "a note of this ballot was already spent at the snapshot"));
     }
     // One relay at a time: the wallet lock also orders the duplicate check below.
     let mut wallet = wallet.lock().await;
@@ -210,10 +217,10 @@ async fn relay_ballot(State(app): State<Arc<App>>, Path(id): Path<String>, Json(
         let l = map.get_mut(&id).ok_or_else(|| api_err(StatusCode::NOT_FOUND, "no such poll"))?;
         l.relayed.retain(|_, at| at.elapsed() < RELAY_RESERVE);
         if checked.nullifiers.iter().any(|n| l.run.tally.has_voted(n) || l.relayed.contains_key(n)) {
-            return Err(api_err(StatusCode::CONFLICT, "a note of this ballot has already voted"));
+            return Err(refusal(StatusCode::CONFLICT, "already_voted", "a note of this ballot has already voted"));
         }
         if l.relayed_count >= app.cfg.relay_max_per_poll {
-            return Err(api_err(StatusCode::FORBIDDEN, "this relay's budget for the poll is used up; post yours with any wallet"));
+            return Err(refusal(StatusCode::FORBIDDEN, "no_relay", "this relay's budget for the poll is used up; post yours with any wallet"));
         }
         // Reserve before posting, so a second request with the same notes is refused meanwhile.
         l.relayed.extend(checked.nullifiers.iter().map(|n| (*n, std::time::Instant::now())));
@@ -375,6 +382,13 @@ pub async fn serve(node: Node, cfg: ServeConfig) -> Result<(), String> {
         .route("/polls/:id/ballot", post(relay_ballot))
         // A four-note ballot is 31 KB of hex; nothing larger is a ballot.
         .layer(axum::extract::DefaultBodyLimit::max(64 * 1024))
+        // Public data and a public relay: a wallet page on any origin may use both.
+        .layer(
+            tower_http::cors::CorsLayer::new()
+                .allow_origin(tower_http::cors::Any)
+                .allow_methods([axum::http::Method::GET, axum::http::Method::POST])
+                .allow_headers([axum::http::header::CONTENT_TYPE]),
+        )
         .with_state(app);
     let listener = tokio::net::TcpListener::bind(listen).await.map_err(|e| format!("cannot listen on {listen}: {e}"))?;
     log::info!("zkas-vote serving on {listen}");

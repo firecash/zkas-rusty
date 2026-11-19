@@ -89,6 +89,9 @@ GET  /polls/:id
 POST /polls/:id/ballot   {"ballot_hex": "..."}   ->   {"txid": "..."}
 ```
 
+A refused ballot answers `{"error": "...", "code": "..."}` with `code` one of `no_relay` (post it
+with a wallet), `not_open`, `already_voted`, `spent_at_snapshot`. Any origin may call the service.
+
 The relay pays the carrier fee from its own wallet. It posts only ballots that will count (it runs
 the tally's checks first), of at least `--relay-min-weight`, at most `--relay-max-per-poll` per poll.
 It cannot change a vote; it can decline to post one, and then any wallet can.
