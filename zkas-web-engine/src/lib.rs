@@ -919,9 +919,14 @@ impl Engine {
     /// `exclude_json` is a list of positions to leave out of the groups (notes already voted
     /// with): the grouping shifts when the wallet spends a note, so a caller names what it has
     /// used instead of remembering old groups. `weight_sompi` and `notes` cover every note.
-    pub fn vote_weight(&self, poll_hex: &str, exclude_json: &str) -> Result<String, String> {
+    /// `carriers_json` lists the transaction ids (hex) of the payments this wallet made to post
+    /// its own ballots in this poll: they spend coins that had voted, so they are not what
+    /// `spent_since_snapshot` warns about.
+    pub fn vote_weight(&self, poll_hex: &str, exclude_json: &str, carriers_json: &str) -> Result<String, String> {
         let poll = self.vote_poll(poll_hex)?;
         let exclude: Vec<u64> = serde_json::from_str(exclude_json).map_err(|e| format!("bad positions: {e}"))?;
+        let carriers: Vec<String> = serde_json::from_str(carriers_json).map_err(|e| format!("bad transaction ids: {e}"))?;
+        let carriers: Vec<[u8; 32]> = carriers.iter().map(|t| h32_hex(t)).collect::<Result<_, _>>()?;
         let notes = self.vote_notes(&poll);
         let weight: u128 = notes.iter().map(|n| n.value() as u128).sum();
         let free: Vec<_> = notes.iter().filter(|n| !exclude.contains(&n.position)).collect();
@@ -939,7 +944,7 @@ impl Engine {
             "weight_sompi": weight.to_string(),
             "notes": notes.len(),
             "groups": groups,
-            "spent_since_snapshot": self.spent_since_snapshot(&poll),
+            "spent_since_snapshot": self.spent_since_snapshot(&poll, &exclude, &carriers),
         })
         .to_string())
     }
@@ -1109,14 +1114,19 @@ impl Engine {
         Ok(poll)
     }
 
-    /// Whether coins this wallet held at the snapshot may have left it since: a send after the
-    /// snapshot, or a payment still waiting to be mined that spends a snapshot coin. Those coins
-    /// still count in the poll, but only a replay to the snapshot can vote them, so the screen says
-    /// the weight shown may be short. (Same rule as walletd's `/api/vote/weight`.)
-    fn spent_since_snapshot(&self, poll: &kaspa_shielded_core::vote::Poll) -> bool {
+    /// Whether coins this wallet held at the snapshot may have left it since without voting: a
+    /// send after the snapshot, or a payment still waiting to be mined that spends a snapshot
+    /// coin. Those coins still count in the poll, but only a replay to the snapshot can vote them,
+    /// so the screen says the weight shown may be short. (walletd's `/api/vote/weight` applies the
+    /// first half; its wallets post no ballots of their own.)
+    ///
+    /// The payments that posted this wallet's own ballots (`carriers`) are left out, and so is a
+    /// waiting spend of a coin at `voted`: a carrier's fee is only ever paid with a coin that has
+    /// voted or came after the snapshot ([`Engine::prepare_carrier`]).
+    fn spent_since_snapshot(&self, poll: &kaspa_shielded_core::vote::Poll, voted: &[u64], carriers: &[[u8; 32]]) -> bool {
         use kaspa_shielded_core::walletdb::HistoryKind;
-        self.db.history().iter().any(|h| matches!(h.kind, HistoryKind::Sent) && h.daa_score > poll.snapshot_daa)
-            || self.db.pending_spends().iter().any(|p| p.note.position < poll.snapshot_leaves)
+        self.db.history().iter().any(|h| matches!(h.kind, HistoryKind::Sent) && h.daa_score > poll.snapshot_daa && !carriers.contains(&h.txid))
+            || self.db.pending_spends().iter().any(|p| p.note.position < poll.snapshot_leaves && !voted.contains(&p.note.position))
     }
 
     /// This wallet's notes that were in the tree at the poll's snapshot, largest first.
@@ -1400,11 +1410,11 @@ mod send_tests {
             choices: vec!["yes".into(), "no".into()],
         };
         let poll_hex = hex::encode(poll.to_bytes());
-        let w: serde_json::Value = serde_json::from_str(&e.vote_weight(&poll_hex, "[]").unwrap()).unwrap();
+        let w: serde_json::Value = serde_json::from_str(&e.vote_weight(&poll_hex, "[]", "[]").unwrap()).unwrap();
         assert_eq!((w["weight_sompi"].as_str().unwrap(), w["notes"].as_u64().unwrap(), w["groups"].as_array().unwrap().len()), ("3000000000", 6, 2));
         // A coin already voted with is left out and the rest regrouped; the totals still cover it.
         let used = w["groups"][0]["positions"][1].as_u64().unwrap();
-        let rest: serde_json::Value = serde_json::from_str(&e.vote_weight(&poll_hex, &format!("[{used}]")).unwrap()).unwrap();
+        let rest: serde_json::Value = serde_json::from_str(&e.vote_weight(&poll_hex, &format!("[{used}]"), "[]").unwrap()).unwrap();
         let listed: Vec<u64> = rest["groups"].as_array().unwrap().iter().flat_map(|g| g["positions"].as_array().unwrap().iter().map(|p| p.as_u64().unwrap())).collect();
         assert_eq!((listed.len(), listed.contains(&used), rest["notes"].as_u64().unwrap()), (5, false, 6));
 
@@ -1450,16 +1460,19 @@ mod send_tests {
         // A poll of another network, or whose snapshot root is not this chain's, yields nothing.
         let mut other = poll.clone();
         other.network = [9; 32];
-        assert!(e.vote_weight(&hex::encode(other.to_bytes()), "[]").unwrap_err().contains("another network"));
+        assert!(e.vote_weight(&hex::encode(other.to_bytes()), "[]", "[]").unwrap_err().contains("another network"));
         let mut bogus = poll.clone();
         bogus.snapshot_root = [7; 32];
         assert!(e.prepare_ballot(&hex::encode(sk), &hex::encode(bogus.to_bytes()), 0, &first).unwrap_err().contains("snapshot root"));
 
-        // Once the carrier is sent, a snapshot coin is on its way out: the weight shown may be
-        // short, and the screen says so.
+        // Once the carrier is sent, a snapshot coin is on its way out. It had voted, so the weight
+        // shown is not short on its account; the same spend of a coin that had not voted would be.
         e.mark_sent(&r["positions"].to_string(), &hex::encode([6u8; 32]), r["outflow"].as_u64().unwrap()).unwrap();
-        let after: serde_json::Value = serde_json::from_str(&e.vote_weight(&poll_hex, "[]").unwrap()).unwrap();
-        assert_eq!((after["spent_since_snapshot"].as_bool(), after["notes"].as_u64()), (Some(true), Some(5)));
+        let after: serde_json::Value = serde_json::from_str(&e.vote_weight(&poll_hex, &first, "[]").unwrap()).unwrap();
+        assert_eq!((after["spent_since_snapshot"].as_bool(), after["notes"].as_u64()), (Some(false), Some(5)));
+        let unvoted: serde_json::Value = serde_json::from_str(&e.vote_weight(&poll_hex, "[]", "[]").unwrap()).unwrap();
+        assert_eq!(unvoted["spent_since_snapshot"].as_bool(), Some(true));
+        assert!(e.vote_weight(&poll_hex, "[]", "[\"zz\"]").is_err());
     }
 
     /// One big coin paying a small amount: the change comes back as separate coins (each

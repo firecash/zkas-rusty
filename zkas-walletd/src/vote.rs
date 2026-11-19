@@ -41,11 +41,16 @@ struct BallotSession {
     poll: Poll,
     choice: u8,
     created: std::time::Instant,
+    /// The wallet it was proved for (its viewing key, hex).
+    wallet: String,
 }
 
-/// Open ballot sessions. Each pins a proved bundle for [`PREPARED_TTL`], so the count is capped.
+/// Open ballot sessions. Each pins a proved bundle (about 16 KB) for [`PREPARED_TTL`], so the
+/// count is capped, and capped per wallet so one wallet cannot use up the room of all.
 static BALLOT_SESSIONS: Mutex<Option<HashMap<String, BallotSession>>> = Mutex::const_new(None);
-const MAX_BALLOT_SESSIONS: usize = 64;
+const MAX_BALLOT_SESSIONS: usize = 1024;
+/// A device signs one ballot at a time; the second slot covers a retry after a lost answer.
+const MAX_BALLOT_SESSIONS_PER_WALLET: usize = 2;
 /// Most ballot groups `/api/vote/weight` lists.
 const MAX_GROUPS_LISTED: usize = 256;
 /// Most positions `/api/vote/weight` takes in `exclude` (every note of the listed groups).
@@ -356,10 +361,17 @@ pub(crate) async fn prepare(
         let mut guard = BALLOT_SESSIONS.lock().await;
         let map = guard.get_or_insert_with(HashMap::new);
         map.retain(|_, s| now.duration_since(s.created) < PREPARED_TTL);
+        // A wallet's newest sessions stay; its older ones make room.
+        let wallet = hex(&fvk_bytes);
+        let mut own: Vec<(std::time::Instant, String)> = map.iter().filter(|(_, s)| s.wallet == wallet).map(|(id, s)| (s.created, id.clone())).collect();
+        own.sort();
+        for (_, id) in own.iter().take((own.len() + 1).saturating_sub(MAX_BALLOT_SESSIONS_PER_WALLET)) {
+            map.remove(id);
+        }
         if map.len() >= MAX_BALLOT_SESSIONS {
             return Err(err(StatusCode::SERVICE_UNAVAILABLE, "too many ballots are waiting for their signatures; retry in a few minutes"));
         }
-        map.insert(session.clone(), BallotSession { prepared, poll: poll.clone(), choice, created: now });
+        map.insert(session.clone(), BallotSession { prepared, poll: poll.clone(), choice, created: now, wallet });
     }
     Ok(Json(VotePrepareResp {
         session,

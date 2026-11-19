@@ -105,13 +105,23 @@ POST /polls/:id/ballot   {"ballot_hex": "..."}   ->   {"txid": "..."}
 
 A refused ballot answers `{"error": "...", "code": "..."}` with `code` one of `no_relay` (post it
 with a wallet), `not_open`, `already_voted` (a note of the ballot is in **another** ballot),
-`spent_at_snapshot`. The same ballot handed in again is not refused: the answer names the
-transaction that already carries it, with `"already_posted": true`, whoever posted it. So a wallet
-whose answer was lost hands the same ballot in again and learns where it is. Any origin may call
-the service.
+`spent_at_snapshot`, `not_posted` (the relay could not serve the request and sent nothing: hand
+the same ballot in again later). A failure without a code may have come after the carrier went
+out. The same ballot handed in again is not refused: the answer names the transaction that already
+carries it, with `"already_posted": true`, whoever posted it. So a wallet whose answer was lost
+hands the same ballot in again and learns where it is. Any origin may call the service.
+
+The relay answers for a carrier it posted for 30 minutes, and from then on only if the count has
+seen it or it still waits in the node's mempool. A carrier that was never mined is posted again
+when its ballot is handed in again.
 
 While a count starts again (after a reorganization or a failed node call), `/polls` keeps showing
 the last good count, with `"recounting": true`, until the new count has caught up.
+
+The relay posts only while the count is current (a pass finished without error in the last two
+minutes, or four `--tick`s): a count that is behind does not know which notes have voted. `/polls`
+shows `"current": false` and `"relay": false` meanwhile and a ballot is answered `not_posted`. Preparing a newly listed
+poll's snapshot (minutes on mainnet) holds up the passes of the other polls for that long.
 
 The relay pays the carrier fee from its own wallet. It posts only ballots that will count (it runs
 the tally's checks first), of at least `--relay-min-weight`, at most `--relay-max-per-poll` per poll.

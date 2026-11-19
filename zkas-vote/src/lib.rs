@@ -692,6 +692,16 @@ impl Node {
             .collect())
     }
 
+    /// Whether a carrier of exactly this ballot is waiting in this node's mempool.
+    pub async fn ballot_in_mempool(&self, poll: &Poll, body: &[u8]) -> Result<bool, String> {
+        let id = poll.id();
+        Ok(self
+            .mempool_bundles()
+            .await?
+            .iter()
+            .any(|b| matches!(BoxMessage::read(b), Some(Ok(m)) if m.kind == BoxKind::Ballot && m.poll_prefix == id[..8] && m.body == body)))
+    }
+
     /// Every nullifier that appears in a ballot already posted for `poll`: in a carrier accepted
     /// since the poll opened, or waiting in the mempool. Nothing is verified, so this is a
     /// superset of the notes that have voted: what a wallet must leave out of its next ballots.

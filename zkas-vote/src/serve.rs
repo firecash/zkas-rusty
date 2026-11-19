@@ -47,6 +47,10 @@ const RELAY_RESERVE: Duration = Duration::from_secs(1800);
 const VERIFY_SLOTS: usize = 2;
 /// How long a relay request waits for a verification slot before it is told to retry.
 const VERIFY_WAIT: Duration = Duration::from_secs(10);
+/// The relay posts only while the count is current: no older than this (or four passes, if that
+/// is longer). A count that is behind (just started, recounting, node failing) does not know
+/// which notes have voted, and the relay would pay for ballots the tally then rejects.
+const COUNT_FRESH: Duration = Duration::from_secs(120);
 
 pub struct ServeConfig {
     pub listen: std::net::SocketAddr,
@@ -70,6 +74,8 @@ struct Posted {
     txid: [u8; 32],
     weight: u64,
     choice: u8,
+    /// When it was posted, or last seen waiting in the mempool.
+    at: std::time::Instant,
 }
 
 struct Listed {
@@ -90,8 +96,13 @@ struct Listed {
     /// hand the ballot in again.
     relayed: HashMap<[u8; 32], std::time::Instant>,
     relayed_count: u64,
-    /// Every ballot this relay posted, by ballot id.
+    /// The ballots this relay posted in the last [`RELAY_RESERVE`], by ballot id. The count
+    /// answers for a ballot once its carrier is mined; this answers until then. An entry lapses
+    /// like the reservation does, so a carrier that was never mined does not answer for its
+    /// ballot for ever.
     posted: HashMap<[u8; 32], Posted>,
+    /// When the shown count last caught up with the chain with nothing wrong.
+    current_at: Option<std::time::Instant>,
 }
 
 impl Listed {
@@ -100,13 +111,25 @@ impl Listed {
         self.run.tally.has_voted(nullifier) || self.recount.as_ref().is_some_and(|r| r.tally.has_voted(nullifier))
     }
 
-    /// The carrier that already brought this exact ballot, by the relay or by anyone.
+    /// Whether a note is held by a ballot this relay posted that is not counted yet.
+    fn reserved(&self, nullifier: &[u8; 32]) -> bool {
+        self.relayed.get(nullifier).is_some_and(|at| at.elapsed() < RELAY_RESERVE)
+    }
+
+    /// The carrier that already brought this exact ballot: the one the count saw (posted by
+    /// anyone), else the one this relay posted in the last [`RELAY_RESERVE`].
     fn already_posted(&self, id: &[u8; 32]) -> Option<[u8; 32]> {
-        self.posted
+        self.run
+            .counted_ids
             .get(id)
-            .map(|p| p.txid)
-            .or_else(|| self.run.counted_ids.get(id).copied())
+            .copied()
             .or_else(|| self.recount.as_ref().and_then(|r| r.counted_ids.get(id).copied()))
+            .or_else(|| self.posted.get(id).filter(|p| p.at.elapsed() < RELAY_RESERVE).map(|p| p.txid))
+    }
+
+    /// Whether the shown count is current enough to relay against.
+    fn current(&self, tick: Duration) -> bool {
+        self.current_at.is_some_and(|at| at.elapsed() < COUNT_FRESH.max(tick * 4))
     }
 }
 
@@ -127,8 +150,10 @@ fn api_err(code: StatusCode, msg: impl Into<String>) -> ApiError {
 
 /// A refusal a wallet acts on without reading the sentence: `code` is one of `no_relay` (post
 /// the ballot yourself), `not_open`, `already_voted` (a note of the ballot is in ANOTHER counted
-/// or relayed ballot) and `spent_at_snapshot`. The same ballot handed in twice is not a refusal:
-/// the answer names the carrier that already brought it.
+/// or relayed ballot), `spent_at_snapshot` and `not_posted` (the relay could not serve the
+/// request and sent nothing: hand the same ballot in again later). The same ballot handed in
+/// twice is not a refusal: the answer names the carrier that already brought it. A failure
+/// without a code may have come after the carrier went out.
 fn refusal(status: StatusCode, code: &str, msg: impl Into<String>) -> ApiError {
     (status, Json(json!({ "error": msg.into(), "code": code })))
 }
@@ -152,7 +177,13 @@ fn poll_json(poll: &Poll) -> Value {
     })
 }
 
-fn listed_json(l: &Listed, tip_daa: u64, relay: bool, with_ballots: bool) -> Value {
+/// A failure before anything was sent.
+fn not_posted(status: StatusCode, msg: impl Into<String>) -> ApiError {
+    refusal(status, "not_posted", msg)
+}
+
+/// `relay`: this service has a relay wallet. `current`: the count is current ([`Listed::current`]).
+fn listed_json(l: &Listed, tip_daa: u64, relay: bool, current: bool, with_ballots: bool) -> Value {
     let counted = l.run.ballots.iter().filter(|b| matches!(b.outcome, Offered::Counted { .. })).count();
     let mut v = poll_json(&l.poll);
     let o = v.as_object_mut().expect("an object");
@@ -162,13 +193,15 @@ fn listed_json(l: &Listed, tip_daa: u64, relay: bool, with_ballots: bool) -> Val
     o.insert("closed".into(), json!(l.run.closed));
     o.insert("final".into(), json!(l.is_final));
     o.insert("recounting".into(), json!(l.recount.is_some()));
+    // A wallet waits for a current count before it concludes that a ballot was never mined.
+    o.insert("current".into(), json!(current));
     o.insert("counted_to_daa".into(), json!(l.run.counted_to_daa));
     // Sompi totals as strings: a JavaScript number loses precision above 2^53.
     o.insert("totals_sompi".into(), json!(l.run.tally.totals().iter().map(|t| t.to_string()).collect::<Vec<_>>()));
     o.insert("ballots_counted".into(), json!(counted));
     o.insert("ballots_rejected".into(), json!(l.run.ballots.len() - counted));
     o.insert("unreadable_carriers".into(), json!(l.run.unreadable));
-    o.insert("relay".into(), json!(relay && l.spent.is_some() && l.poll.is_open_at(tip_daa)));
+    o.insert("relay".into(), json!(relay && current && l.spent.is_some() && l.poll.is_open_at(tip_daa)));
     if let Some(p) = &l.problem {
         o.insert("problem".into(), json!(p));
     }
@@ -193,8 +226,14 @@ fn listed_json(l: &Listed, tip_daa: u64, relay: bool, with_ballots: bool) -> Val
 async fn health(State(app): State<Arc<App>>) -> Json<Value> {
     let relay = match &app.relay {
         Some(w) => {
-            let (notes, value) = w.lock().await.free_notes();
-            json!({ "free_notes": notes, "free_sompi": value.to_string() })
+            // Not waited for: the wallet is locked while a ballot is being posted.
+            match w.try_lock() {
+                Ok(w) => {
+                    let (notes, value) = w.free_notes();
+                    json!({ "free_notes": notes, "free_sompi": value.to_string() })
+                }
+                Err(_) => json!({ "posting": true }),
+            }
         }
         None => Value::Null,
     };
@@ -204,14 +243,14 @@ async fn health(State(app): State<Arc<App>>) -> Json<Value> {
 async fn polls(State(app): State<Arc<App>>) -> Json<Value> {
     let tip = app.tip_daa.load(std::sync::atomic::Ordering::Relaxed);
     let map = app.polls.read().await;
-    Json(json!(map.values().map(|l| listed_json(l, tip, app.relay.is_some(), false)).collect::<Vec<_>>()))
+    Json(json!(map.values().map(|l| listed_json(l, tip, app.relay.is_some(), l.current(app.cfg.tick), false)).collect::<Vec<_>>()))
 }
 
 async fn poll(State(app): State<Arc<App>>, Path(id): Path<String>) -> Result<Json<Value>, ApiError> {
     let tip = app.tip_daa.load(std::sync::atomic::Ordering::Relaxed);
     let map = app.polls.read().await;
     let l = map.get(&id.to_ascii_lowercase()).ok_or_else(|| api_err(StatusCode::NOT_FOUND, "no such poll"))?;
-    Ok(Json(listed_json(l, tip, app.relay.is_some(), true)))
+    Ok(Json(listed_json(l, tip, app.relay.is_some(), l.current(app.cfg.tick), true)))
 }
 
 #[derive(Deserialize)]
@@ -245,10 +284,13 @@ async fn relay_ballot(State(app): State<Arc<App>>, Path(id): Path<String>, Json(
             };
             return Ok(posted_json(&txid, weight, choice, true));
         }
-        let spent = l.spent.clone().ok_or_else(|| api_err(StatusCode::SERVICE_UNAVAILABLE, "this poll's snapshot is still being prepared; retry later"))?;
+        let spent = l.spent.clone().ok_or_else(|| not_posted(StatusCode::SERVICE_UNAVAILABLE, "this poll's snapshot is still being prepared; retry later"))?;
+        if !l.current(app.cfg.tick) {
+            return Err(not_posted(StatusCode::SERVICE_UNAVAILABLE, "the count of this poll is catching up with the chain; retry in a few minutes"));
+        }
         (l.poll.clone(), spent)
     };
-    let tip = app.node.tip_daa().await.map_err(|e| api_err(StatusCode::BAD_GATEWAY, e))?;
+    let tip = app.node.tip_daa().await.map_err(|e| not_posted(StatusCode::BAD_GATEWAY, e))?;
     // The carrier must be ACCEPTED inside the window, some blocks from now.
     if !poll.is_open_at(tip) || !poll.is_open_at(tip.saturating_add(SETTLE)) {
         return Err(refusal(StatusCode::CONFLICT, "not_open", "the poll is not open"));
@@ -270,7 +312,7 @@ async fn relay_ballot(State(app): State<Arc<App>>, Path(id): Path<String>, Json(
     {
         let map = app.polls.read().await;
         let l = map.get(&id).ok_or_else(|| api_err(StatusCode::NOT_FOUND, "no such poll"))?;
-        if unverified.nullifiers.iter().any(|n| l.has_voted(n) || l.relayed.contains_key(n)) {
+        if unverified.nullifiers.iter().any(|n| l.has_voted(n) || l.reserved(n)) {
             return Err(refusal(StatusCode::CONFLICT, "already_voted", "a note of this ballot has already voted in another ballot"));
         }
     }
@@ -279,17 +321,34 @@ async fn relay_ballot(State(app): State<Arc<App>>, Path(id): Path<String>, Json(
     let checked = {
         let _slot = tokio::time::timeout(VERIFY_WAIT, app.verify_gate.acquire())
             .await
-            .map_err(|_| api_err(StatusCode::SERVICE_UNAVAILABLE, "the relay is busy checking other ballots; retry in a moment"))?
-            .map_err(|_| api_err(StatusCode::INTERNAL_SERVER_ERROR, "the verification gate is closed"))?;
+            .map_err(|_| not_posted(StatusCode::SERVICE_UNAVAILABLE, "the relay is busy checking other ballots; retry in a moment"))?
+            .map_err(|_| not_posted(StatusCode::INTERNAL_SERVER_ERROR, "the verification gate is closed"))?;
         let (poll, body) = (poll.clone(), body.clone());
         tokio::task::spawn_blocking(move || check_ballot(&poll, &body))
             .await
-            .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, format!("check task failed: {e}")))?
+            .map_err(|e| not_posted(StatusCode::INTERNAL_SERVER_ERROR, format!("check task failed: {e}")))?
             .map_err(|e| api_err(StatusCode::BAD_REQUEST, e.to_string()))?
     };
 
     // One relay at a time: the wallet lock also orders the checks below against each other.
     let mut wallet = wallet.lock().await;
+    // A ballot this relay posted longer ago than the reservation and the count has not seen: its
+    // carrier is either still waiting in the mempool (answer with it) or was dropped (post again).
+    let lapsed = app.polls.read().await.get(&id).and_then(|l| l.posted.get(&bid).filter(|p| p.at.elapsed() >= RELAY_RESERVE).copied());
+    if let Some(p) = lapsed {
+        let waiting = app.node.ballot_in_mempool(&poll, &body).await.map_err(|e| not_posted(StatusCode::BAD_GATEWAY, e))?;
+        if waiting {
+            if let Some(l) = app.polls.write().await.get_mut(&id) {
+                let now = std::time::Instant::now();
+                l.posted.insert(bid, Posted { at: now, ..p });
+                for n in &checked.nullifiers {
+                    l.relayed.insert(*n, now);
+                }
+            }
+            return Ok(posted_json(&p.txid, p.weight, p.choice, true));
+        }
+        log::warn!("poll {}: the carrier {} was never mined; posting its ballot again", &id[..16], hex(&p.txid));
+    }
     {
         let mut map = app.polls.write().await;
         let l = map.get_mut(&id).ok_or_else(|| api_err(StatusCode::NOT_FOUND, "no such poll"))?;
@@ -298,7 +357,8 @@ async fn relay_ballot(State(app): State<Arc<App>>, Path(id): Path<String>, Json(
             return Ok(posted_json(&txid, checked.weight, checked.choice, true));
         }
         l.relayed.retain(|_, at| at.elapsed() < RELAY_RESERVE);
-        if checked.nullifiers.iter().any(|n| l.has_voted(n) || l.relayed.contains_key(n)) {
+        l.posted.retain(|_, p| p.at.elapsed() < RELAY_RESERVE);
+        if checked.nullifiers.iter().any(|n| l.has_voted(n) || l.reserved(n)) {
             return Err(refusal(StatusCode::CONFLICT, "already_voted", "a note of this ballot has already voted in another ballot"));
         }
         if l.relayed_count >= app.cfg.relay_max_per_poll {
@@ -318,7 +378,7 @@ async fn relay_ballot(State(app): State<Arc<App>>, Path(id): Path<String>, Json(
         Ok(txid) => {
             log::info!("relayed a ballot of {} sompi for poll {} in {}", checked.weight, &id[..16], hex(&txid));
             if let Some(l) = map.get_mut(&id) {
-                l.posted.insert(bid, Posted { txid, weight: checked.weight, choice: checked.choice });
+                l.posted.insert(bid, Posted { txid, weight: checked.weight, choice: checked.choice, at: std::time::Instant::now() });
             }
             Ok(posted_json(&txid, checked.weight, checked.choice, false))
         }
@@ -385,6 +445,7 @@ async fn load_polls(app: &App) {
             relayed: HashMap::new(),
             relayed_count: 0,
             posted: HashMap::new(),
+            current_at: None,
         };
         app.polls.write().await.insert(id, listed);
     }
@@ -486,6 +547,9 @@ async fn pass(app: &App) {
         l.run = run;
         l.recount = recount;
         l.is_final = is_final;
+        if problem.is_none() && l.recount.is_none() {
+            l.current_at = Some(std::time::Instant::now());
+        }
         l.problem = problem;
         // Ballots the tally has now seen no longer need the relay's own reservation.
         let Listed { run, relayed, .. } = l;
@@ -533,4 +597,74 @@ pub async fn serve(node: Node, cfg: ServeConfig) -> Result<(), String> {
     let listener = tokio::net::TcpListener::bind(listen).await.map_err(|e| format!("cannot listen on {listen}: {e}"))?;
     log::info!("zkas-vote serving on {listen}");
     axum::serve(listener, router).await.map_err(|e| format!("server stopped: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn listed() -> Listed {
+        let poll = Poll {
+            network: [0; 32],
+            snapshot_block: [9; 32],
+            snapshot_daa: 5,
+            snapshot_leaves: 10,
+            snapshot_root: [0; 32],
+            snapshot_nullifiers: 0,
+            snapshot_spent_hash: [0; 32],
+            open_daa: 6,
+            close_daa: 7,
+            min_weight: 1,
+            text_hash: [0; 32],
+            title: "t".into(),
+            choices: vec!["a".into(), "b".into()],
+        };
+        Listed {
+            run: TallyRun::new(poll.clone()),
+            poll,
+            spent: None,
+            recount: None,
+            is_final: false,
+            problem: None,
+            relayed: HashMap::new(),
+            relayed_count: 0,
+            posted: HashMap::new(),
+            current_at: None,
+        }
+    }
+
+    /// A carrier the relay posted answers for its ballot only while it may still be mined: a
+    /// carrier that was dropped must not be the answer for ever. The count's word outlives it.
+    #[test]
+    fn a_posted_carrier_answers_until_the_reservation_lapses() {
+        let now = std::time::Instant::now();
+        let long_ago = now.checked_sub(RELAY_RESERVE + Duration::from_secs(1)).expect("the clock is older than the reservation");
+        let mut l = listed();
+        let (fresh, lapsed, counted) = ([1; 32], [2; 32], [3; 32]);
+        l.posted.insert(fresh, Posted { txid: [11; 32], weight: 1, choice: 0, at: now });
+        l.posted.insert(lapsed, Posted { txid: [12; 32], weight: 1, choice: 0, at: long_ago });
+        l.posted.insert(counted, Posted { txid: [13; 32], weight: 1, choice: 0, at: long_ago });
+        // Someone else's carrier brought the third ballot first: the count names that one.
+        l.run.counted_ids.insert(counted, [99; 32]);
+        assert_eq!(l.already_posted(&fresh), Some([11; 32]));
+        assert_eq!(l.already_posted(&lapsed), None);
+        assert_eq!(l.already_posted(&counted), Some([99; 32]));
+
+        l.relayed.insert([4; 32], now);
+        l.relayed.insert([5; 32], long_ago);
+        assert!(l.reserved(&[4; 32]) && !l.reserved(&[5; 32]) && !l.reserved(&[6; 32]));
+    }
+
+    /// The relay works only against a count that caught up recently.
+    #[test]
+    fn the_count_is_current_for_a_while_after_a_clean_pass() {
+        let tick = Duration::from_secs(10);
+        let mut l = listed();
+        assert!(!l.current(tick), "no pass yet");
+        l.current_at = Some(std::time::Instant::now());
+        assert!(l.current(tick));
+        l.current_at = std::time::Instant::now().checked_sub(COUNT_FRESH + Duration::from_secs(1));
+        assert!(!l.current(tick));
+        assert!(l.current(Duration::from_secs(60)), "a slow tick widens the window to four passes");
+    }
 }
