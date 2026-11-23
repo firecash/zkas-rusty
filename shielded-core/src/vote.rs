@@ -22,22 +22,40 @@
 //!
 //! What a ballot reveals: its weight, its choice, and the real nullifiers of the notes it voted
 //! with, so a later spend of those notes is linkable to the ballot.
+//!
+//! A poll's [`Setup`] chooses how it runs: whether it ever closes, whether coins must stay
+//! unspent for their ballot to keep counting (and for how long), whether a later ballot replaces
+//! an earlier one, whether choices stay sealed until a reveal, and whether the poll is voted with
+//! the coins themselves or with notes of a voter roll's pool ([`crate::vote_roll`]), which hides
+//! which coins cast which vote.
 
 use crate::bundle::ShieldedBundle;
 use crate::wallet::scan::scan_bundle_prepared;
 use blake2b_simd::Params;
 use orchard::keys::{Diversifier, FullViewingKey, PreparedIncomingViewingKey, Scope};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
-/// Version byte of the [`Poll`] encoding.
+/// Version byte of the [`Poll`] encoding of a poll with the default [`Setup`]. Such a poll encodes
+/// exactly as before setups existed, so its id is unchanged.
 pub const POLL_VERSION: u8 = 1;
+/// Version byte of a poll with any other [`Setup`].
+pub const POLL_VERSION_SETUP: u8 = 2;
+/// A `close_daa` that never comes: the poll runs for as long as anyone counts it.
+pub const NEVER: u64 = u64::MAX;
+/// The first byte of a sealed ballot's body, in place of a choice index (a poll has at most
+/// [`MAX_CHOICES`] choices, so no choice index is this byte).
+pub const SEALED: u8 = 0xFF;
+/// Length of the secret that seals a ballot's choice.
+pub const SALT_LEN: usize = 32;
 
 const POLL_ID_PERSONAL: &[u8; 16] = b"zkas_vote_v1_pid";
 const POLL_DOMAIN_PERSONAL: &[u8; 16] = b"zkas_vote_v1_dom";
 const BOX_PERSONAL: &[u8; 16] = b"zkas_vote_box_v1";
 const CHUNK_PERSONAL: &[u8; 16] = b"zkas_vote_chnk_1";
 const CONTEXT_PREFIX: &[u8] = b"zkas-vote-v1/choice/";
+const SEALED_CONTEXT_PREFIX: &[u8] = b"zkas-vote-v2/sealed/";
+const INTENT_PERSONAL: &[u8; 16] = b"zkas_vote_v2_int";
 
 /// Most choices a poll may offer.
 pub const MAX_CHOICES: usize = 32;
@@ -87,6 +105,58 @@ fn hash32(personal: &[u8; 16], parts: &[&[u8]]) -> [u8; 32] {
 }
 
 // ------------------------------------------------------------------------------------------
+// Setup: how a poll runs
+// ------------------------------------------------------------------------------------------
+
+/// How long a ballot's coins must stay unspent for the ballot to count.
+///
+/// The ballot shows the coins' real nullifiers, so whether they moved is a lookup in the chain's
+/// spent notes. A ballot whose coins move inside the hold stops counting, whenever it was cast.
+/// Only a poll voted with the coins themselves can hold them; a roll's [`crate::vote_roll`] lock
+/// does the same job before its pool forms.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Hold {
+    /// No hold: the coins are free once the snapshot is taken.
+    #[default]
+    None,
+    /// Until the poll closes.
+    UntilClose,
+    /// Until the chain passes this DAA score.
+    UntilDaa(u64),
+    /// For as long as the poll is counted: the totals are always the weight of coins that are
+    /// still unspent. The natural hold of a poll that never closes.
+    WhileUnspent,
+}
+
+/// How a poll runs. The default is the first kind built: open ballots, first ballot per coin
+/// wins, no hold, weights from coins at one snapshot block.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Setup {
+    /// A later ballot replaces every earlier ballot that shares a coin with it (each coin counts
+    /// with the choice of its latest ballot). Otherwise the first ballot for a coin wins.
+    pub revote: bool,
+    pub hold: Hold,
+    /// Ballots may be anchored at any checkpoint block from the snapshot on, not only at the
+    /// snapshot, so coins received after the snapshot vote too. Requires [`Hold::WhileUnspent`]:
+    /// a coin that voted and then moved must stop counting, or its weight would count twice.
+    pub any_anchor: bool,
+    /// Sealed ballots: a ballot is signed over its choice and a secret salt and posted without
+    /// either; the voter (or anyone they gave the 33 bytes to) publishes them in a reveal. Reveals
+    /// count up to this DAA score, which is after the close. `None`: open ballots.
+    pub reveal_until: Option<u64>,
+    /// The poll is voted with notes of this voter roll's pool ([`crate::vote_roll`]), not with
+    /// coins. The poll's snapshot fields then describe the pool, not the chain's note tree.
+    pub roll: Option<[u8; 32]>,
+}
+
+impl Setup {
+    /// The setup of every poll made before setups existed.
+    pub fn is_default(&self) -> bool {
+        *self == Setup::default()
+    }
+}
+
+// ------------------------------------------------------------------------------------------
 // Poll
 // ------------------------------------------------------------------------------------------
 
@@ -115,7 +185,7 @@ pub struct Poll {
     /// the chain from genesis.
     pub snapshot_spent_hash: [u8; 32],
     /// A carrier counts when the DAA score of the chain block that accepted it is in
-    /// `open_daa..=close_daa`.
+    /// `open_daa..=close_daa`. `close_daa` is [`NEVER`] for a poll that never closes.
     pub open_daa: u64,
     pub close_daa: u64,
     /// Smallest weight (sompi) a ballot must carry to be counted.
@@ -125,6 +195,8 @@ pub struct Poll {
     pub title: String,
     /// The options, in order. A ballot names one by index.
     pub choices: Vec<String>,
+    /// How the poll runs.
+    pub setup: Setup,
 }
 
 /// Why a poll definition is not usable.
@@ -138,6 +210,8 @@ pub enum PollError {
     BadChoices,
     BadWindow,
     BadSnapshot,
+    /// The setup combines options that do not work together (see [`Poll::validate`]).
+    BadSetup(&'static str),
 }
 
 impl core::fmt::Display for PollError {
@@ -151,6 +225,7 @@ impl core::fmt::Display for PollError {
             Self::BadChoices => write!(f, "a poll needs 2 to {MAX_CHOICES} distinct choices of 1 to {MAX_CHOICE_LEN} bytes"),
             Self::BadWindow => f.write_str("the voting window must open after the snapshot and close after it opens"),
             Self::BadSnapshot => f.write_str("the snapshot has no notes or more spent notes than notes"),
+            Self::BadSetup(why) => write!(f, "the poll's setup is not usable: {why}"),
         }
     }
 }
@@ -203,13 +278,62 @@ impl Poll {
         if self.snapshot_leaves == 0 || self.snapshot_nullifiers > self.snapshot_leaves {
             return Err(PollError::BadSnapshot);
         }
+        let s = &self.setup;
+        let never = self.close_daa == NEVER;
+        match s.hold {
+            Hold::UntilClose if never => return Err(PollError::BadSetup("a poll that never closes holds coins while they are unspent, not until the close")),
+            Hold::UntilDaa(d) if d <= self.snapshot_daa => return Err(PollError::BadSetup("a hold must end after the snapshot")),
+            _ => {}
+        }
+        if s.any_anchor && s.hold != Hold::WhileUnspent {
+            return Err(PollError::BadSetup("ballots anchored after the snapshot need the hold while unspent, or a coin that moved would vote twice"));
+        }
+        if let Some(r) = s.reveal_until
+            && (never || r <= self.close_daa)
+        {
+            return Err(PollError::BadSetup("sealed ballots need a close, and reveals must run past it"));
+        }
+        if s.roll.is_some() && (s.hold != Hold::None || s.any_anchor) {
+            return Err(PollError::BadSetup("a poll voted from a roll's pool cannot hold coins: the roll's lock does that"));
+        }
         Ok(())
     }
 
+    /// Whether ballots are sealed until a reveal.
+    pub fn is_sealed(&self) -> bool {
+        self.setup.reveal_until.is_some()
+    }
+
+    /// Whether the poll never closes.
+    pub fn never_closes(&self) -> bool {
+        self.close_daa == NEVER
+    }
+
+    /// The last DAA score up to which a counted ballot's coins must stay unspent, if they must.
+    pub fn hold_end(&self) -> Option<u64> {
+        match self.setup.hold {
+            Hold::None => None,
+            Hold::UntilClose => Some(self.close_daa),
+            Hold::UntilDaa(d) => Some(d),
+            Hold::WhileUnspent => Some(NEVER),
+        }
+    }
+
+    /// The DAA score after which nothing can change the result any more (the close, the end of
+    /// the hold, the end of the reveals, whichever is last). `None` for a poll that never settles:
+    /// one that never closes, or holds coins for as long as they are unspent.
+    pub fn settles_at(&self) -> Option<u64> {
+        let last = [Some(self.close_daa), self.hold_end(), self.setup.reveal_until].into_iter().flatten().max()?;
+        (last != NEVER).then_some(last)
+    }
+
     /// The canonical encoding. The poll's id is a hash of exactly these bytes.
+    ///
+    /// A poll with the default [`Setup`] encodes as version 1, byte for byte as before setups
+    /// existed; any other setup adds its fields after the choices under version 2.
     pub fn to_bytes(&self) -> Vec<u8> {
-        let mut v = Vec::with_capacity(252 + self.title.len() + self.choices.iter().map(|c| 1 + c.len()).sum::<usize>());
-        v.push(POLL_VERSION);
+        let mut v = Vec::with_capacity(300 + self.title.len() + self.choices.iter().map(|c| 1 + c.len()).sum::<usize>());
+        v.push(if self.setup.is_default() { POLL_VERSION } else { POLL_VERSION_SETUP });
         v.extend_from_slice(&self.network);
         v.extend_from_slice(&self.snapshot_block);
         v.extend_from_slice(&self.snapshot_daa.to_le_bytes());
@@ -228,6 +352,9 @@ impl Poll {
             v.push(c.len() as u8);
             v.extend_from_slice(c.as_bytes());
         }
+        if !self.setup.is_default() {
+            encode_setup(&self.setup, &mut v);
+        }
         v
     }
 
@@ -236,7 +363,7 @@ impl Poll {
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, PollError> {
         let mut r = Reader(bytes);
         let version = r.u8()?;
-        if version != POLL_VERSION {
+        if version != POLL_VERSION && version != POLL_VERSION_SETUP {
             return Err(PollError::UnknownVersion(version));
         }
         let network = r.h32()?;
@@ -258,6 +385,16 @@ impl Poll {
             let len = r.u8()? as usize;
             choices.push(r.text(len)?);
         }
+        let setup = if version == POLL_VERSION_SETUP {
+            let s = decode_setup(&mut r)?;
+            // The default setup has one encoding only: version 1.
+            if s.is_default() {
+                return Err(PollError::BadSetup("the default setup is encoded as version 1"));
+            }
+            s
+        } else {
+            Setup::default()
+        };
         if !r.0.is_empty() {
             return Err(PollError::TrailingBytes);
         }
@@ -275,6 +412,7 @@ impl Poll {
             text_hash,
             title,
             choices,
+            setup,
         };
         poll.validate()?;
         Ok(poll)
@@ -283,6 +421,20 @@ impl Poll {
     /// The poll's identity: a hash of its canonical encoding.
     pub fn id(&self) -> [u8; 32] {
         hash32(POLL_ID_PERSONAL, &[&self.to_bytes()])
+    }
+
+    /// The hash an [`Intent`] announces before the snapshot exists: the poll's encoding with every
+    /// snapshot fact blanked (block, DAA score, leaves, root, spent count and hash). Everything a
+    /// voter is asked, and every rule, is fixed by it; only facts the chain will decide are not.
+    pub fn intent_hash(&self) -> [u8; 32] {
+        let mut blank = self.clone();
+        blank.snapshot_block = [0; 32];
+        blank.snapshot_daa = 0;
+        blank.snapshot_leaves = 0;
+        blank.snapshot_root = [0; 32];
+        blank.snapshot_nullifiers = 0;
+        blank.snapshot_spent_hash = [0; 32];
+        intent_hash(b"poll", &blank.to_bytes())
     }
 
     /// The domain this poll's ballots are signed for, in place of the chain's network domain.
@@ -296,9 +448,111 @@ impl Poll {
     }
 }
 
+const SETUP_REVOTE: u8 = 1;
+const SETUP_ANY_ANCHOR: u8 = 2;
+const SETUP_SEALED: u8 = 4;
+const SETUP_ROLL: u8 = 8;
+
+/// Setup fields, after the choices of a version-2 poll: flags (1) · hold kind (1) · hold end (8,
+/// only for [`Hold::UntilDaa`]) · reveal end (8, only when sealed) · roll id (32, only for a roll).
+fn encode_setup(s: &Setup, v: &mut Vec<u8>) {
+    let mut flags = 0u8;
+    if s.revote {
+        flags |= SETUP_REVOTE;
+    }
+    if s.any_anchor {
+        flags |= SETUP_ANY_ANCHOR;
+    }
+    if s.reveal_until.is_some() {
+        flags |= SETUP_SEALED;
+    }
+    if s.roll.is_some() {
+        flags |= SETUP_ROLL;
+    }
+    v.push(flags);
+    match s.hold {
+        Hold::None => v.push(0),
+        Hold::UntilClose => v.push(1),
+        Hold::UntilDaa(d) => {
+            v.push(2);
+            v.extend_from_slice(&d.to_le_bytes());
+        }
+        Hold::WhileUnspent => v.push(3),
+    }
+    if let Some(r) = s.reveal_until {
+        v.extend_from_slice(&r.to_le_bytes());
+    }
+    if let Some(roll) = s.roll {
+        v.extend_from_slice(&roll);
+    }
+}
+
+fn decode_setup(r: &mut Reader<'_>) -> Result<Setup, PollError> {
+    let flags = r.u8()?;
+    if flags & !(SETUP_REVOTE | SETUP_ANY_ANCHOR | SETUP_SEALED | SETUP_ROLL) != 0 {
+        return Err(PollError::BadSetup("unknown setup flags"));
+    }
+    let hold = match r.u8()? {
+        0 => Hold::None,
+        1 => Hold::UntilClose,
+        2 => Hold::UntilDaa(r.u64()?),
+        3 => Hold::WhileUnspent,
+        _ => return Err(PollError::BadSetup("unknown hold")),
+    };
+    let reveal_until = if flags & SETUP_SEALED != 0 { Some(r.u64()?) } else { None };
+    let roll = if flags & SETUP_ROLL != 0 { Some(r.h32()?) } else { None };
+    Ok(Setup { revote: flags & SETUP_REVOTE != 0, hold, any_anchor: flags & SETUP_ANY_ANCHOR != 0, reveal_until, roll })
+}
+
 /// The hash a poll carries of its full proposal text.
 pub fn text_hash(text: &[u8]) -> [u8; 32] {
     hash32(b"zkas_vote_v1_txt", &[text])
+}
+
+fn intent_hash(kind: &[u8], blank_bytes: &[u8]) -> [u8; 32] {
+    hash32(INTENT_PERSONAL, &[kind, blank_bytes])
+}
+
+/// An announcement, made before a snapshot exists, of a poll or roll that will take it.
+///
+/// A creator who defines a poll after its snapshot can pick, among past blocks, the one at which
+/// their side held the most. An intent removes that choice: it fixes everything but the snapshot
+/// facts ([`Poll::intent_hash`]) and names a future DAA score; the snapshot is then the first
+/// checkpoint chain block at or after that score, a block nobody picks. A definition is
+/// *pre-announced* when an intent with its hash was accepted on chain before `target_daa` and its
+/// snapshot is that block. Wallets can list only pre-announced polls.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Intent {
+    /// [`Poll::intent_hash`] or [`crate::vote_roll::Roll::intent_hash`].
+    pub hash: [u8; 32],
+    /// The snapshot is the first checkpoint chain block whose DAA score is at least this.
+    pub target_daa: u64,
+}
+
+impl Intent {
+    pub const LEN: usize = 40;
+
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut v = self.hash.to_vec();
+        v.extend_from_slice(&self.target_daa.to_le_bytes());
+        v
+    }
+
+    pub fn from_bytes(b: &[u8]) -> Option<Self> {
+        (b.len() == Self::LEN).then(|| Intent { hash: b[..32].try_into().expect("32 bytes"), target_daa: u64::from_le_bytes(b[32..].try_into().expect("8 bytes")) })
+    }
+
+    /// The message that publishes it.
+    pub fn message(&self) -> BoxMessage {
+        BoxMessage { kind: BoxKind::Intent, poll_prefix: self.hash[..8].try_into().expect("8 bytes"), body: self.to_bytes() }
+    }
+
+    /// Whether a snapshot at `snapshot_daa` is the one this intent names, given the DAA score of
+    /// the last checkpoint chain block before it (`None` if there is none at or after the
+    /// target). The caller reads that block from its node.
+    pub fn names_snapshot(&self, snapshot_daa: u64, previous_checkpoint_daa: Option<u64>) -> bool {
+        is_checkpoint_snapshot(snapshot_daa) && snapshot_daa >= self.target_daa && previous_checkpoint_daa.is_none_or(|p| p < self.target_daa)
+    }
 }
 
 /// The hash a poll carries of the spent set at its snapshot: over the nullifiers in ascending
@@ -318,11 +572,39 @@ pub fn poll_domain(poll_id: &[u8; 32]) -> [u8; 32] {
     hash32(POLL_DOMAIN_PERSONAL, &[poll_id])
 }
 
-/// The context a ballot for choice number `choice` is signed with.
+/// The context an open ballot for choice number `choice` is signed with.
 pub fn choice_context(choice: u8) -> Vec<u8> {
     let mut v = CONTEXT_PREFIX.to_vec();
     v.push(choice);
     v
+}
+
+/// The context a sealed ballot is signed with: the choice and a secret salt, neither of which is
+/// in the posted ballot. Without the salt no choice opens the signatures, so nobody can tell the
+/// choice by trying each one.
+pub fn sealed_context(choice: u8, salt: &[u8; SALT_LEN]) -> Vec<u8> {
+    let mut v = SEALED_CONTEXT_PREFIX.to_vec();
+    v.push(choice);
+    v.extend_from_slice(salt);
+    v
+}
+
+/// A sealing salt derived from the wallet's seed: unguessable to anyone without the seed, and
+/// made again from the seed alone, so a wallet that loses a reveal can still publish it.
+/// `tag` tells the wallet's ballots of one poll apart (the positions of the notes it votes with).
+pub fn derive_salt(seed: &[u8; 32], poll_id: &[u8; 32], tag: &[u8]) -> [u8; SALT_LEN] {
+    hash32(b"zkas_vote_v2_slt", &[seed, poll_id, tag])
+}
+
+/// The context a ballot of `poll` is signed with: [`choice_context`] for an open poll,
+/// [`sealed_context`] for a sealed one (which needs the salt).
+pub fn ballot_context(poll: &Poll, choice: u8, salt: Option<&[u8; SALT_LEN]>) -> Result<Vec<u8>, BallotError> {
+    match (poll.is_sealed(), salt) {
+        (false, None) => Ok(choice_context(choice)),
+        (true, Some(salt)) => Ok(sealed_context(choice, salt)),
+        (false, Some(_)) => Err(BallotError::NotSealed),
+        (true, None) => Err(BallotError::NeedsSalt),
+    }
 }
 
 // ------------------------------------------------------------------------------------------
@@ -384,17 +666,34 @@ pub enum BoxKind {
     Ballot,
     /// A poll definition ([`Poll::to_bytes`]), so wallets can find polls on chain.
     Poll,
+    /// An [`Intent`]: a poll or roll announced before its snapshot.
+    Intent,
+    /// The reveal of a sealed ballot: [`Reveal::to_bytes`].
+    Reveal,
+    /// A voter roll's definition ([`crate::vote_roll::Roll::to_bytes`]).
+    Roll,
+    /// A registration on a roll: coins at the roll's snapshot paid into its pool.
+    Registration,
+    /// A transfer inside a roll's pool (a delegation, a split).
+    Transfer,
 }
 
 impl BoxKind {
+    const ALL: [BoxKind; 7] = [BoxKind::Ballot, BoxKind::Poll, BoxKind::Intent, BoxKind::Reveal, BoxKind::Roll, BoxKind::Registration, BoxKind::Transfer];
+
     fn magic(self) -> &'static [u8; 4] {
         match self {
             BoxKind::Ballot => b"ZKV1",
             BoxKind::Poll => b"ZKP1",
+            BoxKind::Intent => b"ZKI1",
+            BoxKind::Reveal => b"ZKS1",
+            BoxKind::Roll => b"ZKR0",
+            BoxKind::Registration => b"ZKR1",
+            BoxKind::Transfer => b"ZKT1",
         }
     }
     fn from_magic(m: &[u8]) -> Option<Self> {
-        [BoxKind::Ballot, BoxKind::Poll].into_iter().find(|k| k.magic() == m)
+        Self::ALL.into_iter().find(|k| k.magic() == m)
     }
 }
 
@@ -402,7 +701,8 @@ impl BoxKind {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BoxMessage {
     pub kind: BoxKind,
-    /// First 8 bytes of the poll id the message is for.
+    /// First 8 bytes of the id the message is for: the poll's (ballots, reveals, poll
+    /// definitions), the roll's (roll definitions, registrations, transfers), or the intent's hash.
     pub poll_prefix: [u8; 8],
     pub body: Vec<u8>,
 }
@@ -533,6 +833,48 @@ impl BoxMessage {
     pub fn ballot(poll_id: &[u8; 32], body: Vec<u8>) -> Self {
         BoxMessage { kind: BoxKind::Ballot, poll_prefix: poll_id[..8].try_into().expect("8 bytes"), body }
     }
+
+    /// The message that reveals a sealed ballot of the poll with this id.
+    pub fn reveal(poll_id: &[u8; 32], reveal: &Reveal) -> Self {
+        Self::reveals(poll_id, std::slice::from_ref(reveal))
+    }
+
+    /// One message revealing several sealed ballots of the poll with this id (at most
+    /// [`Reveal::PER_MESSAGE`]): what a relay that holds many voters' reveals posts after the close.
+    pub fn reveals(poll_id: &[u8; 32], reveals: &[Reveal]) -> Self {
+        BoxMessage { kind: BoxKind::Reveal, poll_prefix: poll_id[..8].try_into().expect("8 bytes"), body: reveals.iter().flat_map(|r| r.to_bytes()).collect() }
+    }
+}
+
+/// What opens a sealed ballot: which ballot (by [`ballot_id`]), its choice and its salt. 65 bytes,
+/// one chunk. Anyone who holds them can publish them; a reveal that does not open the ballot's
+/// signatures changes nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Reveal {
+    pub ballot: [u8; 32],
+    pub choice: u8,
+    pub salt: [u8; SALT_LEN],
+}
+
+impl Reveal {
+    pub const LEN: usize = 32 + 1 + SALT_LEN;
+    /// Most reveals one message carries.
+    pub const PER_MESSAGE: usize = MAX_BODY_LEN / Self::LEN;
+
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut v = self.ballot.to_vec();
+        v.push(self.choice);
+        v.extend_from_slice(&self.salt);
+        v
+    }
+
+    pub fn from_bytes(b: &[u8]) -> Option<Self> {
+        (b.len() == Self::LEN).then(|| Reveal {
+            ballot: b[..32].try_into().expect("32 bytes"),
+            choice: b[32],
+            salt: b[33..].try_into().expect("32 bytes"),
+        })
+    }
 }
 
 /// How many notes of a transaction's compact records were sent to the ballot box. A watcher runs
@@ -552,11 +894,16 @@ pub fn ballot_id(body: &[u8]) -> [u8; 32] {
     hash32(b"zkas_vote_v1_bid", &[body])
 }
 
-/// The bytes posted for a ballot: the choice index, then the bundle.
+/// The bytes posted for an open ballot: the choice index, then the bundle.
 pub fn ballot_body(choice: u8, bundle: &ShieldedBundle) -> Vec<u8> {
     let mut v = vec![choice];
     v.extend_from_slice(&bundle.to_bytes());
     v
+}
+
+/// The bytes posted for a sealed ballot: [`SEALED`], then the bundle. The choice is not in it.
+pub fn sealed_ballot_body(bundle: &ShieldedBundle) -> Vec<u8> {
+    ballot_body(SEALED, bundle)
 }
 
 /// Why a ballot is not counted.
@@ -564,7 +911,8 @@ pub fn ballot_body(choice: u8, bundle: &ShieldedBundle) -> Vec<u8> {
 pub enum BallotError {
     Malformed,
     UnknownChoice,
-    /// Not anchored at the poll's snapshot block and root.
+    /// Not anchored at the poll's snapshot block and root (or, for a poll that takes ballots
+    /// anchored after the snapshot, at a checkpoint block of the chain at or after the snapshot).
     WrongSnapshot,
     /// Declares a burn, which no ballot has.
     HasBurn,
@@ -578,6 +926,18 @@ pub enum BallotError {
     AlreadyVoted,
     /// Its carrier was accepted outside the voting window.
     OutsideWindow,
+    /// A salt was given for a poll whose ballots are open.
+    NotSealed,
+    /// The poll's ballots are sealed: checking one needs its choice and salt.
+    NeedsSalt,
+    /// One of its coins moved while the poll held them: the ballot no longer counts.
+    Moved,
+    /// A later ballot of the same coins replaced it (polls that allow voting again).
+    Replaced,
+    /// A sealed ballot that was never revealed, or not by the end of the reveals.
+    NotRevealed,
+    /// A reveal for a ballot this poll has not seen.
+    UnknownBallot,
 }
 
 impl core::fmt::Display for BallotError {
@@ -592,6 +952,12 @@ impl core::fmt::Display for BallotError {
             Self::SpentAtSnapshot => "a note of the ballot was already spent at the snapshot",
             Self::AlreadyVoted => "a note of the ballot has already voted",
             Self::OutsideWindow => "the ballot was posted outside the voting window",
+            Self::NotSealed => "the poll's ballots are open; a salt has no place in them",
+            Self::NeedsSalt => "the poll's ballots are sealed; the choice needs its salt",
+            Self::Moved => "a coin of the ballot moved while the poll held it",
+            Self::Replaced => "a later ballot of the same coins replaced it",
+            Self::NotRevealed => "the sealed ballot was not revealed in time",
+            Self::UnknownBallot => "the reveal names no ballot of this poll",
         })
     }
 }
@@ -602,12 +968,21 @@ impl std::error::Error for BallotError {}
 /// bundle is anchored at the snapshot, and the weight is enough. Returns the weight.
 ///
 /// A signing device runs this on the unsigned bundle before it signs ([`ballot_sighash`]); the
-/// tally runs it before the expensive proof check.
+/// tally runs it before the expensive proof check. `choice` may be [`SEALED`] for a sealed poll
+/// (a posted ballot, whose choice is not in it).
+///
+/// For a poll that takes ballots anchored after the snapshot ([`Setup::any_anchor`]) this checks
+/// only that an anchor block is named; whether its root is the chain's is the tally's check
+/// ([`Tally::offer_with`]), since it needs the chain.
 pub fn check_ballot_shape(poll: &Poll, choice: u8, bundle: &ShieldedBundle) -> Result<u64, BallotError> {
-    if choice as usize >= poll.choices.len() {
+    if choice as usize >= poll.choices.len() && !(choice == SEALED && poll.is_sealed()) {
         return Err(BallotError::UnknownChoice);
     }
-    if bundle.anchor != poll.snapshot_root || bundle.anchor_block != Some(poll.snapshot_block) {
+    if poll.setup.any_anchor {
+        if bundle.anchor_block.is_none() {
+            return Err(BallotError::WrongSnapshot);
+        }
+    } else if bundle.anchor != poll.snapshot_root || bundle.anchor_block != Some(poll.snapshot_block) {
         return Err(BallotError::WrongSnapshot);
     }
     if bundle.burn.is_some() {
@@ -620,11 +995,20 @@ pub fn check_ballot_shape(poll: &Poll, choice: u8, bundle: &ShieldedBundle) -> R
 }
 
 /// The hash a ballot's spend authorizations sign: the bundle under the poll's domain with the
-/// choice as context. Computed from the poll definition, never taken from the prover, so a device
-/// that signs it cannot be made to authorize a payment: no chain accepts this domain.
-pub fn ballot_sighash(poll: &Poll, choice: u8, bundle: &ShieldedBundle) -> Result<[u8; 32], BallotError> {
+/// choice (and, for a sealed poll, the salt) as context. Computed from the poll definition, never
+/// taken from the prover, so a device that signs it cannot be made to authorize a payment: no
+/// chain accepts this domain.
+pub fn ballot_sighash_with(poll: &Poll, choice: u8, salt: Option<&[u8; SALT_LEN]>, bundle: &ShieldedBundle) -> Result<[u8; 32], BallotError> {
+    if choice as usize >= poll.choices.len() {
+        return Err(BallotError::UnknownChoice);
+    }
     check_ballot_shape(poll, choice, bundle)?;
-    Ok(crate::verify::sighash(bundle, &poll.domain(), &choice_context(choice)))
+    Ok(crate::verify::sighash(bundle, &poll.domain(), &ballot_context(poll, choice, salt)?))
+}
+
+/// [`ballot_sighash_with`] for an open poll.
+pub fn ballot_sighash(poll: &Poll, choice: u8, bundle: &ShieldedBundle) -> Result<[u8; 32], BallotError> {
+    ballot_sighash_with(poll, choice, None, bundle)
 }
 
 /// Check spend-authorization signatures for a ballot before they are applied: each names an action
@@ -632,9 +1016,15 @@ pub fn ballot_sighash(poll: &Poll, choice: u8, bundle: &ShieldedBundle) -> Resul
 ///
 /// No proof is involved, so this is cheap. A prover that holds an unsigned ballot runs it before
 /// finalizing, so a wrong or malformed signature is refused without using up the proof it built.
-pub fn check_ballot_signatures(poll: &Poll, choice: u8, bundle: &ShieldedBundle, sigs: &[(usize, [u8; 64])]) -> Result<(), BallotError> {
+pub fn check_ballot_signatures_with(
+    poll: &Poll,
+    choice: u8,
+    salt: Option<&[u8; SALT_LEN]>,
+    bundle: &ShieldedBundle,
+    sigs: &[(usize, [u8; 64])],
+) -> Result<(), BallotError> {
     use orchard::primitives::redpallas::{Signature, SpendAuth, VerificationKey};
-    let sighash = ballot_sighash(poll, choice, bundle)?;
+    let sighash = ballot_sighash_with(poll, choice, salt, bundle)?;
     for (index, sig) in sigs {
         let action = bundle.actions.get(*index).ok_or(BallotError::Invalid)?;
         let rk = VerificationKey::<SpendAuth>::try_from(action.rk).map_err(|_| BallotError::Invalid)?;
@@ -643,9 +1033,15 @@ pub fn check_ballot_signatures(poll: &Poll, choice: u8, bundle: &ShieldedBundle,
     Ok(())
 }
 
+/// [`check_ballot_signatures_with`] for an open poll.
+pub fn check_ballot_signatures(poll: &Poll, choice: u8, bundle: &ShieldedBundle, sigs: &[(usize, [u8; 64])]) -> Result<(), BallotError> {
+    check_ballot_signatures_with(poll, choice, None, bundle, sigs)
+}
+
 /// A ballot that passed every check that depends on the ballot alone.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CheckedBallot {
+    /// The choice index, or [`SEALED`] for a sealed ballot not yet revealed.
     pub choice: u8,
     pub weight: u64,
     /// Every nullifier in the bundle. Padding actions contribute random ones, which match nothing.
@@ -653,55 +1049,128 @@ pub struct CheckedBallot {
 }
 
 /// Parse a ballot body for `poll` and run every check that needs no proof verification: it
-/// parses, names an existing choice, is anchored at the snapshot, burns nothing and weighs
-/// enough. The result is NOT verified: its proof and signatures may still be invalid.
+/// parses, names an existing choice (or is sealed, in a sealed poll), is anchored at the snapshot,
+/// burns nothing and weighs enough. The result is NOT verified: its proof and signatures may
+/// still be invalid.
 ///
 /// A relay uses this to refuse a ballot whose notes have already voted, or were spent at the
 /// snapshot, before paying for the proof check ([`check_ballot`]).
 pub fn parse_ballot(poll: &Poll, body: &[u8]) -> Result<(CheckedBallot, ShieldedBundle), BallotError> {
     let (&choice, bytes) = body.split_first().ok_or(BallotError::Malformed)?;
+    // A sealed poll takes sealed ballots only, and an open poll none: a sealed poll's ballot that
+    // named its choice would give away what sealing hides.
+    if poll.is_sealed() != (choice == SEALED) {
+        return Err(BallotError::Malformed);
+    }
     let bundle = ShieldedBundle::from_bytes_at(bytes, true).map_err(|_| BallotError::Malformed)?;
     let weight = check_ballot_shape(poll, choice, &bundle)?;
     let checked = CheckedBallot { choice, weight, nullifiers: bundle.actions.iter().map(|a| a.nullifier).collect() };
     Ok((checked, bundle))
 }
 
-/// Parse and fully verify a ballot body for `poll`: shape, proof and signatures. What remains for
-/// the tally is the state it alone knows: the spent set at the snapshot and earlier ballots.
+/// Parse and fully verify an open ballot body for `poll`: shape, proof and signatures. What
+/// remains for the tally is the state it alone knows: the spent set at the snapshot, earlier
+/// ballots, and (for a poll that holds coins) whether the coins moved. A sealed ballot cannot be
+/// checked this way ([`BallotError::NeedsSalt`]); see [`check_sealed_ballot`].
 #[cfg(feature = "circuit-core")]
 pub fn check_ballot(poll: &Poll, body: &[u8]) -> Result<CheckedBallot, BallotError> {
     let (checked, bundle) = parse_ballot(poll, body)?;
+    if checked.choice == SEALED {
+        return Err(BallotError::NeedsSalt);
+    }
     let sighash = ballot_sighash(poll, checked.choice, &bundle)?;
     crate::verify::verify_bundle(&bundle, &sighash).map_err(|_| BallotError::Invalid)?;
     Ok(checked)
 }
 
+/// Verify a sealed ballot body against a reveal's choice and salt. On success the result carries
+/// the revealed choice.
+#[cfg(feature = "circuit-core")]
+pub fn check_sealed_ballot(poll: &Poll, body: &[u8], choice: u8, salt: &[u8; SALT_LEN]) -> Result<CheckedBallot, BallotError> {
+    let (mut checked, bundle) = parse_ballot(poll, body)?;
+    let sighash = ballot_sighash_with(poll, choice, Some(salt), &bundle)?;
+    crate::verify::verify_bundle(&bundle, &sighash).map_err(|_| BallotError::Invalid)?;
+    checked.choice = choice;
+    Ok(checked)
+}
+
+/// One ballot the tally holds: everything about it that the count needs.
+#[derive(Clone, Debug)]
+struct Entry {
+    id: [u8; 32],
+    weight: u64,
+    nullifiers: Vec<[u8; 32]>,
+    /// `None` while a sealed ballot waits for its reveal.
+    choice: Option<u8>,
+    /// A sealed ballot's bundle, kept until a reveal opens it.
+    sealed: Option<ShieldedBundle>,
+}
+
+/// Where a ballot stands in the count as it is now. A ballot's standing can change after it was
+/// offered: a later ballot can replace it, its coins can move, its reveal can come.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Standing {
+    Counted { choice: u8, weight: u64 },
+    /// Sealed, not revealed yet; its weight is known, its choice is not.
+    Sealed { weight: u64 },
+    /// Was valid when offered and is not counted now.
+    Out(BallotError),
+}
+
+/// The count of a poll as it stands.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Count {
+    /// Weight counted for each choice, in the poll's order.
+    pub totals: Vec<u64>,
+    /// Weight of sealed ballots not revealed yet.
+    pub sealed_weight: u64,
+    pub counted: u64,
+    pub sealed: u64,
+    /// Ballots that were valid when offered and no longer count (replaced, moved, never
+    /// revealed), plus ballots refused when offered.
+    pub out: u64,
+}
+
 /// The running count of one poll. Feed it every ballot-box message in the order the chain
-/// accepted the carriers; the result depends on nothing else.
+/// accepted the carriers, and (for a poll that holds coins) every nullifier the chain spends
+/// after the snapshot ([`Tally::note_spent`]); the result depends on nothing else.
 #[derive(Clone, Debug)]
 pub struct Tally {
     poll: Poll,
     id: [u8; 32],
-    totals: Vec<u64>,
-    counted: u64,
-    rejected: u64,
-    voted: HashSet<[u8; 32]>,
+    entries: Vec<Entry>,
+    by_id: HashMap<[u8; 32], usize>,
+    /// Reveals seen before their ballot (a reveal's carrier can be mined first).
+    early_reveals: HashMap<[u8; 32], Vec<(u8, [u8; SALT_LEN])>>,
+    /// Nullifiers the chain spent after the snapshot, while the poll holds coins, with the DAA
+    /// score of the first chain block that accepted the spend.
+    moved: HashMap<[u8; 32], u64>,
+    /// Every nullifier of every ballot held, counted or not.
+    held: HashSet<[u8; 32]>,
+    /// Ballots refused when offered.
+    refused: u64,
 }
 
 /// What [`Tally::offer`] did with a message.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Offered {
-    /// Not a ballot for this poll.
+    /// Not a ballot (or reveal) for this poll.
     Ignored,
+    /// A valid ballot; it counts now (until replaced, or until its coins move in a hold).
     Counted { choice: u8, weight: u64 },
+    /// A sealed ballot whose shape is valid; it counts once a reveal opens it.
+    Sealed { weight: u64 },
+    /// A reveal opened a sealed ballot.
+    Revealed { choice: u8, weight: u64 },
+    /// A message of several reveals opened this many sealed ballots.
+    Opened { count: u32 },
     Rejected(BallotError),
 }
 
 impl Tally {
     pub fn new(poll: Poll) -> Self {
         let id = poll.id();
-        let totals = vec![0; poll.choices.len()];
-        Tally { poll, id, totals, counted: 0, rejected: 0, voted: HashSet::new() }
+        Tally { poll, id, entries: Vec::new(), by_id: HashMap::new(), early_reveals: HashMap::new(), moved: HashMap::new(), held: HashSet::new(), refused: 0 }
     }
 
     pub fn poll(&self) -> &Poll {
@@ -712,63 +1181,282 @@ impl Tally {
         &self.id
     }
 
+    /// Whether the tally needs every nullifier the chain spends after the snapshot
+    /// ([`Self::note_spent`]): the poll holds coins.
+    pub fn tracks_spends(&self) -> bool {
+        self.poll.hold_end().is_some()
+    }
+
+    /// Tell the tally that the chain spent `nullifier` in a chain block with DAA score `daa`.
+    /// Only spends after the snapshot and within the hold matter; others are ignored.
+    pub fn note_spent(&mut self, nullifier: [u8; 32], daa: u64) {
+        let Some(end) = self.poll.hold_end() else { return };
+        if daa > self.poll.snapshot_daa && daa <= end {
+            self.moved.entry(nullifier).or_insert(daa);
+        }
+    }
+
+    /// The count as it stands, and each ballot's standing in acceptance order.
+    ///
+    /// The rules, applied to every ballot held, in acceptance order:
+    /// 1. A ballot whose coins moved inside the hold is out, whenever the move came, and its coins
+    ///    are free: its other coins may count in a later ballot.
+    /// 2. A sealed ballot not yet revealed waits; it holds no coin until it is opened.
+    /// 3. Among the rest, a ballot that shares a coin with an earlier counted one is out (first
+    ///    wins), or puts that earlier ballot out (when the poll allows voting again).
+    pub fn standings(&self) -> (Count, Vec<([u8; 32], Standing)>) {
+        let n = self.entries.len();
+        let hold = self.poll.hold_end();
+        let moved = |e: &Entry| hold.is_some_and(|end| e.nullifiers.iter().any(|nf| self.moved.get(nf).is_some_and(|&d| d <= end)));
+        let mut standing: Vec<Standing> = Vec::with_capacity(n);
+        let mut owner: HashMap<[u8; 32], usize> = HashMap::new();
+        for (i, e) in self.entries.iter().enumerate() {
+            if moved(e) {
+                standing.push(Standing::Out(BallotError::Moved));
+                continue;
+            }
+            let Some(choice) = e.choice else {
+                standing.push(Standing::Sealed { weight: e.weight });
+                continue;
+            };
+            let earlier: Vec<usize> = {
+                let mut v: Vec<usize> = e.nullifiers.iter().filter_map(|nf| owner.get(nf).copied()).collect();
+                v.sort_unstable();
+                v.dedup();
+                v
+            };
+            if !earlier.is_empty() {
+                if !self.poll.setup.revote {
+                    standing.push(Standing::Out(BallotError::AlreadyVoted));
+                    continue;
+                }
+                for j in earlier {
+                    standing[j] = Standing::Out(BallotError::Replaced);
+                    for nf in &self.entries[j].nullifiers {
+                        owner.remove(nf);
+                    }
+                }
+            }
+            for nf in &e.nullifiers {
+                owner.insert(*nf, i);
+            }
+            standing.push(Standing::Counted { choice, weight: e.weight });
+        }
+        let mut count = Count { totals: vec![0; self.poll.choices.len()], out: self.refused, ..Count::default() };
+        for s in &standing {
+            match *s {
+                Standing::Counted { choice, weight } => {
+                    // Weights are bounded by the supply, far below u64::MAX.
+                    count.totals[choice as usize] = count.totals[choice as usize].saturating_add(weight);
+                    count.counted += 1;
+                }
+                Standing::Sealed { weight } => {
+                    count.sealed_weight = count.sealed_weight.saturating_add(weight);
+                    count.sealed += 1;
+                }
+                Standing::Out(_) => count.out += 1,
+            }
+        }
+        (count, self.entries.iter().map(|e| e.id).zip(standing).collect())
+    }
+
+    /// The count as it stands.
+    pub fn count(&self) -> Count {
+        self.standings().0
+    }
+
     /// Weight counted for each choice, in the poll's order.
-    pub fn totals(&self) -> &[u64] {
-        &self.totals
+    pub fn totals(&self) -> Vec<u64> {
+        self.count().totals
     }
 
-    /// Ballots counted and ballots rejected so far.
+    /// Ballots counted, and ballots that do not count (refused when offered, or out since).
     pub fn counts(&self) -> (u64, u64) {
-        (self.counted, self.rejected)
+        let c = self.count();
+        (c.counted, c.out)
     }
 
-    /// Whether a nullifier belongs to a ballot already counted.
+    /// Whether a nullifier belongs to a ballot the tally holds (counted, or sealed and waiting).
+    /// A relay asks this before posting another ballot of the same coins; for a poll that takes
+    /// a later ballot over an earlier one, the answer is not a reason to refuse.
     pub fn has_voted(&self, nullifier: &[u8; 32]) -> bool {
-        self.voted.contains(nullifier)
+        self.held.contains(nullifier)
     }
 
     /// Whether a message is addressed to this poll (by the 8-byte prefix it carries).
     pub fn wants(&self, msg: &BoxMessage) -> bool {
-        msg.kind == BoxKind::Ballot && msg.poll_prefix == self.id[..8]
+        matches!(msg.kind, BoxKind::Ballot | BoxKind::Reveal) && msg.poll_prefix == self.id[..8]
     }
 
-    /// Count the ballot in `msg`, whose carrier was accepted by a chain block with DAA score
-    /// `accepted_daa`. `spent_at_snapshot` answers whether a nullifier was in the chain's spent
-    /// set after the snapshot block.
+    /// Count the ballot (or reveal) in `msg`, whose carrier was accepted by a chain block with DAA
+    /// score `accepted_daa`. `spent_at_snapshot` answers whether a nullifier was in the chain's
+    /// spent set after the snapshot block.
     ///
-    /// The first valid ballot for a note wins. A later ballot that shares any note with a counted
-    /// one is rejected whole.
+    /// For a poll that takes ballots anchored after the snapshot use [`Self::offer_with`], which
+    /// also checks the anchor against the chain.
     #[cfg(feature = "circuit-core")]
     pub fn offer(&mut self, msg: &BoxMessage, accepted_daa: u64, spent_at_snapshot: impl Fn(&[u8; 32]) -> bool) -> Offered {
+        self.offer_with(msg, accepted_daa, spent_at_snapshot, |_| None)
+    }
+
+    /// [`Self::offer`] with `anchor_root`, which gives the DAA score and the note-tree root after a
+    /// checkpoint chain block (`None` if the block is not a checkpoint block of the selected
+    /// chain). Only a poll with [`Setup::any_anchor`] asks it.
+    #[cfg(feature = "circuit-core")]
+    pub fn offer_with(
+        &mut self,
+        msg: &BoxMessage,
+        accepted_daa: u64,
+        spent_at_snapshot: impl Fn(&[u8; 32]) -> bool,
+        anchor_root: impl Fn(&[u8; 32]) -> Option<(u64, [u8; 32])>,
+    ) -> Offered {
         if !self.wants(msg) {
             return Offered::Ignored;
         }
-        let verdict = (|| {
-            if !self.poll.is_open_at(accepted_daa) {
-                return Err(BallotError::OutsideWindow);
-            }
-            let ballot = check_ballot(&self.poll, &msg.body)?;
-            if ballot.nullifiers.iter().any(|n| self.voted.contains(n)) {
-                return Err(BallotError::AlreadyVoted);
-            }
-            if ballot.nullifiers.iter().any(&spent_at_snapshot) {
-                return Err(BallotError::SpentAtSnapshot);
-            }
-            Ok(ballot)
-        })();
-        match verdict {
-            Ok(ballot) => {
-                self.voted.extend(ballot.nullifiers.iter().copied());
-                // Weights are bounded by the supply, far below u64::MAX.
-                self.totals[ballot.choice as usize] = self.totals[ballot.choice as usize].saturating_add(ballot.weight);
-                self.counted += 1;
-                Offered::Counted { choice: ballot.choice, weight: ballot.weight }
-            }
-            Err(e) => {
-                self.rejected += 1;
-                Offered::Rejected(e)
+        if msg.kind == BoxKind::Reveal {
+            return self.offer_reveal(&msg.body, accepted_daa);
+        }
+        let outcome = self.offer_ballot(&msg.body, accepted_daa, spent_at_snapshot, anchor_root);
+        if matches!(outcome, Offered::Rejected(_)) {
+            self.refused += 1;
+        }
+        outcome
+    }
+
+    #[cfg(feature = "circuit-core")]
+    fn offer_ballot(
+        &mut self,
+        body: &[u8],
+        accepted_daa: u64,
+        spent_at_snapshot: impl Fn(&[u8; 32]) -> bool,
+        anchor_root: impl Fn(&[u8; 32]) -> Option<(u64, [u8; 32])>,
+    ) -> Offered {
+        if !self.poll.is_open_at(accepted_daa) {
+            return Offered::Rejected(BallotError::OutsideWindow);
+        }
+        let id = ballot_id(body);
+        if self.by_id.contains_key(&id) {
+            // The same ballot posted again: the first copy is the one that counts.
+            return Offered::Rejected(BallotError::AlreadyVoted);
+        }
+        let (checked, bundle) = match parse_ballot(&self.poll, body) {
+            Ok(p) => p,
+            Err(e) => return Offered::Rejected(e),
+        };
+        if self.poll.setup.any_anchor {
+            // The anchor must be the chain's tree at a checkpoint block between the snapshot and
+            // the ballot's own acceptance: a root the chain really had, at a time the coins can
+            // be checked from (every spend after the snapshot is tracked).
+            let block = bundle.anchor_block.expect("shape-checked");
+            match anchor_root(&block) {
+                Some((daa, root)) if root == bundle.anchor && daa >= self.poll.snapshot_daa && daa <= accepted_daa => {}
+                _ => return Offered::Rejected(BallotError::WrongSnapshot),
             }
         }
+        if checked.choice != SEALED {
+            let Ok(sighash) = ballot_sighash(&self.poll, checked.choice, &bundle) else { return Offered::Rejected(BallotError::Invalid) };
+            if crate::verify::verify_bundle(&bundle, &sighash).is_err() {
+                return Offered::Rejected(BallotError::Invalid);
+            }
+        }
+        if checked.nullifiers.iter().any(&spent_at_snapshot) {
+            return Offered::Rejected(BallotError::SpentAtSnapshot);
+        }
+        // Where it can, a first-wins poll refuses a ballot that shares a coin with one it holds at
+        // once. A sealed poll cannot: which of two sealed ballots is valid is known only at the
+        // reveals, and a ballot whose signatures never open must not block the owner's real one.
+        // Nor can a poll that holds coins: a ballot whose coins move frees its other coins.
+        if !self.poll.setup.revote && !self.poll.is_sealed() && self.poll.hold_end().is_none() && checked.nullifiers.iter().any(|nf| self.held.contains(nf)) {
+            // In an open first-wins poll without a hold no ballot ever leaves the count, so every
+            // coin the tally holds is taken for good.
+            return Offered::Rejected(BallotError::AlreadyVoted);
+        }
+        let sealed = checked.choice == SEALED;
+        let entry = Entry {
+            id,
+            weight: checked.weight,
+            nullifiers: checked.nullifiers,
+            choice: (!sealed).then_some(checked.choice),
+            sealed: sealed.then_some(bundle),
+        };
+        self.held.extend(entry.nullifiers.iter().copied());
+        self.by_id.insert(id, self.entries.len());
+        self.entries.push(entry);
+        if sealed {
+            // A reveal that came before its ballot.
+            for (choice, salt) in self.early_reveals.remove(&id).unwrap_or_default() {
+                if let Offered::Revealed { choice, weight } = self.open(id, choice, &salt) {
+                    return Offered::Revealed { choice, weight };
+                }
+            }
+            return Offered::Sealed { weight: checked.weight };
+        }
+        Offered::Counted { choice: checked.choice, weight: checked.weight }
+    }
+
+    #[cfg(feature = "circuit-core")]
+    fn offer_reveal(&mut self, body: &[u8], accepted_daa: u64) -> Offered {
+        let Some(until) = self.poll.setup.reveal_until else { return Offered::Rejected(BallotError::NotSealed) };
+        if body.is_empty() || !body.len().is_multiple_of(Reveal::LEN) {
+            return Offered::Rejected(BallotError::Malformed);
+        }
+        if accepted_daa < self.poll.open_daa || accepted_daa > until {
+            return Offered::Rejected(BallotError::OutsideWindow);
+        }
+        let reveals: Vec<Reveal> = body.chunks_exact(Reveal::LEN).filter_map(Reveal::from_bytes).collect();
+        let single = reveals.len() == 1;
+        let mut opened = 0u32;
+        let mut last = Offered::Ignored;
+        for reveal in reveals {
+            last = if self.by_id.contains_key(&reveal.ballot) {
+                self.open(reveal.ballot, reveal.choice, &reveal.salt)
+            } else {
+                // A reveal that came before its ballot waits for it (a few per ballot at most).
+                let pending = self.early_reveals.entry(reveal.ballot).or_default();
+                if pending.len() < 8 {
+                    pending.push((reveal.choice, reveal.salt));
+                }
+                Offered::Rejected(BallotError::UnknownBallot)
+            };
+            if matches!(last, Offered::Revealed { .. }) {
+                opened += 1;
+            }
+        }
+        if single { last } else { Offered::Opened { count: opened } }
+    }
+
+    /// Open the sealed ballot `id` with a choice and salt, if they open its signatures.
+    #[cfg(feature = "circuit-core")]
+    fn open(&mut self, id: [u8; 32], choice: u8, salt: &[u8; SALT_LEN]) -> Offered {
+        let i = self.by_id[&id];
+        let e = &mut self.entries[i];
+        if e.choice.is_some() {
+            // Already open; a second reveal changes nothing.
+            return Offered::Ignored;
+        }
+        let bundle = e.sealed.as_ref().expect("a sealed ballot keeps its bundle until opened");
+        let Ok(sighash) = ballot_sighash_with(&self.poll, choice, Some(salt), bundle) else { return Offered::Rejected(BallotError::Invalid) };
+        if crate::verify::verify_bundle(bundle, &sighash).is_err() {
+            return Offered::Rejected(BallotError::Invalid);
+        }
+        e.choice = Some(choice);
+        e.sealed = None;
+        Offered::Revealed { choice, weight: e.weight }
+    }
+
+    /// [`Self::standings`] for a reader past the end of the reveals: sealed ballots that were
+    /// never opened are out.
+    pub fn final_standings(&self) -> (Count, Vec<([u8; 32], Standing)>) {
+        let (mut count, mut s) = self.standings();
+        for (_, st) in s.iter_mut() {
+            if let Standing::Sealed { weight } = *st {
+                *st = Standing::Out(BallotError::NotRevealed);
+                count.sealed -= 1;
+                count.sealed_weight -= weight;
+                count.out += 1;
+            }
+        }
+        (count, s)
     }
 }
 
@@ -777,7 +1465,7 @@ impl Tally {
 // ------------------------------------------------------------------------------------------
 
 #[cfg(feature = "circuit-core")]
-pub use build::{VoteBuildError, build_ballot, finalize_ballot, prepare_ballot};
+pub use build::{VoteBuildError, build_ballot, build_ballot_with, finalize_ballot, prepare_ballot, prepare_ballot_with};
 
 #[cfg(feature = "circuit-core")]
 mod build {
@@ -799,6 +1487,9 @@ mod build {
         /// The notes weigh less than the poll's minimum.
         TooLight { weight: u64, min: u64 },
         BadSeed,
+        /// A sealed poll needs a salt, an open poll takes none; a poll that takes ballots
+        /// anchored after the snapshot needs the anchor block and root.
+        Setup(BallotError),
         Build(BuildError),
     }
 
@@ -810,6 +1501,7 @@ mod build {
                 Self::NotInSnapshot => f.write_str("a note's witness does not lead to the poll's snapshot root"),
                 Self::TooLight { weight, min } => write!(f, "the notes weigh {weight} sompi, below the poll's minimum of {min}"),
                 Self::BadSeed => f.write_str("the seed is not a valid spending key"),
+                Self::Setup(e) => write!(f, "{e}"),
                 Self::Build(e) => write!(f, "building the ballot failed: {e:?}"),
             }
         }
@@ -817,18 +1509,30 @@ mod build {
 
     impl std::error::Error for VoteBuildError {}
 
-    /// PROVER role (viewing key only): build and prove a ballot for `choice` from notes witnessed
-    /// at the snapshot tree. The holder of the spend key signs the result's
-    /// `spend_auth_requests` over [`ballot_sighash`] and [`finalize_ballot`] completes it.
+    /// PROVER role (viewing key only): build and prove an open ballot for `choice` from notes
+    /// witnessed at the snapshot tree. See [`prepare_ballot_with`].
+    pub fn prepare_ballot(fvk: &FullViewingKey, inputs: Vec<(Note, MerklePath)>, poll: &Poll, choice: u8) -> Result<PreparedPayment, VoteBuildError> {
+        prepare_ballot_with(fvk, inputs, poll, choice, None, None)
+    }
+
+    /// PROVER role (viewing key only): build and prove a ballot for `choice`. The holder of the
+    /// spend key signs the result's `spend_auth_requests` over [`ballot_sighash_with`] (same
+    /// choice and salt) and [`finalize_ballot`] completes it.
+    ///
+    /// `salt` is the sealing secret of a sealed poll ([`sealed_context`]); `None` for an open one.
+    /// `anchor` is the `(block, root)` of the checkpoint block the witnesses were taken at, for a
+    /// poll that takes ballots anchored after the snapshot; `None` anchors at the snapshot.
     ///
     /// The bundle pays zero to the voter's own address and declares the notes' whole value as its
     /// fee, so the public value balance is the weight. Nothing is spent: the bundle is never a
     /// valid transaction.
-    pub fn prepare_ballot(
+    pub fn prepare_ballot_with(
         fvk: &FullViewingKey,
         inputs: Vec<(Note, MerklePath)>,
         poll: &Poll,
         choice: u8,
+        salt: Option<&[u8; SALT_LEN]>,
+        anchor: Option<([u8; 32], [u8; 32])>,
     ) -> Result<PreparedPayment, VoteBuildError> {
         if inputs.is_empty() || inputs.len() > MAX_BALLOT_NOTES {
             return Err(VoteBuildError::NoteCount(inputs.len()));
@@ -836,7 +1540,13 @@ mod build {
         if choice as usize >= poll.choices.len() {
             return Err(VoteBuildError::UnknownChoice);
         }
-        if inputs.iter().any(|(n, p)| p.root(ExtractedNoteCommitment::from(n.commitment())).to_bytes() != poll.snapshot_root) {
+        let context = ballot_context(poll, choice, salt).map_err(VoteBuildError::Setup)?;
+        let (block, root) = match (poll.setup.any_anchor, anchor) {
+            (false, None) => (poll.snapshot_block, poll.snapshot_root),
+            (true, Some(a)) => a,
+            _ => return Err(VoteBuildError::Setup(BallotError::WrongSnapshot)),
+        };
+        if inputs.iter().any(|(n, p)| p.root(ExtractedNoteCommitment::from(n.commitment())).to_bytes() != root) {
             return Err(VoteBuildError::NotInSnapshot);
         }
         let weight: u64 = inputs.iter().map(|(n, _)| n.value().inner()).sum();
@@ -844,44 +1554,47 @@ mod build {
             return Err(VoteBuildError::TooLight { weight, min: poll.min_weight });
         }
         let own = fvk.address_at(0u32, Scope::External).to_raw_address_bytes();
-        let prepared = prepare_payment_anchored(
-            fvk,
-            inputs,
-            own,
-            0,
-            weight,
-            &poll.domain(),
-            &choice_context(choice),
-            false,
-            [0u8; MEMO_LEN],
-            Some(poll.snapshot_block),
-        )
-        .map_err(VoteBuildError::Build)?;
-        debug_assert_eq!(Ok(prepared.sighash), ballot_sighash(poll, choice, &prepared.effects));
+        let prepared = prepare_payment_anchored(fvk, inputs, own, 0, weight, &poll.domain(), &context, false, [0u8; MEMO_LEN], Some(block))
+            .map_err(VoteBuildError::Build)?;
+        debug_assert_eq!(Ok(prepared.sighash), ballot_sighash_with(poll, choice, salt, &prepared.effects));
         Ok(prepared)
     }
 
     /// Apply the voter's signatures and give the ballot body to post ([`BoxMessage::ballot`]).
-    pub fn finalize_ballot(prepared: PreparedPayment, choice: u8, signatures: Vec<(usize, [u8; 64])>) -> Result<Vec<u8>, VoteBuildError> {
+    /// `lead` is the body's first byte: the choice for an open poll, [`SEALED`] for a sealed one.
+    pub fn finalize_ballot(prepared: PreparedPayment, lead: u8, signatures: Vec<(usize, [u8; 64])>) -> Result<Vec<u8>, VoteBuildError> {
         let bundle = finalize_payment(prepared, signatures).map_err(VoteBuildError::Build)?;
-        Ok(ballot_body(choice, &bundle))
+        Ok(ballot_body(lead, &bundle))
     }
 
-    /// Build a whole ballot body with the seed at hand (a command-line wallet, a wallet engine that
-    /// holds its own seed).
+    /// Build a whole open ballot body with the seed at hand (a command-line wallet, a wallet
+    /// engine that holds its own seed).
     pub fn build_ballot(seed: [u8; 32], inputs: Vec<(Note, MerklePath)>, poll: &Poll, choice: u8) -> Result<Vec<u8>, VoteBuildError> {
+        build_ballot_with(seed, inputs, poll, choice, None, None)
+    }
+
+    /// [`build_ballot`] for any setup; see [`prepare_ballot_with`]. A sealed ballot's body does
+    /// not name its choice: keep `choice` and `salt` to reveal it ([`Reveal`]).
+    pub fn build_ballot_with(
+        seed: [u8; 32],
+        inputs: Vec<(Note, MerklePath)>,
+        poll: &Poll,
+        choice: u8,
+        salt: Option<&[u8; SALT_LEN]>,
+        anchor: Option<([u8; 32], [u8; 32])>,
+    ) -> Result<Vec<u8>, VoteBuildError> {
         ShieldedKeys::from_seed(seed).ok_or(VoteBuildError::BadSeed)?;
         let sk = Option::<SpendingKey>::from(SpendingKey::from_bytes(seed)).ok_or(VoteBuildError::BadSeed)?;
         let fvk = FullViewingKey::from(&sk);
-        let prepared = prepare_ballot(&fvk, inputs, poll, choice)?;
-        let sighash = ballot_sighash(poll, choice, &prepared.effects).expect("a prepared ballot has a ballot's shape");
+        let prepared = prepare_ballot_with(&fvk, inputs, poll, choice, salt, anchor)?;
+        let sighash = ballot_sighash_with(poll, choice, salt, &prepared.effects).map_err(VoteBuildError::Setup)?;
         let ask = SpendAuthorizingKey::from(&sk);
         let signatures = prepared
             .spend_auth_requests
             .iter()
             .map(|(i, alpha)| sign_spend_auth(&ask, *alpha, sighash).map(|s| (*i, s)).ok_or(VoteBuildError::BadSeed))
             .collect::<Result<Vec<_>, _>>()?;
-        finalize_ballot(prepared, choice, signatures)
+        finalize_ballot(prepared, if poll.is_sealed() { SEALED } else { choice }, signatures)
     }
 }
 
@@ -904,6 +1617,7 @@ mod tests {
             text_hash: [9; 32],
             title: "Raise the block size".into(),
             choices: vec!["yes".into(), "no".into(), "abstain".into()],
+            setup: Setup::default(),
         }
     }
 
@@ -916,9 +1630,10 @@ mod tests {
         longer.push(0);
         assert_eq!(Poll::from_bytes(&longer), Err(PollError::TrailingBytes));
         assert_eq!(Poll::from_bytes(&bytes[..bytes.len() - 1]), Err(PollError::Truncated));
-        let mut v2 = bytes.clone();
-        v2[0] = 2;
-        assert_eq!(Poll::from_bytes(&v2), Err(PollError::UnknownVersion(2)));
+        // Version 2 is the encoding of a poll with a setup; 3 is unknown.
+        let mut v3 = bytes.clone();
+        v3[0] = 3;
+        assert_eq!(Poll::from_bytes(&v3), Err(PollError::UnknownVersion(3)));
         // Any change to the definition is another poll with another signing domain.
         let mut q = p.clone();
         q.choices[1] = "nope".into();
@@ -946,6 +1661,104 @@ mod tests {
         // The checkpoint rule is advice to the tools, not a validity rule.
         assert!(is_checkpoint_snapshot(ok.snapshot_daa) && !is_checkpoint_snapshot(1_001));
         assert_eq!(bad(&|p| p.snapshot_daa = 1_001), Ok(()));
+    }
+
+    #[test]
+    fn setups_encode_canonically_and_the_default_keeps_its_id() {
+        let p = poll();
+        let v1 = p.to_bytes();
+        assert_eq!(v1[0], POLL_VERSION, "a poll with the default setup encodes as before setups existed");
+        let valid = [
+            Setup { revote: true, hold: Hold::UntilDaa(5_000), reveal_until: Some(95_000), ..Setup::default() },
+            Setup { hold: Hold::UntilClose, ..Setup::default() },
+            Setup { roll: Some([3; 32]), reveal_until: Some(90_001), ..Setup::default() },
+            Setup { revote: true, hold: Hold::WhileUnspent, any_anchor: true, ..Setup::default() },
+        ];
+        let mut ids = HashSet::from([p.id()]);
+        for s in valid {
+            let mut q = p.clone();
+            q.setup = s;
+            if s.hold == Hold::WhileUnspent {
+                q.close_daa = NEVER;
+            }
+            q.validate().unwrap_or_else(|e| panic!("{s:?}: {e}"));
+            let bytes = q.to_bytes();
+            assert_eq!(bytes[0], POLL_VERSION_SETUP);
+            assert_eq!(Poll::from_bytes(&bytes), Ok(q.clone()));
+            assert_eq!(Poll::from_bytes(&bytes[..bytes.len() - 1]), Err(PollError::Truncated));
+            assert!(ids.insert(q.id()), "every setup is another poll");
+        }
+        // The default setup has one encoding: version 1. A version-2 copy of it is refused.
+        let mut v2 = v1.clone();
+        v2[0] = POLL_VERSION_SETUP;
+        v2.extend_from_slice(&[0, 0]);
+        assert!(matches!(Poll::from_bytes(&v2), Err(PollError::BadSetup(_))));
+        let mut unknown = v1.clone();
+        unknown[0] = POLL_VERSION_SETUP;
+        unknown.extend_from_slice(&[0x10, 0]);
+        assert!(matches!(Poll::from_bytes(&unknown), Err(PollError::BadSetup(_))));
+
+        let bad = |f: &dyn Fn(&mut Poll)| {
+            let mut q = p.clone();
+            f(&mut q);
+            q.validate()
+        };
+        let never = |q: &mut Poll| q.close_daa = NEVER;
+        assert!(matches!(bad(&|q| { never(q); q.setup.reveal_until = Some(NEVER) }), Err(PollError::BadSetup(_))), "a sealed poll must close");
+        assert!(matches!(bad(&|q| q.setup.reveal_until = Some(q.close_daa)), Err(PollError::BadSetup(_))), "reveals run past the close");
+        assert!(matches!(bad(&|q| { never(q); q.setup.hold = Hold::UntilClose }), Err(PollError::BadSetup(_))));
+        assert!(matches!(bad(&|q| q.setup.any_anchor = true), Err(PollError::BadSetup(_))), "a later anchor needs the hold while unspent");
+        assert!(matches!(bad(&|q| q.setup.hold = Hold::UntilDaa(q.snapshot_daa)), Err(PollError::BadSetup(_))));
+        assert!(matches!(bad(&|q| { q.setup.roll = Some([1; 32]); q.setup.hold = Hold::UntilClose }), Err(PollError::BadSetup(_))));
+        assert_eq!(bad(&|q| never(q)), Ok(()), "a poll may simply never close");
+        assert_eq!(bad(&|q| q.setup.hold = Hold::WhileUnspent), Ok(()), "and may hold coins while unspent with a close");
+    }
+
+    #[test]
+    fn when_a_poll_settles() {
+        let p = poll();
+        assert_eq!(p.settles_at(), Some(p.close_daa));
+        let mut q = p.clone();
+        q.setup.hold = Hold::UntilDaa(200_000);
+        assert_eq!(q.settles_at(), Some(200_000));
+        q.setup.reveal_until = Some(300_000);
+        assert_eq!(q.settles_at(), Some(300_000));
+        q.setup.hold = Hold::WhileUnspent;
+        assert_eq!(q.settles_at(), None, "coins held while unspent: the count can always change");
+        let mut r = p.clone();
+        r.close_daa = NEVER;
+        assert_eq!(r.settles_at(), None);
+        assert!(r.never_closes() && r.is_open_at(u64::MAX - 1));
+        assert_eq!(p.hold_end(), None);
+    }
+
+    #[test]
+    fn an_intent_fixes_everything_but_the_snapshot() {
+        let p = poll();
+        let mut later = p.clone();
+        later.snapshot_block = [1; 32];
+        later.snapshot_daa = 7_000;
+        later.snapshot_root = [2; 32];
+        later.snapshot_leaves = 900;
+        later.snapshot_nullifiers = 30;
+        later.snapshot_spent_hash = [3; 32];
+        assert_eq!(p.intent_hash(), later.intent_hash());
+        let mut other = p.clone();
+        other.choices[0] = "si".into();
+        assert_ne!(p.intent_hash(), other.intent_hash());
+        let i = Intent { hash: p.intent_hash(), target_daa: 6_500 };
+        assert_eq!(Intent::from_bytes(&i.to_bytes()), Some(i));
+        assert_eq!(i.message().kind, BoxKind::Intent);
+        // The first checkpoint at or after the target, and no other.
+        assert!(i.names_snapshot(7_000, Some(6_000)));
+        assert!(i.names_snapshot(7_000, None));
+        assert!(!i.names_snapshot(8_000, Some(7_000)), "an earlier checkpoint at or after the target exists");
+        assert!(!i.names_snapshot(6_000, None), "before the target");
+        assert!(!i.names_snapshot(7_001, Some(6_000)), "not a checkpoint");
+        let r = Reveal { ballot: [4; 32], choice: 2, salt: [5; 32] };
+        assert_eq!(Reveal::from_bytes(&r.to_bytes()), Some(r));
+        assert_eq!(r.to_bytes().len(), Reveal::LEN);
+        assert!(r.to_bytes().len() <= CHUNK_PAYLOAD_LEN, "a reveal is one chunk");
     }
 
     /// The ballot box key is a consensus-like constant of the voting protocol: every wallet and

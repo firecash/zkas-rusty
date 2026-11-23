@@ -8,16 +8,24 @@
 //!   a vote; it can only decline to post one, and then any other wallet can.
 //!
 //! Polls are listed by placing `<name>.poll` files (the poll definition as hex) in the polls
-//! directory. Each is checked against the node before it is served, and a poll the node cannot
+//! directory; a poll voted from a roll's pool also needs its roll as a `<name>.roll` file there. Each is checked against the node before it is served, and a poll the node cannot
 //! check is not listed unless the operator says so (`--list-unchecked`). A poll's spent set is
 //! read from `<poll id>.spent` in the same directory when that file is the set the poll names,
 //! else rebuilt and written there. Every carrier the count reads is archived in `carriers/`
 //! there, so the count can start again after a restart on a node that has pruned the bodies.
 //!
+//! For a sealed poll the relay is also a **reveal escrow**: a voter hands in the reveal (choice
+//! and salt) with the ballot, or alone for a ballot posted elsewhere; after the close the relay
+//! publishes every reveal it holds, many per carrier. An escrow can leak a choice early (it knows
+//! it); it cannot change one (a reveal only opens the ballot it was signed for). A voter may give
+//! the same reveal to several escrows, and can always publish it alone.
+//!
 //!   GET  /health
 //!   GET  /polls                 every listed poll with its running count
 //!   GET  /polls/:id             one poll, with every ballot seen
-//!   POST /polls/:id/ballot      {"ballot_hex": "..."} -> {"txid": "..."}   (relay)
+//!   GET  /polls/:id/pool        a roll poll's pool records (binary), for voters to build witnesses
+//!   POST /polls/:id/ballot      {"ballot_hex": "...", "reveal_hex"?: "..."} -> {"txid": "..."}   (relay)
+//!   POST /polls/:id/reveal      {"reveal_hex": "..."} -> {"held": n}                            (escrow)
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
@@ -30,7 +38,8 @@ use axum::{
     http::StatusCode,
     routing::{get, post},
 };
-use kaspa_shielded_core::vote::{BoxMessage, Offered, Poll, ballot_id, check_ballot, parse_ballot};
+use kaspa_shielded_core::vote::{BoxMessage, Offered, Poll, Reveal, Standing, ballot_id, check_ballot, check_sealed_ballot, parse_ballot};
+use kaspa_shielded_core::vote_roll::{Roll, records_to_bytes};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::{Mutex, RwLock, Semaphore};
@@ -51,6 +60,8 @@ const VERIFY_WAIT: Duration = Duration::from_secs(10);
 /// is longer). A count that is behind (just started, recounting, node failing) does not know
 /// which notes have voted, and the relay would pay for ballots the tally then rejects.
 const COUNT_FRESH: Duration = Duration::from_secs(120);
+/// Most reveals the escrow holds per poll.
+const MAX_REVEALS: usize = 100_000;
 
 pub struct ServeConfig {
     pub listen: std::net::SocketAddr,
@@ -103,12 +114,42 @@ struct Listed {
     posted: HashMap<[u8; 32], Posted>,
     /// When the shown count last caught up with the chain with nothing wrong.
     current_at: Option<std::time::Instant>,
+    /// Sealed polls: the reveals this escrow holds, by ballot id, and whether they were
+    /// published after the close.
+    reveals: BTreeMap<[u8; 32], Reveal>,
+    reveals_published: bool,
+    /// Roll polls: the pool's records, served to voters.
+    pool_records: Option<Arc<Vec<u8>>>,
 }
 
 impl Listed {
+    fn new(poll: Poll) -> Self {
+        Listed {
+            run: TallyRun::new(poll.clone()),
+            poll,
+            spent: None,
+            recount: None,
+            is_final: false,
+            problem: None,
+            relayed: HashMap::new(),
+            relayed_count: 0,
+            posted: HashMap::new(),
+            current_at: None,
+            reveals: BTreeMap::new(),
+            reveals_published: false,
+            pool_records: None,
+        }
+    }
+
     /// Whether a note has voted in a counted ballot (in the shown count or the recount).
     fn has_voted(&self, nullifier: &[u8; 32]) -> bool {
         self.run.tally.has_voted(nullifier) || self.recount.as_ref().is_some_and(|r| r.tally.has_voted(nullifier))
+    }
+
+    /// Whether a ballot sharing a coin with one already held is refused before posting: only in a
+    /// poll where such a ballot can never count (first wins, open, no hold), as the tally does.
+    fn refuses_repeats(&self) -> bool {
+        !self.poll.setup.revote && !self.poll.is_sealed() && self.poll.hold_end().is_none()
     }
 
     /// Whether a note is held by a ballot this relay posted that is not counted yet.
@@ -137,6 +178,8 @@ struct App {
     node: Node,
     cfg: ServeConfig,
     polls: RwLock<BTreeMap<String, Listed>>,
+    /// Rolls the operator placed in the directory, by id: what a roll poll is checked with.
+    rolls: RwLock<HashMap<[u8; 32], Roll>>,
     relay: Option<Mutex<PayingWallet>>,
     tip_daa: std::sync::atomic::AtomicU64,
     verify_gate: Semaphore,
@@ -172,7 +215,20 @@ fn poll_json(poll: &Poll) -> Value {
         "snapshot_spent_hash": hex(&poll.snapshot_spent_hash),
         "open_daa": poll.open_daa,
         "close_daa": poll.close_daa,
+        "never_closes": poll.never_closes(),
         "min_weight_sompi": poll.min_weight.to_string(),
+        "setup": {
+            "revote": poll.setup.revote,
+            "hold": match poll.setup.hold {
+                kaspa_shielded_core::vote::Hold::None => json!("none"),
+                kaspa_shielded_core::vote::Hold::UntilClose => json!("until_close"),
+                kaspa_shielded_core::vote::Hold::UntilDaa(d) => json!({ "until_daa": d }),
+                kaspa_shielded_core::vote::Hold::WhileUnspent => json!("while_unspent"),
+            },
+            "any_anchor": poll.setup.any_anchor,
+            "sealed_reveal_until": poll.setup.reveal_until,
+            "roll": poll.setup.roll.map(|r| hex(&r)),
+        },
         "poll_hex": hex(&poll.to_bytes()),
     })
 }
@@ -184,7 +240,8 @@ fn not_posted(status: StatusCode, msg: impl Into<String>) -> ApiError {
 
 /// `relay`: this service has a relay wallet. `current`: the count is current ([`Listed::current`]).
 fn listed_json(l: &Listed, tip_daa: u64, relay: bool, current: bool, with_ballots: bool) -> Value {
-    let counted = l.run.ballots.iter().filter(|b| matches!(b.outcome, Offered::Counted { .. })).count();
+    // Past the end of the reveals a ballot still sealed will never open.
+    let (count, standings) = if l.run.closed && l.poll.is_sealed() { l.run.tally.final_standings() } else { l.run.tally.standings() };
     let mut v = poll_json(&l.poll);
     let o = v.as_object_mut().expect("an object");
     o.insert("tip_daa".into(), json!(tip_daa));
@@ -197,25 +254,60 @@ fn listed_json(l: &Listed, tip_daa: u64, relay: bool, current: bool, with_ballot
     o.insert("current".into(), json!(current));
     o.insert("counted_to_daa".into(), json!(l.run.counted_to_daa));
     // Sompi totals as strings: a JavaScript number loses precision above 2^53.
-    o.insert("totals_sompi".into(), json!(l.run.tally.totals().iter().map(|t| t.to_string()).collect::<Vec<_>>()));
-    o.insert("ballots_counted".into(), json!(counted));
-    o.insert("ballots_rejected".into(), json!(l.run.ballots.len() - counted));
+    o.insert("totals_sompi".into(), json!(count.totals.iter().map(|t| t.to_string()).collect::<Vec<_>>()));
+    o.insert("sealed_sompi".into(), json!(count.sealed_weight.to_string()));
+    o.insert("ballots_counted".into(), json!(count.counted));
+    o.insert("ballots_sealed".into(), json!(count.sealed));
+    o.insert("ballots_rejected".into(), json!(count.out));
     o.insert("unreadable_carriers".into(), json!(l.run.unreadable));
     o.insert("relay".into(), json!(relay && current && l.spent.is_some() && l.poll.is_open_at(tip_daa)));
+    if l.poll.is_sealed() {
+        o.insert("reveals_held".into(), json!(l.reveals.len()));
+        o.insert("reveals_published".into(), json!(l.reveals_published));
+    }
     if let Some(p) = &l.problem {
         o.insert("problem".into(), json!(p));
     }
     if with_ballots {
+        let now: HashMap<[u8; 32], Standing> = standings.into_iter().collect();
         let ballots: Vec<Value> = l
             .run
             .ballots
             .iter()
-            .map(|b| match b.outcome {
-                Offered::Counted { choice, weight } => {
-                    json!({ "txid": hex(&b.txid), "accepted_daa": b.accepted_daa, "counted": true, "choice": choice, "weight_sompi": weight.to_string() })
+            .map(|b| {
+                let mut v = json!({ "txid": hex(&b.txid), "accepted_daa": b.accepted_daa, "reveal": b.reveal });
+                let o = v.as_object_mut().expect("an object");
+                match now.get(&b.ballot) {
+                    Some(Standing::Counted { choice, weight }) if !b.reveal => {
+                        o.insert("counted".into(), json!(true));
+                        o.insert("choice".into(), json!(choice));
+                        o.insert("weight_sompi".into(), json!(weight.to_string()));
+                    }
+                    Some(Standing::Sealed { weight }) if !b.reveal => {
+                        o.insert("counted".into(), json!(false));
+                        o.insert("sealed".into(), json!(true));
+                        o.insert("weight_sompi".into(), json!(weight.to_string()));
+                    }
+                    Some(Standing::Out(e)) if !b.reveal => {
+                        o.insert("counted".into(), json!(false));
+                        o.insert("reason".into(), json!(e.to_string()));
+                    }
+                    _ => match b.outcome {
+                        Offered::Rejected(e) => {
+                            o.insert("counted".into(), json!(false));
+                            o.insert("reason".into(), json!(e.to_string()));
+                        }
+                        Offered::Revealed { choice, .. } => {
+                            o.insert("opened".into(), json!(1));
+                            o.insert("choice".into(), json!(choice));
+                        }
+                        Offered::Opened { count } => {
+                            o.insert("opened".into(), json!(count));
+                        }
+                        _ => {}
+                    },
                 }
-                Offered::Rejected(e) => json!({ "txid": hex(&b.txid), "accepted_daa": b.accepted_daa, "counted": false, "reason": e.to_string() }),
-                Offered::Ignored => Value::Null,
+                v
             })
             .collect();
         o.insert("ballots".into(), json!(ballots));
@@ -256,6 +348,62 @@ async fn poll(State(app): State<Arc<App>>, Path(id): Path<String>) -> Result<Jso
 #[derive(Deserialize)]
 struct RelayReq {
     ballot_hex: String,
+    /// Sealed polls: the ballot's reveal ([`Reveal::to_bytes`] as hex). The relay checks that it
+    /// opens the ballot, holds it, and publishes it after the close.
+    #[serde(default)]
+    reveal_hex: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct RevealReq {
+    reveal_hex: String,
+}
+
+/// Hold a reveal for publication after the close (a ballot posted elsewhere). Its format is
+/// checked here; whether it opens a ballot is the count's business, and a reveal that opens
+/// nothing changes nothing.
+async fn escrow_reveal(State(app): State<Arc<App>>, Path(id): Path<String>, Json(req): Json<RevealReq>) -> Result<Json<Value>, ApiError> {
+    let id = id.to_ascii_lowercase();
+    if app.relay.is_none() {
+        return Err(refusal(StatusCode::NOT_FOUND, "no_relay", "this service holds no reveals; publish yours with any wallet"));
+    }
+    let reveal = unhex(&req.reveal_hex).and_then(|b| Reveal::from_bytes(&b)).ok_or_else(|| api_err(StatusCode::BAD_REQUEST, "reveal_hex is not a reveal"))?;
+    let mut map = app.polls.write().await;
+    let l = map.get_mut(&id).ok_or_else(|| api_err(StatusCode::NOT_FOUND, "no such poll"))?;
+    let Some(until) = l.poll.setup.reveal_until else { return Err(api_err(StatusCode::BAD_REQUEST, "this poll's ballots are open")) };
+    if app.tip_daa.load(std::sync::atomic::Ordering::Relaxed) > until {
+        return Err(refusal(StatusCode::CONFLICT, "not_open", "the reveals of this poll are over"));
+    }
+    if l.reveals.len() >= MAX_REVEALS && !l.reveals.contains_key(&reveal.ballot) {
+        return Err(refusal(StatusCode::FORBIDDEN, "no_relay", "this escrow holds as many reveals as it will; publish yours with any wallet"));
+    }
+    l.reveals.insert(reveal.ballot, reveal);
+    save_reveals(&app.cfg.polls_dir, &id, &l.reveals);
+    Ok(Json(json!({ "held": l.reveals.len() })))
+}
+
+fn save_reveals(dir: &std::path::Path, id: &str, reveals: &BTreeMap<[u8; 32], Reveal>) {
+    let path = dir.join(format!("{id}.reveals"));
+    let tmp = path.with_extension("reveals.tmp");
+    let bytes: Vec<u8> = reveals.values().flat_map(|r| r.to_bytes()).collect();
+    if let Err(e) = std::fs::write(&tmp, bytes).and_then(|()| std::fs::rename(&tmp, &path)) {
+        log::warn!("cannot keep the reveals of poll {id}: {e}");
+    }
+}
+
+fn load_reveals(dir: &std::path::Path, id: &str) -> BTreeMap<[u8; 32], Reveal> {
+    std::fs::read(dir.join(format!("{id}.reveals")))
+        .ok()
+        .map(|b| b.chunks_exact(Reveal::LEN).filter_map(Reveal::from_bytes).map(|r| (r.ballot, r)).collect())
+        .unwrap_or_default()
+}
+
+/// A roll poll's pool records, for a voter's device to build its witnesses from (it never asks
+/// anyone which note is about to vote). Checked by the device: they must lead to the poll's root.
+async fn pool_records(State(app): State<Arc<App>>, Path(id): Path<String>) -> Result<Vec<u8>, ApiError> {
+    let map = app.polls.read().await;
+    let l = map.get(&id.to_ascii_lowercase()).ok_or_else(|| api_err(StatusCode::NOT_FOUND, "no such poll"))?;
+    l.pool_records.as_ref().map(|r| r.to_vec()).ok_or_else(|| api_err(StatusCode::NOT_FOUND, "not a roll poll, or its pool is not built yet"))
 }
 
 /// The answer for a ballot that is on its way or already on chain.
@@ -298,7 +446,28 @@ async fn relay_ballot(State(app): State<Arc<App>>, Path(id): Path<String>, Json(
 
     // Everything that needs no proof first. These read the ballot's public fields only and
     // decide nothing in its favour: only `check_ballot` below can accept it.
-    let (unverified, _) = parse_ballot(&poll, &body).map_err(|e| api_err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    let (unverified, bundle) = parse_ballot(&poll, &body).map_err(|e| api_err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    let reveal = match (poll.is_sealed(), &req.reveal_hex) {
+        (true, Some(h)) => {
+            let r = unhex(h).and_then(|b| Reveal::from_bytes(&b)).ok_or_else(|| api_err(StatusCode::BAD_REQUEST, "reveal_hex is not a reveal"))?;
+            if r.ballot != bid {
+                return Err(api_err(StatusCode::BAD_REQUEST, "the reveal is for another ballot"));
+            }
+            Some(r)
+        }
+        (true, None) => {
+            return Err(refusal(StatusCode::FORBIDDEN, "no_relay", "this relay posts a sealed ballot only with its reveal, which it publishes after the close"));
+        }
+        (false, Some(_)) => return Err(api_err(StatusCode::BAD_REQUEST, "this poll's ballots are open")),
+        (false, None) => None,
+    };
+    if poll.setup.any_anchor {
+        let block = bundle.anchor_block.ok_or_else(|| api_err(StatusCode::BAD_REQUEST, "the ballot names no anchor block"))?;
+        match app.node.anchor_root(block).await.map_err(|e| not_posted(StatusCode::BAD_GATEWAY, e))? {
+            Some((daa, root)) if root == bundle.anchor && daa >= poll.snapshot_daa => {}
+            _ => return Err(api_err(StatusCode::BAD_REQUEST, "the ballot is not anchored at a checkpoint block of this chain after the snapshot")),
+        }
+    }
     if unverified.weight < app.cfg.relay_min_weight {
         return Err(refusal(
             StatusCode::FORBIDDEN,
@@ -312,7 +481,7 @@ async fn relay_ballot(State(app): State<Arc<App>>, Path(id): Path<String>, Json(
     {
         let map = app.polls.read().await;
         let l = map.get(&id).ok_or_else(|| api_err(StatusCode::NOT_FOUND, "no such poll"))?;
-        if unverified.nullifiers.iter().any(|n| l.has_voted(n) || l.reserved(n)) {
+        if unverified.nullifiers.iter().any(|n| (l.refuses_repeats() && l.has_voted(n)) || l.reserved(n)) {
             return Err(refusal(StatusCode::CONFLICT, "already_voted", "a note of this ballot has already voted in another ballot"));
         }
     }
@@ -324,7 +493,10 @@ async fn relay_ballot(State(app): State<Arc<App>>, Path(id): Path<String>, Json(
             .map_err(|_| not_posted(StatusCode::SERVICE_UNAVAILABLE, "the relay is busy checking other ballots; retry in a moment"))?
             .map_err(|_| not_posted(StatusCode::INTERNAL_SERVER_ERROR, "the verification gate is closed"))?;
         let (poll, body) = (poll.clone(), body.clone());
-        tokio::task::spawn_blocking(move || check_ballot(&poll, &body))
+        tokio::task::spawn_blocking(move || match reveal {
+            Some(r) => check_sealed_ballot(&poll, &body, r.choice, &r.salt),
+            None => check_ballot(&poll, &body),
+        })
             .await
             .map_err(|e| not_posted(StatusCode::INTERNAL_SERVER_ERROR, format!("check task failed: {e}")))?
             .map_err(|e| api_err(StatusCode::BAD_REQUEST, e.to_string()))?
@@ -358,7 +530,7 @@ async fn relay_ballot(State(app): State<Arc<App>>, Path(id): Path<String>, Json(
         }
         l.relayed.retain(|_, at| at.elapsed() < RELAY_RESERVE);
         l.posted.retain(|_, p| p.at.elapsed() < RELAY_RESERVE);
-        if checked.nullifiers.iter().any(|n| l.has_voted(n) || l.reserved(n)) {
+        if checked.nullifiers.iter().any(|n| (l.refuses_repeats() && l.has_voted(n)) || l.reserved(n)) {
             return Err(refusal(StatusCode::CONFLICT, "already_voted", "a note of this ballot has already voted in another ballot"));
         }
         if l.relayed_count >= app.cfg.relay_max_per_poll {
@@ -379,6 +551,10 @@ async fn relay_ballot(State(app): State<Arc<App>>, Path(id): Path<String>, Json(
             log::info!("relayed a ballot of {} sompi for poll {} in {}", checked.weight, &id[..16], hex(&txid));
             if let Some(l) = map.get_mut(&id) {
                 l.posted.insert(bid, Posted { txid, weight: checked.weight, choice: checked.choice, at: std::time::Instant::now() });
+                if let Some(r) = reveal {
+                    l.reveals.insert(bid, r);
+                    save_reveals(&app.cfg.polls_dir, &id, &l.reveals);
+                }
             }
             Ok(posted_json(&txid, checked.weight, checked.choice, false))
         }
@@ -403,6 +579,17 @@ async fn relay_ballot(State(app): State<Arc<App>>, Path(id): Path<String>, Json(
 /// match the chain is logged and skipped; so is one this node cannot check, unless the operator
 /// lists unchecked polls.
 async fn load_polls(app: &App) {
+    // Rolls first: a roll poll is checked with its roll.
+    if let Ok(dir) = std::fs::read_dir(&app.cfg.polls_dir) {
+        for path in dir.flatten().map(|e| e.path()).filter(|p| p.extension().and_then(|e| e.to_str()) == Some("roll")) {
+            match std::fs::read_to_string(&path).ok().and_then(|t| unhex(&t)).map(|b| Roll::from_bytes(&b)) {
+                Some(Ok(roll)) => {
+                    app.rolls.write().await.entry(roll.id()).or_insert(roll);
+                }
+                _ => log::warn!("{}: not a roll definition", path.display()),
+            }
+        }
+    }
     let Ok(dir) = std::fs::read_dir(&app.cfg.polls_dir) else { return };
     for entry in dir.flatten() {
         let path = entry.path();
@@ -415,6 +602,18 @@ async fn load_polls(app: &App) {
         };
         let id = hex(&poll.id());
         if app.polls.read().await.contains_key(&id) {
+            continue;
+        }
+        if let Some(roll) = poll.setup.roll {
+            // Checked when its pool is built (`spent_set`): the pool must have the stated facts.
+            if !app.rolls.read().await.contains_key(&roll) {
+                log::warn!("{}: not listed: its roll {} is not in the directory", path.display(), hex(&roll));
+                continue;
+            }
+            log::info!("listing roll poll {id}: {}", poll.title);
+            let mut listed = Listed::new(poll);
+            listed.reveals = load_reveals(&app.cfg.polls_dir, &id);
+            app.polls.write().await.insert(id, listed);
             continue;
         }
         match app.node.check_poll(&poll).await {
@@ -435,34 +634,83 @@ async fn load_polls(app: &App) {
             Ok(true) => {}
         }
         log::info!("listing poll {id}: {}", poll.title);
-        let listed = Listed {
-            run: TallyRun::new(poll.clone()),
-            poll,
-            spent: None,
-            recount: None,
-            is_final: false,
-            problem: None,
-            relayed: HashMap::new(),
-            relayed_count: 0,
-            posted: HashMap::new(),
-            current_at: None,
-        };
+        let mut listed = Listed::new(poll);
+        listed.reveals = load_reveals(&app.cfg.polls_dir, &id);
         app.polls.write().await.insert(id, listed);
     }
 }
 
-/// The spent set of a poll's snapshot: from its cache file, else rebuilt and cached.
-async fn spent_set(app: &App, poll: &Poll) -> Result<SpentSet, String> {
-    let path = app.cfg.polls_dir.join(format!("{}.spent", hex(&poll.id())));
-    if let Some(s) = std::fs::read(&path).ok().and_then(|b| SpentSet::from_file_bytes(&b, poll)) {
+/// A spent set from its cache file when the file is the set named, else rebuilt and cached.
+async fn cached_spent<F>(path: std::path::PathBuf, count: u64, hash: [u8; 32], rebuild: F) -> Result<SpentSet, String>
+where
+    F: std::future::Future<Output = Result<SpentSet, String>>,
+{
+    if let Some(s) = std::fs::read(&path).ok().and_then(|b| SpentSet::from_file_bytes_for(&b, count, &hash)) {
         return Ok(s);
     }
-    log::info!("rebuilding the spent set at the snapshot of poll {}...", hex(&poll.id()));
-    let s = app.node.spent_at_snapshot(poll, |at, to| log::info!("  daa {at} of {to}")).await?;
+    let s = rebuild.await?;
     if let Err(e) = std::fs::write(&path, s.to_file_bytes()) {
         log::warn!("cannot cache {}: {e}", path.display());
     }
     Ok(s)
+}
+
+/// The spent set a poll counts against: the chain's at its snapshot, or for a roll poll the pool
+/// notes spent by transfers (the pool is built from the chain and must have the poll's facts).
+/// Also returns a roll poll's pool records.
+async fn spent_set(app: &App, poll: &Poll) -> Result<(SpentSet, Option<Vec<u8>>), String> {
+    let Some(roll_id) = poll.setup.roll else {
+        let path = app.cfg.polls_dir.join(format!("{}.spent", hex(&poll.id())));
+        log::info!("preparing the spent set at the snapshot of poll {}...", hex(&poll.id()));
+        let s = cached_spent(path, poll.snapshot_nullifiers, poll.snapshot_spent_hash, app.node.spent_at_snapshot(poll, |at, to| log::info!("  daa {at} of {to}"))).await?;
+        return Ok((s, None));
+    };
+    let roll = app.rolls.read().await.get(&roll_id).cloned().ok_or("the poll's roll is not in the directory")?;
+    if !app.node.check_roll(&roll).await? && !app.cfg.list_unchecked {
+        return Err("this node keeps no tree for the roll's snapshot block, so the roll cannot be checked here; check it on an archival node and pass --list-unchecked".into());
+    }
+    let path = app.cfg.polls_dir.join(format!("{}.spent", hex(&roll_id)));
+    let roll_spent =
+        cached_spent(path, roll.snapshot_nullifiers, roll.snapshot_spent_hash, app.node.spent_at_roll_snapshot(&roll, |at, to| log::info!("  daa {at} of {to}"))).await?;
+    let (spent, pool) = app.node.check_roll_poll(poll, &roll, &roll_spent).await?;
+    Ok((spent, Some(records_to_bytes(pool.records()))))
+}
+
+/// Publish the reveals this escrow holds for a sealed poll, once the poll has closed (and the
+/// close is past the settle depth), many per carrier. Once only.
+async fn publish_reveals(app: &App, id: &str) {
+    let Some(wallet) = app.relay.as_ref() else { return };
+    let tip = app.tip_daa.load(std::sync::atomic::Ordering::Relaxed);
+    let (poll, reveals) = {
+        let map = app.polls.read().await;
+        let Some(l) = map.get(id) else { return };
+        let Some(until) = l.poll.setup.reveal_until else { return };
+        if l.reveals_published || l.reveals.is_empty() || tip <= l.poll.close_daa.saturating_add(SETTLE) || tip.saturating_add(SETTLE) > until {
+            return;
+        }
+        (l.poll.clone(), l.reveals.values().copied().collect::<Vec<_>>())
+    };
+    let mut wallet = wallet.lock().await;
+    if let Err(e) = app.node.advance_wallet(&mut wallet).await {
+        log::warn!("poll {}: reveals not published yet: {e}", &id[..16]);
+        return;
+    }
+    let mut published = 0;
+    for batch in reveals.chunks(Reveal::PER_MESSAGE) {
+        match app.node.post_one(&mut wallet, &BoxMessage::reveals(&poll.id(), batch)).await {
+            Ok(txid) => {
+                published += batch.len();
+                log::info!("poll {}: published {} reveal(s) in {}", &id[..16], batch.len(), hex(&txid));
+            }
+            Err(e) => {
+                log::warn!("poll {}: publishing reveals failed after {published}: {e}; retried next pass", &id[..16]);
+                return;
+            }
+        }
+    }
+    if let Some(l) = app.polls.write().await.get_mut(id) {
+        l.reveals_published = true;
+    }
 }
 
 /// One pass: list new polls, prepare snapshots, count further.
@@ -489,10 +737,16 @@ async fn pass(app: &App) {
         if was_final {
             continue;
         }
+        publish_reveals(app, &id).await;
         let spent = match spent {
             Some(s) => s,
             None => match spent_set(app, &poll).await {
-                Ok(s) => Arc::new(s),
+                Ok((s, records)) => {
+                    if let Some(l) = app.polls.write().await.get_mut(&id) {
+                        l.pool_records = records.map(Arc::new);
+                    }
+                    Arc::new(s)
+                }
                 Err(e) => {
                     if let Some(l) = app.polls.write().await.get_mut(&id) {
                         l.problem = Some(e);
@@ -571,7 +825,15 @@ pub async fn serve(node: Node, cfg: ServeConfig) -> Result<(), String> {
     };
     let listen = cfg.listen;
     let tick = cfg.tick;
-    let app = Arc::new(App { node, cfg, polls: RwLock::new(BTreeMap::new()), relay, tip_daa: 0.into(), verify_gate: Semaphore::new(VERIFY_SLOTS) });
+    let app = Arc::new(App {
+        node,
+        cfg,
+        polls: RwLock::new(BTreeMap::new()),
+        rolls: RwLock::new(HashMap::new()),
+        relay,
+        tip_daa: 0.into(),
+        verify_gate: Semaphore::new(VERIFY_SLOTS),
+    });
     let background = app.clone();
     tokio::spawn(async move {
         loop {
@@ -584,6 +846,8 @@ pub async fn serve(node: Node, cfg: ServeConfig) -> Result<(), String> {
         .route("/polls", get(polls))
         .route("/polls/:id", get(poll))
         .route("/polls/:id/ballot", post(relay_ballot))
+        .route("/polls/:id/reveal", post(escrow_reveal))
+        .route("/polls/:id/pool", get(pool_records))
         // A four-note ballot is 31 KB of hex; nothing larger is a ballot.
         .layer(axum::extract::DefaultBodyLimit::max(64 * 1024))
         // Public data and a public relay: a wallet page on any origin may use both.
@@ -618,19 +882,9 @@ mod tests {
             text_hash: [0; 32],
             title: "t".into(),
             choices: vec!["a".into(), "b".into()],
+            setup: Default::default(),
         };
-        Listed {
-            run: TallyRun::new(poll.clone()),
-            poll,
-            spent: None,
-            recount: None,
-            is_final: false,
-            problem: None,
-            relayed: HashMap::new(),
-            relayed_count: 0,
-            posted: HashMap::new(),
-            current_at: None,
-        }
+        Listed::new(poll)
     }
 
     /// A carrier the relay posted answers for its ballot only while it may still be mined: a

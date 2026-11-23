@@ -106,6 +106,7 @@ fn vote_end_to_end() {
         text_hash: [0; 32],
         title: "test poll".into(),
         choices: vec!["yes".into(), "no".into()],
+        setup: Default::default(),
     };
     poll.validate().unwrap();
     let poll = Poll::from_bytes(&poll.to_bytes()).unwrap();

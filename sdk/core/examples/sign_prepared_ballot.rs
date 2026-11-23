@@ -17,7 +17,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let wire: PreparedBallotEnvelope = serde_json::from_slice(&fs::read(&args[1])?)?;
     let prepared = wire.to_typed()?;
     let poll = Poll::from_bytes(&hex::decode(args[2].trim())?)?;
-    let intent = BallotIntent { poll_id: poll.id(), choice: args[3].parse()? };
+    let intent = BallotIntent { poll_id: poll.id(), choice: args[3].parse()?, salt: None };
     // Trusted configuration, never taken from the envelope: mainnet unless stated.
     let network: [u8; 32] = match args.get(4) {
         Some(g) => hex::decode(g.trim())?.try_into().map_err(|_| "the genesis must be exactly 32 bytes")?,

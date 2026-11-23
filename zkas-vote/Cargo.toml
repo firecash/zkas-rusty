@@ -37,4 +37,6 @@ serde_json = { workspace = true }
 
 clap.workspace = true
 log.workspace = true
+# Salts of sealed ballots.
+rand.workspace = true
 tokio = { workspace = true, features = ["rt", "macros", "rt-multi-thread", "time", "sync", "net"] }

@@ -9,7 +9,7 @@ use kaspa_shielded_core::{
     message::{FVK_LEN, SignedMessage, fvk_bytes_from_seed, sign_message, sign_spend_auth_from_seed},
     payment_check::{ActionDisclosure, PaymentCheckError, check_prepared_payment},
     verify::sighash,
-    vote::{BallotError, Poll, PollError, ballot_sighash},
+    vote::{BallotError, Poll, PollError, SALT_LEN, ballot_sighash_with},
     wallet::address_bytes_from_seed,
 };
 use orchard::keys::FullViewingKey;
@@ -91,6 +91,9 @@ pub struct BallotIntent {
     pub poll_id: [u8; 32],
     /// Index of the approved choice in the poll's list.
     pub choice: u8,
+    /// For a sealed poll, the secret that seals the choice (made on the device; keep it, or
+    /// nobody can reveal the ballot). `None` for an open poll.
+    pub salt: Option<[u8; SALT_LEN]>,
 }
 
 /// Material a prover gives a signer to authorize one ballot
@@ -272,8 +275,8 @@ impl SoftwareSigner {
 
     /// Verify user intent and authorize a prepared ballot.
     ///
-    /// The hash signed is recomputed here from the poll definition and the choice
-    /// ([`ballot_sighash`]): the bundle under the poll's own domain. No chain verifies
+    /// The hash signed is recomputed here from the poll definition, the choice and (for a sealed
+    /// poll) the salt ([`ballot_sighash_with`]): the bundle under the poll's own domain. No chain verifies
     /// transactions under that domain, so these signatures can never move funds, whatever the
     /// prover put in the bundle. That is why a ballot needs no output disclosure, unlike a
     /// payment. What the checks do protect is the vote: it is for the poll and the choice the
@@ -301,7 +304,13 @@ impl SoftwareSigner {
         if prepared.choice != intent.choice {
             return Err(SignerError::BallotIntentMismatch("choice"));
         }
-        let message = ballot_sighash(&poll, prepared.choice, &prepared.bundle).map_err(SignerError::BallotRejected)?;
+        let message = ballot_sighash_with(&poll, prepared.choice, intent.salt.as_ref(), &prepared.bundle).map_err(SignerError::BallotRejected)?;
+        // A poll voted from a roll's pool is signed with the wallet's vote key for that roll,
+        // derived from the seed here: it never leaves the device either.
+        let key = match poll.setup.roll {
+            Some(roll) => kaspa_shielded_core::vote_roll::vote_seed(&self.seed, &roll),
+            None => *self.seed,
+        };
         // Defence in depth: the poll domain is a hash under its own personalization, so it is
         // never the network's domain; if it were, this would be a payment signature.
         if poll.domain() == *expected_network {
@@ -319,7 +328,7 @@ impl SoftwareSigner {
             if core::mem::replace(&mut seen[request.action_index], true) {
                 return Err(SignerError::DuplicateAction { action_index: request.action_index });
             }
-            let signature = sign_spend_auth_from_seed(*self.seed, request.alpha, message)
+            let signature = sign_spend_auth_from_seed(key, request.alpha, message)
                 .ok_or(SignerError::InvalidSpendRandomizer { action_index: request.action_index })?;
             signatures.push(DeviceSignature { action_index: request.action_index, signature });
         }
@@ -330,6 +339,7 @@ impl SoftwareSigner {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use kaspa_shielded_core::vote::ballot_sighash;
 
     #[test]
     fn signer_derives_stable_public_material() {
@@ -432,6 +442,7 @@ mod tests {
             text_hash: [0; 32],
             title: "t".into(),
             choices: vec!["yes".into(), "no".into()],
+            setup: Default::default(),
         }
     }
 
@@ -446,7 +457,7 @@ mod tests {
     fn a_ballot_is_signed_only_for_the_approved_poll_and_choice() {
         let signer = SoftwareSigner::new([7; 32]).unwrap();
         let p = poll();
-        let intent = BallotIntent { poll_id: p.id(), choice: 1 };
+        let intent = BallotIntent { poll_id: p.id(), choice: 1, salt: None };
         assert_eq!(signer.sign_ballot(&[1; 32], &intent, &ballot(&p, 1)).unwrap().weight, 700);
 
         // Another choice, another poll, another network.

@@ -25,8 +25,10 @@ use kaspa_shielded_core::bundle::ShieldedBundle;
 use kaspa_shielded_core::coinbase::{CoinbaseNoteDesc, derive_coinbase_note_desc};
 use kaspa_shielded_core::tree::{FrontierState, GlobalTree, NoteCommitmentTree};
 use kaspa_shielded_core::vote::{
-    BoxKind, BoxMessage, CarrierError, MAX_BALLOT_NOTES, Offered, Poll, Tally, ballot_id, build_ballot, compact_box_hits, spent_set_hash,
+    BoxKind, BoxMessage, CarrierError, Count, Intent, MAX_BALLOT_NOTES, NEVER, Offered, Poll, SALT_LEN, Standing, Tally, ballot_id, build_ballot_with,
+    compact_box_hits, is_checkpoint_snapshot, parse_ballot, spent_set_hash,
 };
+use kaspa_shielded_core::vote_roll::{PoolBuilder, PoolFacts, Roll};
 use kaspa_shielded_core::wallet::CompactActionRecord;
 use kaspa_shielded_core::wallet::build::{SendShape, build_wallet_payment_multi_anchored_with};
 use kaspa_shielded_core::walletdb::WalletDb;
@@ -126,9 +128,20 @@ impl SpentSet {
         spent_set_hash(&self.0)
     }
 
-    /// Whether this is the spent set the poll names: the same count and the same hash.
+    /// Whether this is the spent set the poll names: the same count and the same hash. For a poll
+    /// voted from a roll's pool that is the set of pool notes spent by transfers.
     pub fn matches(&self, poll: &Poll) -> bool {
-        self.0.len() as u64 == poll.snapshot_nullifiers && self.hash() == poll.snapshot_spent_hash
+        self.matches_facts(poll.snapshot_nullifiers, &poll.snapshot_spent_hash)
+    }
+
+    /// Whether this set has `count` members and hashes to `hash`.
+    pub fn matches_facts(&self, count: u64, hash: &[u8; 32]) -> bool {
+        self.0.len() as u64 == count && self.hash() == *hash
+    }
+
+    /// The nullifiers, sorted.
+    pub fn as_slice(&self) -> &[[u8; 32]] {
+        &self.0
     }
 
     /// File form: the sorted nullifiers, 32 bytes each.
@@ -140,22 +153,33 @@ impl SpentSet {
     /// sorted, distinct and exactly the set `poll` names, so a copy of the set is never a
     /// different answer than the replay, only a shortcut for it.
     pub fn from_file_bytes(bytes: &[u8], poll: &Poll) -> Option<Self> {
+        Self::from_file_bytes_for(bytes, poll.snapshot_nullifiers, &poll.snapshot_spent_hash)
+    }
+
+    /// [`Self::from_file_bytes`] against a count and hash (a roll's snapshot, say).
+    pub fn from_file_bytes_for(bytes: &[u8], count: u64, hash: &[u8; 32]) -> Option<Self> {
         if !bytes.len().is_multiple_of(32) {
             return None;
         }
         let v: Vec<[u8; 32]> = bytes.chunks_exact(32).map(|c| c.try_into().expect("32 bytes")).collect();
         let set = SpentSet(v);
-        (set.0.windows(2).all(|w| w[0] < w[1]) && set.matches(poll)).then_some(set)
+        (set.0.windows(2).all(|w| w[0] < w[1]) && set.matches_facts(count, hash)).then_some(set)
     }
 }
 
-/// One ballot the tally looked at.
+/// One ballot (or reveal) the tally looked at.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BallotRecord {
     pub txid: [u8; 32],
     /// DAA score of the chain block that accepted the carrier.
     pub accepted_daa: u64,
+    /// What the tally said when it was offered. Its standing now may differ (a later ballot may
+    /// have replaced it, its coins may have moved, a reveal may have opened it): see
+    /// [`TallyReport::standings`].
     pub outcome: Offered,
+    /// The ballot's id ([`ballot_id`]); for a reveal, the id of the message body.
+    pub ballot: [u8; 32],
+    pub reveal: bool,
 }
 
 /// The result of counting a poll up to some point of the chain.
@@ -163,6 +187,10 @@ pub struct BallotRecord {
 pub struct TallyReport {
     /// Weight per choice, in the poll's order.
     pub totals: Vec<u64>,
+    /// The whole count: totals, sealed weight, ballots in and out.
+    pub count: Count,
+    /// Each ballot the count holds, by id, with its standing now.
+    pub standings: Vec<([u8; 32], Standing)>,
     pub ballots: Vec<BallotRecord>,
     /// Carriers addressed to the ballot box in the window whose chunks do not form a message.
     pub unreadable: u64,
@@ -185,7 +213,9 @@ pub struct TallyRun {
     pub counted_to_daa: u64,
     pub ballots: Vec<BallotRecord>,
     pub unreadable: u64,
-    /// The chain has passed the poll's closing score; nothing more will be counted.
+    /// The chain has passed the last score that can change the count (the close, the end of a
+    /// hold, the end of the reveals); nothing more will be counted. Never for a poll that never
+    /// settles.
     pub closed: bool,
     /// Every counted ballot by its id ([`ballot_id`]), with the carrier that brought it. A wallet
     /// that hands in a ballot already counted is answered with that carrier.
@@ -210,6 +240,15 @@ struct BoxBlocks {
     hits: Vec<RpcShieldedChainBlock>,
     last: Option<(RpcHash, u64)>,
     passed: bool,
+    /// Every nullifier the visited blocks spent, with the block's DAA score (when asked for).
+    spends: Vec<([u8; 32], u64)>,
+}
+
+/// The nullifiers a chain block's accepted transactions spent.
+fn block_spends(b: &RpcShieldedChainBlock) -> impl Iterator<Item = [u8; 32]> + '_ {
+    b.accepted_actions
+        .iter()
+        .flat_map(|tx| tx.chunks_exact(CompactActionRecord::SERIALIZED_LEN).map(|rec| <[u8; 32]>::try_from(&rec[..32]).expect("32 bytes")))
 }
 
 /// A wallet that pays for carriers: its notes up to the newest block a payment may anchor at.
@@ -248,6 +287,9 @@ pub struct Announcement {
     pub accepted_daa: u64,
 }
 
+/// A ballot body, and for a sealed poll the salt that reveals it.
+pub type BuiltBallot = (Vec<u8>, Option<[u8; SALT_LEN]>);
+
 /// A wallet's notes at a poll's snapshot.
 pub struct SnapshotView {
     pub db: WalletDb,
@@ -267,8 +309,16 @@ impl SnapshotView {
     /// earlier one is rejected whole, so a wallet voting again must not repeat a note
     /// ([`Node::posted_nullifiers`]).
     pub fn ballot_groups(&self, min_note: u64, voted: &HashSet<[u8; 32]>) -> Result<Vec<Vec<(Note, MerklePath)>>, String> {
+        self.ballot_groups_ordered(min_note, voted, false)
+    }
+
+    /// [`Self::ballot_groups`], smallest notes first when `smallest_first`.
+    pub fn ballot_groups_ordered(&self, min_note: u64, voted: &HashSet<[u8; 32]>, smallest_first: bool) -> Result<Vec<Vec<(Note, MerklePath)>>, String> {
         let mut notes: Vec<_> = self.db.notes().iter().filter(|n| n.value() >= min_note.max(1) && !voted.contains(&n.nullifier())).collect();
         notes.sort_by(|a, b| b.value().cmp(&a.value()).then(a.position.cmp(&b.position)));
+        if smallest_first {
+            notes.reverse();
+        }
         let mut inputs = Vec::with_capacity(notes.len());
         for n in notes {
             let path = self.db.witness_path(n.position).ok_or_else(|| format!("no witness for the note at position {}", n.position))?;
@@ -387,10 +437,16 @@ impl Node {
     ///
     /// The facts matter: a ballot is a proof against the STATED root, so a poll with a false
     /// root would count ballots for coins that never existed.
+    ///
+    /// A poll voted from a roll's pool states the pool, not the chain's tree: it is checked with its
+    /// roll ([`Self::check_roll_poll`]), and this answers `Ok(false)` for it.
     pub async fn check_poll(&self, poll: &Poll) -> Result<bool, String> {
         poll.validate().map_err(|e| e.to_string())?;
         if poll.network != self.network_domain() {
             return Err("the poll belongs to another network".into());
+        }
+        if poll.setup.roll.is_some() {
+            return Ok(false);
         }
         let Some(s) = self.snapshot_at(poll.snapshot_block).await? else { return Ok(false) };
         if s.daa != poll.snapshot_daa || s.leaves != poll.snapshot_leaves || s.root != poll.snapshot_root {
@@ -584,14 +640,15 @@ impl Node {
         Ok(bundle)
     }
 
-    /// The chain blocks after `start` with a DAA score in `from_daa..=to_daa` that accepted a
-    /// transaction to the ballot box, stopping `settle` blue-score units below the sink.
-    /// Returns them with the last block visited (hash, DAA score) and whether the walk went past
-    /// `to_daa`.
-    async fn box_blocks(&self, start: RpcHash, from_daa: u64, to_daa: u64, settle: u64) -> Result<BoxBlocks, String> {
-        let mut out = BoxBlocks { hits: Vec::new(), last: None, passed: false };
+    /// The chain blocks after `start` with a DAA score in `from_daa..=hits_to` that accepted a
+    /// transaction to the ballot box, walking no further than `walk_to` and stopping `settle`
+    /// blue-score units below the sink. Returns them with the last block visited (hash, DAA
+    /// score), whether the walk went past `walk_to`, and (with `spends`) every nullifier the
+    /// visited blocks spent.
+    async fn box_blocks(&self, start: RpcHash, from_daa: u64, hits_to: u64, walk_to: u64, settle: u64, spends: bool) -> Result<BoxBlocks, String> {
+        let mut out = BoxBlocks { hits: Vec::new(), last: None, passed: false, spends: Vec::new() };
         self.walk(start, |b, sink_blue| {
-            if b.daa_score > to_daa {
+            if b.daa_score > walk_to {
                 out.passed = true;
                 return false;
             }
@@ -599,7 +656,10 @@ impl Node {
                 return false;
             }
             out.last = Some((b.hash, b.daa_score));
-            let addressed = b.daa_score >= from_daa
+            if spends {
+                out.spends.extend(block_spends(b).map(|n| (n, b.daa_score)));
+            }
+            let addressed = (from_daa..=hits_to).contains(&b.daa_score)
                 && b.accepted_actions.iter().any(|a| {
                     a.chunks(CompactActionRecord::SERIALIZED_LEN)
                         .map(CompactActionRecord::from_bytes)
@@ -615,9 +675,21 @@ impl Node {
         Ok(out)
     }
 
-    /// Count further: every ballot whose carrier a chain block accepted since the last call, up
-    /// to `settle` blue-score units below the sink (0 = to the tip). `spent` is the spent set
-    /// after the snapshot block ([`Self::spent_at_snapshot`]).
+    /// The DAA score and note-tree root after a checkpoint chain block: what a ballot anchored
+    /// after the snapshot ([`kaspa_shielded_core::vote::Setup::any_anchor`]) may name. `None` for a
+    /// block this node keeps no tree for, or one that is not a checkpoint (only checkpoints stay
+    /// checkable once the block is pruned, so only they are accepted).
+    pub async fn anchor_root(&self, block: [u8; 32]) -> Result<Option<(u64, [u8; 32])>, String> {
+        Ok(self.snapshot_at(block).await?.filter(|s| is_checkpoint_snapshot(s.daa)).map(|s| (s.daa, s.root)))
+    }
+
+    /// Count further: every ballot (and reveal) whose carrier a chain block accepted since the
+    /// last call, up to `settle` blue-score units below the sink (0 = to the tip). `spent` is the
+    /// spent set after the snapshot block ([`Self::spent_at_snapshot`]; for a poll voted from a
+    /// roll's pool, the pool notes spent by transfers, [`Self::check_roll_poll`]).
+    ///
+    /// A poll that holds coins is walked from its snapshot, so every spend after it is seen. A
+    /// poll that never settles is never closed: each call counts what the chain added.
     ///
     /// On an error nothing is lost but the count may be part-way through a batch; a caller that
     /// keeps a running count starts again from [`TallyRun::new`] (a reorganization below the
@@ -627,25 +699,48 @@ impl Node {
             return Ok(());
         }
         let poll = run.tally.poll().clone();
+        let tracks = run.tally.tracks_spends();
         let start = match run.cursor {
             Some(h) => RpcHash::from_bytes(h),
+            None if tracks => RpcHash::from_bytes(poll.snapshot_block),
             None => RpcHash::from_bytes(self.snapshot_below(poll.open_daa).await?.block),
         };
-        let found = self.box_blocks(start, poll.open_daa, poll.close_daa, settle).await?;
+        let hits_to = poll.close_daa.max(poll.setup.reveal_until.unwrap_or(0));
+        let walk_to = poll.settles_at().unwrap_or(NEVER);
+        let found = self.box_blocks(start, poll.open_daa, hits_to, walk_to, settle, tracks).await?;
+        for (nf, daa) in found.spends {
+            run.tally.note_spent(nf, daa);
+        }
         for b in &found.hits {
             for (txid, msg) in self.box_messages(b).await? {
-                match msg {
-                    Err(_) => run.unreadable += 1,
-                    Ok(msg) => match run.tally.offer(&msg, b.daa_score, |n| spent.contains(n)) {
-                        Offered::Ignored => {}
-                        outcome => {
-                            if matches!(outcome, Offered::Counted { .. }) {
-                                run.counted_ids.insert(ballot_id(&msg.body), txid);
-                            }
-                            run.ballots.push(BallotRecord { txid, accepted_daa: b.daa_score, outcome })
-                        }
-                    },
+                let msg = match msg {
+                    Err(_) => {
+                        run.unreadable += 1;
+                        continue;
+                    }
+                    Ok(m) => m,
+                };
+                if !run.tally.wants(&msg) {
+                    continue;
                 }
+                // A poll that takes ballots anchored after the snapshot: look the anchor up first.
+                let mut anchor = None;
+                if poll.setup.any_anchor
+                    && msg.kind == BoxKind::Ballot
+                    && let Ok((_, bundle)) = parse_ballot(&poll, &msg.body)
+                    && let Some(block) = bundle.anchor_block
+                {
+                    anchor = self.anchor_root(block).await?.map(|r| (block, r));
+                }
+                let outcome = run.tally.offer_with(&msg, b.daa_score, |n| spent.contains(n), |blk| anchor.filter(|(a, _)| a == blk).map(|(_, r)| r));
+                if outcome == Offered::Ignored {
+                    continue;
+                }
+                let id = ballot_id(&msg.body);
+                if matches!(outcome, Offered::Counted { .. } | Offered::Sealed { .. } | Offered::Revealed { .. }) && msg.kind == BoxKind::Ballot {
+                    run.counted_ids.insert(id, txid);
+                }
+                run.ballots.push(BallotRecord { txid, accepted_daa: b.daa_score, outcome, ballot: id, reveal: msg.kind == BoxKind::Reveal });
             }
         }
         if let Some((hash, daa)) = found.last {
@@ -656,10 +751,13 @@ impl Node {
         Ok(())
     }
 
-    /// Whether a closed poll's result can no longer change: its closing score is deeper than the
-    /// finality depth.
+    /// Whether a poll's result can no longer change: the last score that can change it is deeper
+    /// than the finality depth. Never for a poll that never settles.
     pub async fn is_final(&self, poll: &Poll) -> Result<bool, String> {
-        Ok(self.tip_daa().await? > poll.close_daa.saturating_add(self.params.finality_depth()))
+        match poll.settles_at() {
+            None => Ok(false),
+            Some(s) => Ok(self.tip_daa().await? > s.saturating_add(self.params.finality_depth())),
+        }
     }
 
     /// Count a poll from scratch up to the tip.
@@ -671,15 +769,7 @@ impl Node {
         let mut run = TallyRun::new(poll.clone());
         self.advance_tally(&mut run, spent, 0).await?;
         let is_final = run.closed && self.is_final(poll).await?;
-        Ok(TallyReport {
-            totals: run.tally.totals().to_vec(),
-            ballots: run.ballots,
-            unreadable: run.unreadable,
-            counted_to_daa: run.counted_to_daa,
-            closed: run.closed,
-            is_final,
-            facts_checked,
-        })
+        Ok(report(run, is_final, facts_checked))
     }
 
     /// The shielded bundles waiting in this node's mempool.
@@ -719,7 +809,7 @@ impl Node {
             }
         };
         let start = RpcHash::from_bytes(self.snapshot_below(poll.open_daa).await?.block);
-        let found = self.box_blocks(start, poll.open_daa, poll.close_daa, 0).await?;
+        let found = self.box_blocks(start, poll.open_daa, poll.close_daa, poll.close_daa, 0, false).await?;
         for b in &found.hits {
             for (_, msg) in self.box_messages(b).await? {
                 if let Ok(msg) = msg {
@@ -738,7 +828,7 @@ impl Node {
     /// Poll definitions announced on chain in `from_daa..=tip` for this network.
     pub async fn announced_polls(&self, from_daa: u64) -> Result<Vec<Announcement>, String> {
         let start = RpcHash::from_bytes(self.snapshot_below(from_daa).await?.block);
-        let found = self.box_blocks(start, from_daa, u64::MAX, 0).await?;
+        let found = self.box_blocks(start, from_daa, NEVER, NEVER, 0, false).await?;
         let mut out = Vec::new();
         for b in &found.hits {
             for (txid, msg) in self.box_messages(b).await? {
@@ -805,17 +895,28 @@ impl Node {
     /// `partial` in the result is true when the node could not serve history from genesis: notes
     /// received before its pruning point are then missing from the view.
     pub async fn snapshot_view(&self, seed: [u8; 32], poll: &Poll) -> Result<(SnapshotView, bool), String> {
+        if poll.setup.roll.is_some() {
+            return Err("this poll is voted from a roll's pool, with the wallet's vote key: see pool_view".into());
+        }
         // Whatever the node can say about the snapshot block, the replay below must itself
         // arrive at the poll's leaf count and root.
         self.check_poll(poll).await?;
+        let s = Snapshot { block: poll.snapshot_block, daa: poll.snapshot_daa, leaves: poll.snapshot_leaves, root: poll.snapshot_root, nullifiers: None };
+        self.view_at(seed, &s).await
+    }
+
+    /// Replay a wallet to a chain block and stop there: its notes as they stood after that block,
+    /// each with a witness to the block's root. The replay must arrive at the block's leaf count
+    /// and root. `partial` as for [`Self::snapshot_view`].
+    pub async fn view_at(&self, seed: [u8; 32], at: &Snapshot) -> Result<(SnapshotView, bool), String> {
         let db = WalletDb::from_seed(seed).ok_or("the seed is not a valid spending key")?;
         let (mut db, start, partial) = self.start_db(db).await?;
-        let target = RpcHash::from_bytes(poll.snapshot_block);
+        let target = RpcHash::from_bytes(at.block);
         let mut failed = None;
         let mut found = start == target;
         if !found {
             self.walk(start, |b, _| {
-                if b.daa_score > poll.snapshot_daa {
+                if b.daa_score > at.daa {
                     return false;
                 }
                 if let Err(e) = self.ingest(&mut db, b) {
@@ -830,15 +931,30 @@ impl Node {
         if let Some(e) = failed {
             return Err(e);
         }
-        if !found || db.size() != poll.snapshot_leaves || db.anchor() != poll.snapshot_root {
-            return Err("the replay did not arrive at the poll's snapshot (is the snapshot block older than this node's history?)".into());
+        if !found || db.size() != at.leaves || db.anchor() != at.root {
+            return Err("the replay did not arrive at the snapshot (is the snapshot block older than this node's history?)".into());
         }
         Ok((SnapshotView { db }, partial))
     }
 
-    /// Build one ballot body per group of inputs from [`SnapshotView::ballot_groups`].
-    pub fn build_ballots(seed: [u8; 32], poll: &Poll, choice: u8, groups: Vec<Vec<(Note, MerklePath)>>) -> Result<Vec<Vec<u8>>, String> {
-        groups.into_iter().map(|inputs| build_ballot(seed, inputs, poll, choice).map_err(|e| e.to_string())).collect()
+    /// Build one ballot body per group of inputs from [`SnapshotView::ballot_groups`]. For a
+    /// sealed poll each ballot gets a fresh random salt, returned with it: keep it, or nobody can
+    /// reveal the ballot. `anchor` is the checkpoint `(block, root)` the inputs were witnessed at,
+    /// for a poll that takes ballots anchored after the snapshot.
+    pub fn build_ballots(
+        seed: [u8; 32],
+        poll: &Poll,
+        choice: u8,
+        groups: Vec<Vec<(Note, MerklePath)>>,
+        anchor: Option<([u8; 32], [u8; 32])>,
+    ) -> Result<Vec<BuiltBallot>, String> {
+        groups
+            .into_iter()
+            .map(|inputs| {
+                let salt: Option<[u8; SALT_LEN]> = poll.is_sealed().then(rand::random);
+                build_ballot_with(seed, inputs, poll, choice, salt.as_ref(), anchor).map(|b| (b, salt)).map_err(|e| e.to_string())
+            })
+            .collect()
     }
 
     /// Bring a paying wallet up to the newest block a payment may anchor at (the consensus anchor
@@ -949,6 +1065,246 @@ impl Node {
     }
 }
 
+fn report(run: TallyRun, is_final: bool, facts_checked: bool) -> TallyReport {
+    // Past the end of the reveals a ballot still sealed will never open.
+    let (count, standings) = if run.closed && run.tally.poll().is_sealed() { run.tally.final_standings() } else { run.tally.standings() };
+    TallyReport {
+        totals: count.totals.clone(),
+        count,
+        standings,
+        ballots: run.ballots,
+        unreadable: run.unreadable,
+        counted_to_daa: run.counted_to_daa,
+        closed: run.closed,
+        is_final,
+        facts_checked,
+    }
+}
+
+/// A roll's pool, built from the chain up to some block ([`Node::build_pool`]).
+pub struct PoolRun {
+    pub pool: PoolBuilder,
+    /// The last chain block offered, and its DAA score.
+    pub last: Option<([u8; 32], u64)>,
+    /// The walk reached the block it was asked to stop at.
+    pub reached: bool,
+}
+
+/// An intent found on chain.
+#[derive(Clone, Debug)]
+pub struct IntentRecord {
+    pub intent: Intent,
+    pub txid: [u8; 32],
+    pub accepted_daa: u64,
+}
+
+impl Node {
+    /// The facts of the first checkpoint chain block at or after `daa` (the snapshot an
+    /// [`Intent`] with that target names). The chain must have passed it.
+    pub async fn checkpoint_at_or_after(&self, daa: u64) -> Result<Snapshot, String> {
+        use kaspa_shielded_core::vote::SNAPSHOT_CHECKPOINT_INTERVAL as STEP;
+        let tip = self.tip_daa().await?;
+        let mut k = daa.div_ceil(STEP);
+        while k * STEP < tip {
+            let s = self.snapshot_below(k * STEP + 1).await?;
+            if s.daa == k * STEP {
+                return Ok(s);
+            }
+            k += 1;
+        }
+        Err(format!("no chain block sits on a multiple of {STEP} between daa {daa} and the tip yet"))
+    }
+
+    /// Intents announced on chain with an accepting DAA score in `from_daa..=to_daa`.
+    pub async fn intents(&self, from_daa: u64, to_daa: u64) -> Result<Vec<IntentRecord>, String> {
+        let start = RpcHash::from_bytes(self.snapshot_below(from_daa.max(1)).await?.block);
+        let found = self.box_blocks(start, from_daa, to_daa, to_daa, 0, false).await?;
+        let mut out = Vec::new();
+        for b in &found.hits {
+            for (txid, msg) in self.box_messages(b).await? {
+                let Ok(msg) = msg else { continue };
+                if msg.kind != BoxKind::Intent {
+                    continue;
+                }
+                if let Some(intent) = Intent::from_bytes(&msg.body).filter(|i| msg.poll_prefix == i.hash[..8]) {
+                    out.push(IntentRecord { intent, txid, accepted_daa: b.daa_score });
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Whether a definition whose [`Poll::intent_hash`] (or [`Roll::intent_hash`]) is `hash` and
+    /// whose snapshot is at `snapshot_daa` was announced in advance: an intent with that hash was
+    /// accepted (searching from `since_daa`) before its target, and the snapshot is the first
+    /// checkpoint chain block at or after the target. Returns the intent found.
+    pub async fn preannounced(&self, hash: [u8; 32], snapshot_daa: u64, since_daa: u64) -> Result<Option<IntentRecord>, String> {
+        let previous = match self.checkpoint_below(snapshot_daa).await {
+            Ok(s) => Some(s.daa),
+            Err(_) => None,
+        };
+        Ok(self
+            .intents(since_daa, snapshot_daa)
+            .await?
+            .into_iter()
+            .find(|r| r.intent.hash == hash && r.accepted_daa < r.intent.target_daa && r.intent.names_snapshot(snapshot_daa, previous)))
+    }
+
+    /// Check a roll against this node, as [`Self::check_poll`] does a poll.
+    pub async fn check_roll(&self, roll: &Roll) -> Result<bool, String> {
+        roll.validate().map_err(|e| e.to_string())?;
+        if roll.network != self.network_domain() {
+            return Err("the roll belongs to another network".into());
+        }
+        let Some(s) = self.snapshot_at(roll.snapshot_block).await? else { return Ok(false) };
+        if s.daa != roll.snapshot_daa || s.leaves != roll.snapshot_leaves || s.root != roll.snapshot_root {
+            return Err(format!("the roll's snapshot does not match the chain: block {} has daa {}, {} leaves, root {}", hex(&s.block), s.daa, s.leaves, hex(&s.root)));
+        }
+        match s.nullifiers {
+            Some(n) if n != roll.snapshot_nullifiers => Err(format!("the roll states {} spent notes at the snapshot, the chain has {n}", roll.snapshot_nullifiers)),
+            _ => Ok(true),
+        }
+    }
+
+    /// The spent set at a roll's snapshot, rebuilt from this node and checked against the roll.
+    pub async fn spent_at_roll_snapshot(&self, roll: &Roll, progress: impl FnMut(u64, u64)) -> Result<SpentSet, String> {
+        let snapshot = Snapshot { block: roll.snapshot_block, daa: roll.snapshot_daa, leaves: roll.snapshot_leaves, root: roll.snapshot_root, nullifiers: None };
+        let set = self.spent_set_at(&snapshot, progress).await?;
+        if !set.matches_facts(roll.snapshot_nullifiers, &roll.snapshot_spent_hash) {
+            return Err("the chain's spent set at the snapshot is not the one the roll states: the roll's facts are wrong".into());
+        }
+        Ok(set)
+    }
+
+    /// Build a roll's pool from the chain: every registration accepted in its window, every spend
+    /// after the snapshot up to the freeze, the freeze, then every transfer, up to the chain block
+    /// `stop_at` (inclusive) or the tip.
+    pub async fn build_pool(&self, roll: &Roll, spent: &SpentSet, stop_at: Option<[u8; 32]>) -> Result<PoolRun, String> {
+        let freeze = roll.freeze_daa();
+        let stop = stop_at.map(RpcHash::from_bytes);
+        let mut spends: Vec<([u8; 32], u64)> = Vec::new();
+        let mut hits: Vec<RpcShieldedChainBlock> = Vec::new();
+        let mut last = None;
+        let mut reached = false;
+        let id = roll.id();
+        self.walk(RpcHash::from_bytes(roll.snapshot_block), |b, _| {
+            if b.daa_score <= freeze {
+                spends.extend(block_spends(b).map(|n| (n, b.daa_score)));
+            }
+            let addressed = b.daa_score >= roll.register_open
+                && b.accepted_actions.iter().any(|a| {
+                    a.chunks(CompactActionRecord::SERIALIZED_LEN)
+                        .map(CompactActionRecord::from_bytes)
+                        .collect::<Option<Vec<_>>>()
+                        .is_some_and(|r| compact_box_hits(&r) > 0)
+                });
+            if addressed {
+                hits.push(b.clone());
+            }
+            last = Some((b.hash.as_bytes(), b.daa_score));
+            reached = stop == Some(b.hash);
+            !reached
+        })
+        .await?;
+        let mut pool = PoolBuilder::new(roll.clone());
+        for (n, daa) in spends {
+            pool.note_spent(n, daa);
+        }
+        let past_freeze = last.is_some_and(|(_, d)| d > freeze);
+        let mut froze = false;
+        for b in &hits {
+            if b.daa_score > freeze && !froze {
+                pool.freeze();
+                froze = true;
+            }
+            for (_, msg) in self.box_messages(b).await? {
+                if let Ok(msg) = msg
+                    && msg.poll_prefix == id[..8]
+                {
+                    pool.offer(&msg, b.daa_score, |n| spent.contains(n));
+                }
+            }
+        }
+        if past_freeze && !froze {
+            pool.freeze();
+        }
+        Ok(PoolRun { pool, last, reached: stop.is_none() || reached })
+    }
+
+    /// Check a poll voted from a roll's pool: the roll is the poll's, and the pool built from the
+    /// chain up to the poll's stated block has the facts the poll states. Returns the spent set
+    /// the poll counts against (pool notes spent by transfers) and the pool.
+    pub async fn check_roll_poll(&self, poll: &Poll, roll: &Roll, roll_spent: &SpentSet) -> Result<(SpentSet, PoolBuilder), String> {
+        poll.validate().map_err(|e| e.to_string())?;
+        if poll.setup.roll != Some(roll.id()) {
+            return Err("the poll is not voted from this roll".into());
+        }
+        if poll.network != roll.network || poll.network != self.network_domain() {
+            return Err("the poll belongs to another network".into());
+        }
+        let run = self.build_pool(roll, roll_spent, Some(poll.snapshot_block)).await?;
+        let Some((block, daa)) = run.last.filter(|_| run.reached) else {
+            return Err("the poll's pool block is not on this node's selected chain after the roll's snapshot".into());
+        };
+        let facts = run.pool.facts(block, daa).ok_or("the poll's pool block is before the roll's freeze")?;
+        if !facts.matches(poll) {
+            return Err(format!(
+                "the poll's pool does not match the chain: at that block the pool has {} leaves, root {}, {} spent",
+                facts.leaves,
+                hex(&facts.root),
+                facts.spent
+            ));
+        }
+        Ok((SpentSet::from_unsorted(run.pool.spent_sorted()), run.pool))
+    }
+
+    /// The pool facts at the last chain block strictly below `daa`, for a poll voted from it.
+    pub async fn pool_facts_below(&self, roll: &Roll, roll_spent: &SpentSet, daa: u64) -> Result<(PoolFacts, PoolBuilder), String> {
+        let at = self.snapshot_below(daa).await?;
+        let run = self.build_pool(roll, roll_spent, Some(at.block)).await?;
+        if !run.reached {
+            return Err("the chain does not reach that block from the roll's snapshot".into());
+        }
+        let facts = run.pool.facts(at.block, at.daa).ok_or("that block is before the roll's freeze")?;
+        Ok((facts, run.pool))
+    }
+
+    /// Rolls announced on chain since a DAA score.
+    pub async fn announced_rolls(&self, from_daa: u64) -> Result<Vec<(Roll, [u8; 32], u64)>, String> {
+        let start = RpcHash::from_bytes(self.snapshot_below(from_daa.max(1)).await?.block);
+        let found = self.box_blocks(start, from_daa, NEVER, NEVER, 0, false).await?;
+        let mut out = Vec::new();
+        for b in &found.hits {
+            for (txid, msg) in self.box_messages(b).await? {
+                let Ok(msg) = msg else { continue };
+                if msg.kind != BoxKind::Roll {
+                    continue;
+                }
+                if let Ok(roll) = Roll::from_bytes(&msg.body)
+                    && roll.network == self.network_domain()
+                    && msg.poll_prefix == roll.id()[..8]
+                {
+                    out.push((roll, txid, b.daa_score));
+                }
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// A wallet's pool notes for one roll: replay the pool's records with the vote key. The result's
+/// tree must end at the root the poll states, so a wrong record set yields no ballot.
+pub fn pool_view(vote_seed: [u8; 32], records: &[Vec<CompactActionRecord>], poll: &Poll) -> Result<SnapshotView, String> {
+    let mut db = WalletDb::from_seed(vote_seed).ok_or("not a valid vote key")?;
+    for r in records {
+        db.ingest_block_compact_with_meta(&[], std::slice::from_ref(r), None);
+    }
+    if db.size() != poll.snapshot_leaves || db.anchor() != poll.snapshot_root {
+        return Err("the pool records do not lead to the poll's pool root".into());
+    }
+    Ok(SnapshotView { db })
+}
+
 /// Lower-case hex.
 pub fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
@@ -986,6 +1342,7 @@ mod tests {
             text_hash: [0; 32],
             title: "t".into(),
             choices: vec!["a".into(), "b".into()],
+            setup: Default::default(),
         };
         let bytes = set.to_file_bytes();
         assert_eq!(SpentSet::from_file_bytes(&bytes, &poll), Some(set.clone()));

@@ -957,8 +957,13 @@ impl Engine {
     ///
     /// The ballot reveals its weight, its choice and the nullifiers of the notes it votes with,
     /// so a later spend of those notes can be linked to it.
+    ///
+    /// A sealed poll's ballot does not show its choice; the result then also has `reveal_hex`,
+    /// which opens it once published after the close. Its salt comes from the seed
+    /// ([`kaspa_shielded_core::vote::derive_salt`]), so the same call makes the same reveal again.
+    /// A poll that takes ballots anchored after its snapshot is voted here at the snapshot.
     pub fn prepare_ballot(&mut self, sk_hex: &str, poll_hex: &str, choice: u8, positions_json: &str) -> Result<String, String> {
-        use kaspa_shielded_core::vote::build_ballot;
+        use kaspa_shielded_core::vote::{Reveal, SEALED, ballot_id, build_ballot_with, derive_salt};
         let poll = self.vote_poll(poll_hex)?;
         let sk = self.own_key(sk_hex)?;
         let positions: Vec<u64> = serde_json::from_str(positions_json).map_err(|e| format!("bad positions: {e}"))?;
@@ -982,15 +987,148 @@ impl Engine {
         let weight: u64 = chosen.iter().map(|n| n.value()).sum();
         // The builder refuses a witness that does not lead to the poll's stated root, so a poll
         // with a false snapshot yields no ballot. It also bounds the note count and the weight.
-        let body = build_ballot(sk, inputs, &poll, choice).map_err(|e| e.to_string())?;
+        let tag: Vec<u8> = positions.iter().flat_map(|p| p.to_le_bytes()).collect();
+        let salt = poll.is_sealed().then(|| derive_salt(&sk, &poll.id(), &tag));
+        let anchor = poll.setup.any_anchor.then_some((poll.snapshot_block, poll.snapshot_root));
+        let body = build_ballot_with(sk, inputs, &poll, choice, salt.as_ref(), anchor).map_err(|e| e.to_string())?;
+        let reveal = salt.map(|salt| hex::encode(Reveal { ballot: ballot_id(&body), choice, salt }.to_bytes()));
         Ok(serde_json::json!({
             "poll_id": hex::encode(poll.id()),
             "choice": choice,
+            "sealed": body[0] == SEALED,
             "weight_sompi": weight.to_string(),
             "notes": chosen.len(),
             "ballot_hex": hex::encode(body),
+            "reveal_hex": reveal,
         })
         .to_string())
+    }
+
+    /// This wallet's coins at a voter roll's snapshot, in groups of up to four (one registration
+    /// each), largest first; `exclude_json` lists positions already registered.
+    pub fn roll_weight(&self, roll_hex: &str, exclude_json: &str) -> Result<String, String> {
+        let roll = self.vote_roll(roll_hex)?;
+        let exclude: Vec<u64> = serde_json::from_str(exclude_json).map_err(|e| format!("bad positions: {e}"))?;
+        let notes = self.notes_at(roll.snapshot_leaves);
+        let weight: u128 = notes.iter().map(|n| n.value() as u128).sum();
+        let free: Vec<_> = notes.iter().filter(|n| !exclude.contains(&n.position)).collect();
+        let groups: Vec<serde_json::Value> = free
+            .chunks(kaspa_shielded_core::vote_roll::MAX_REGISTRATION_NOTES)
+            .map(|g| serde_json::json!({ "positions": g.iter().map(|n| n.position).collect::<Vec<_>>(), "weight_sompi": g.iter().map(|n| n.value()).sum::<u64>().to_string() }))
+            .collect();
+        Ok(serde_json::json!({
+            "roll_id": hex::encode(roll.id()),
+            "weight_sompi": weight.to_string(),
+            "notes": notes.len(),
+            "groups": groups,
+            "lock_until": roll.lock_until,
+            "register_close": roll.register_close,
+        })
+        .to_string())
+    }
+
+    /// Build a registration on a roll: the coins at `positions_json` (one group from
+    /// [`Engine::roll_weight`]) paid whole into the roll's pool, to this wallet's vote key for the
+    /// roll, as `notes` pool notes of standard sizes (1 to 4). Nothing is spent; post the result's
+    /// `registration_hex` with [`Engine::prepare_registration_carrier`] (or a relay). Until the
+    /// roll's lock ends these coins must not move, or the registration is dropped.
+    pub fn prepare_registration(&mut self, sk_hex: &str, roll_hex: &str, positions_json: &str, notes: usize) -> Result<String, String> {
+        use kaspa_shielded_core::vote_roll::build_registration;
+        let roll = self.vote_roll(roll_hex)?;
+        let sk = self.own_key(sk_hex)?;
+        let positions: Vec<u64> = serde_json::from_str(positions_json).map_err(|e| format!("bad positions: {e}"))?;
+        let inputs = self.inputs_at(&positions, roll.snapshot_leaves)?;
+        let total: u64 = inputs.iter().map(|(n, _)| n.value().inner()).sum();
+        let parts = standard_parts(total, notes.clamp(1, 4));
+        let bundle = build_registration(sk, inputs, &roll, &parts).map_err(|e| format!("building the registration failed: {e:?}"))?;
+        Ok(serde_json::json!({
+            "roll_id": hex::encode(roll.id()),
+            "weight_sompi": total.to_string(),
+            "parts_sompi": parts.iter().map(|p| p.to_string()).collect::<Vec<_>>(),
+            "registration_hex": hex::encode(bundle.to_bytes()),
+        })
+        .to_string())
+    }
+
+    /// The payment that posts a registration, paid from one settled coin that is not registered
+    /// (`registered_json`: every position this wallet has registered on the roll): paying with a
+    /// registered coin would move it and drop its registration.
+    pub fn prepare_registration_carrier(&mut self, sk_hex: &str, roll_hex: &str, registration_hex: &str, registered_json: &str) -> Result<String, String> {
+        use kaspa_shielded_core::vote_roll::parse_registration;
+        let roll = self.vote_roll(roll_hex)?;
+        let registered: Vec<u64> = serde_json::from_str(registered_json).map_err(|e| format!("bad positions: {e}"))?;
+        let body = hex::decode(registration_hex.trim()).map_err(|_| "the registration is not hex".to_string())?;
+        let bundle = parse_registration(&roll, &body).map_err(|e| e.to_string())?;
+        let msg = roll.registration_message(&bundle);
+        self.carrier(sk_hex, &msg, |n| !registered.contains(&n.position), "posting a registration")
+    }
+
+    /// This wallet's pool notes for a poll voted from a roll's pool, in groups of up to four.
+    /// `records_hex` is the pool's records (the vote service's `/polls/:id/pool`); they must lead
+    /// to the poll's pool root, so a wrong set yields nothing. The pool notes are found with the
+    /// vote key derived from the seed, so this needs the spending key.
+    pub fn pool_weight(&self, sk_hex: &str, poll_hex: &str, records_hex: &str) -> Result<String, String> {
+        let (poll, view) = self.pool_view(sk_hex, poll_hex, records_hex)?;
+        let mut notes: Vec<_> = view.notes().iter().filter(|n| n.value() > 0).collect();
+        notes.sort_by(|a, b| b.value().cmp(&a.value()).then(a.position.cmp(&b.position)));
+        let weight: u128 = notes.iter().map(|n| n.value() as u128).sum();
+        let groups: Vec<serde_json::Value> = notes
+            .chunks(kaspa_shielded_core::vote::MAX_BALLOT_NOTES)
+            .map(|g| serde_json::json!({ "positions": g.iter().map(|n| n.position).collect::<Vec<_>>(), "weight_sompi": g.iter().map(|n| n.value()).sum::<u64>().to_string() }))
+            .collect();
+        Ok(serde_json::json!({ "poll_id": hex::encode(poll.id()), "weight_sompi": weight.to_string(), "notes": notes.len(), "groups": groups }).to_string())
+    }
+
+    /// Build a ballot from pool notes (positions from [`Engine::pool_weight`]), signed with the
+    /// vote key. Same result shape as [`Engine::prepare_ballot`]. Post it through a relay: paying
+    /// the carrier from this wallet would show one of its coins beside the vote.
+    pub fn prepare_pool_ballot(&mut self, sk_hex: &str, poll_hex: &str, records_hex: &str, choice: u8, positions_json: &str) -> Result<String, String> {
+        use kaspa_shielded_core::vote::{Reveal, SEALED, ballot_id, build_ballot_with, derive_salt};
+        let (poll, view) = self.pool_view(sk_hex, poll_hex, records_hex)?;
+        let sk = self.own_key(sk_hex)?;
+        let vote = kaspa_shielded_core::vote_roll::vote_seed(&sk, &poll.setup.roll.expect("a pool view is of a roll poll"));
+        let positions: Vec<u64> = serde_json::from_str(positions_json).map_err(|e| format!("bad positions: {e}"))?;
+        let mut inputs = Vec::with_capacity(positions.len());
+        for (i, p) in positions.iter().enumerate() {
+            if positions[..i].contains(p) {
+                return Err("a pool note is named twice".into());
+            }
+            let n = view.notes().iter().find(|n| n.position == *p).ok_or("this wallet holds no pool note at one of these positions")?;
+            inputs.push((n.note, view.witness_path(n.position).ok_or("a pool note has no path")?));
+        }
+        let weight: u64 = inputs.iter().map(|(n, _)| n.value().inner()).sum();
+        let tag: Vec<u8> = positions.iter().flat_map(|p| p.to_le_bytes()).collect();
+        let salt = poll.is_sealed().then(|| derive_salt(&sk, &poll.id(), &tag));
+        let body = build_ballot_with(vote, inputs, &poll, choice, salt.as_ref(), None).map_err(|e| e.to_string())?;
+        let reveal = salt.map(|salt| hex::encode(Reveal { ballot: ballot_id(&body), choice, salt }.to_bytes()));
+        Ok(serde_json::json!({
+            "poll_id": hex::encode(poll.id()),
+            "choice": choice,
+            "sealed": body[0] == SEALED,
+            "weight_sompi": weight.to_string(),
+            "notes": positions.len(),
+            "ballot_hex": hex::encode(body),
+            "reveal_hex": reveal,
+        })
+        .to_string())
+    }
+
+    /// The payment that publishes reveals of this wallet's sealed ballots (`reveals_json`: hex of
+    /// each), after the poll's close, many per carrier (up to the limit of one message).
+    pub fn prepare_reveal_carrier(&mut self, sk_hex: &str, poll_hex: &str, reveals_json: &str) -> Result<String, String> {
+        use kaspa_shielded_core::vote::{BoxMessage, Poll, Reveal};
+        let bytes = hex::decode(poll_hex.trim()).map_err(|_| "the poll is not hex".to_string())?;
+        let poll = Poll::from_bytes(&bytes).map_err(|e| e.to_string())?;
+        if poll.network != genesis() || !poll.is_sealed() {
+            return Err("not a sealed poll of this network".into());
+        }
+        let hexes: Vec<String> = serde_json::from_str(reveals_json).map_err(|e| format!("bad reveals: {e}"))?;
+        let reveals: Vec<Reveal> = hexes.iter().map(|h| hex::decode(h.trim()).ok().and_then(|b| Reveal::from_bytes(&b)).ok_or("not a reveal")).collect::<Result<_, _>>()?;
+        if reveals.is_empty() || reveals.len() > Reveal::PER_MESSAGE {
+            return Err(format!("1 to {} reveals per carrier", Reveal::PER_MESSAGE));
+        }
+        let msg = BoxMessage::reveals(&poll.id(), &reveals);
+        self.carrier(sk_hex, &msg, |_| true, "publishing reveals")
     }
 
     /// Build the ordinary payment that posts `ballot_hex` to the poll's ballot box, paid from
@@ -1003,59 +1141,22 @@ impl Engine {
     /// the snapshot or one of those: a snapshot coin that has not voted yet would leave the wallet,
     /// and with it that coin's weight in every later ballot of this poll.
     pub fn prepare_carrier(&mut self, sk_hex: &str, poll_hex: &str, ballot_hex: &str, voted_json: &str) -> Result<String, String> {
-        use kaspa_shielded_core::vote::{BoxMessage, check_ballot};
-        use zkas_wallet_engine::payment::min_relay_fee_for_actions;
-        let poll = self.vote_poll(poll_hex)?;
-        let sk = self.own_key(sk_hex)?;
+        use kaspa_shielded_core::vote::{BoxMessage, Poll, check_ballot, parse_ballot};
+        let bytes = hex::decode(poll_hex.trim()).map_err(|_| "the poll is not hex".to_string())?;
+        let poll = Poll::from_bytes(&bytes).map_err(|e| e.to_string())?;
+        if poll.network != genesis() {
+            return Err("this poll belongs to another network".into());
+        }
         let voted: Vec<u64> = serde_json::from_str(voted_json).map_err(|e| format!("bad positions: {e}"))?;
         let body = hex::decode(ballot_hex.trim()).map_err(|_| "the ballot is not hex".to_string())?;
-        check_ballot(&poll, &body).map_err(|e| e.to_string())?;
-        let payees = BoxMessage::ballot(&poll.id(), body).payees().map_err(|e| e.to_string())?;
-        let fee = min_relay_fee_for_actions(payees.len() + 1);
-        let (s, block, root) = self.anchor.ok_or("the wallet is still finding a settled point in the chain to pay from; try again in a moment")?;
-        // The smallest settled coin that covers the fee and carries no vote still to cast.
-        let free_to_spend = |n: &&kaspa_shielded_core::walletdb::OwnedNote| n.position >= poll.snapshot_leaves || voted.contains(&n.position);
-        let n = self
-            .db
-            .notes()
-            .iter()
-            .filter(|n| n.position < s && n.value() >= fee)
-            .filter(free_to_spend)
-            .min_by_key(|n| n.value())
-            .ok_or_else(|| {
-                let any = self.db.notes().iter().any(|n| n.position < s && n.value() >= fee);
-                if any {
-                    format!(
-                        "posting a ballot costs a {} ZKAS fee, and the only coins that cover it still have to vote in this poll; vote with them first, or receive a coin to pay from",
-                        fee as f64 / 1e8
-                    )
-                } else {
-                    format!("posting a ballot costs a {} ZKAS fee and no settled coin of this wallet covers it", fee as f64 / 1e8)
-                }
-            })?;
-        let position = n.position;
-        let path = match self.db.witness_paths_at(&[position], s).into_iter().next().flatten() {
-            Some(p) => p,
-            None => self.db.witness_path_at(position, s).ok_or("the coin to pay with has no path in this wallet's tree")?,
-        };
-        if path.root(ExtractedNoteCommitment::from(n.note.commitment())).to_bytes() != root {
-            return Err("this wallet's tree disagrees with the node at the anchor; it will rebuild".into());
-        }
-        let ctx = kaspa_shielded_wallet::tx::payment_tx_context();
-        let bundle = kaspa_shielded_core::wallet::build::build_wallet_payment_multi_anchored_with(
-            sk,
-            vec![(n.note, path)],
-            &payees,
-            fee,
-            &genesis(),
-            &ctx,
-            false,
-            Some(block),
-            kaspa_shielded_core::wallet::build::SendShape::LEGACY,
-        )
-        .map_err(|e| format!("building the carrier failed: {e:?}"))?;
-        let txid = kaspa_shielded_wallet::tx::payment_tx(bundle.clone()).id().to_string();
-        Ok(serde_json::json!({ "bundle_hex": hex::encode(bundle), "positions": [position], "fee": fee, "outflow": fee, "txid": txid, "merged": 0 }).to_string())
+        // A sealed ballot can be checked only with its reveal; this wallet built it, so its shape
+        // is checked here and the rest at the reveal.
+        if poll.is_sealed() { parse_ballot(&poll, &body).map(|_| ()) } else { check_ballot(&poll, &body).map(|_| ()) }.map_err(|e| e.to_string())?;
+        let msg = BoxMessage::ballot(&poll.id(), body);
+        // A coin still to vote must not pay: it would leave, and its weight with it. A roll
+        // poll is voted from the pool, so no coin of the wallet carries a vote.
+        let roll = poll.setup.roll.is_some();
+        self.carrier(sk_hex, &msg, |n| roll || n.position >= poll.snapshot_leaves || voted.contains(&n.position), "posting a ballot")
     }
 
     /// Are all of these leaf positions still unspent notes of this wallet (none spent or parked
@@ -1097,13 +1198,152 @@ impl Engine {
     }
 }
 
+/// Split a value into at most `n` parts of standard sizes (powers of ten, largest first); the
+/// last part takes the remainder, so the parts add up to the value.
+fn standard_parts(value: u64, n: usize) -> Vec<u64> {
+    if n <= 1 || value == 0 {
+        return vec![value];
+    }
+    let mut parts = Vec::with_capacity(n);
+    let mut rest = value;
+    while parts.len() + 1 < n && rest > 0 {
+        let mut p = 1u64;
+        while p.saturating_mul(10) <= rest {
+            p *= 10;
+        }
+        parts.push(p);
+        rest -= p;
+    }
+    if rest > 0 {
+        parts.push(rest);
+    }
+    parts
+}
+
 impl Engine {
+    /// Build the payment that publishes `msg` to the ballot box, paid with the smallest settled
+    /// coin that covers the fee and that `may_pay` allows.
+    fn carrier(&mut self, sk_hex: &str, msg: &kaspa_shielded_core::vote::BoxMessage, may_pay: impl Fn(&kaspa_shielded_core::walletdb::OwnedNote) -> bool, what: &str) -> Result<String, String> {
+        use zkas_wallet_engine::payment::min_relay_fee_for_actions;
+        let sk = self.own_key(sk_hex)?;
+        let payees = msg.payees().map_err(|e| e.to_string())?;
+        let fee = min_relay_fee_for_actions(payees.len() + 1);
+        let (s, block, root) = self.anchor.ok_or("the wallet is still finding a settled point in the chain to pay from; try again in a moment")?;
+        let n = self
+            .db
+            .notes()
+            .iter()
+            .filter(|n| n.position < s && n.value() >= fee)
+            .filter(|n| may_pay(n))
+            .min_by_key(|n| n.value())
+            .ok_or_else(|| {
+                let any = self.db.notes().iter().any(|n| n.position < s && n.value() >= fee);
+                if any {
+                    format!(
+                        "{what} costs a {} ZKAS fee, and the only coins that cover it still have to vote or stay registered; receive a coin to pay from",
+                        fee as f64 / 1e8
+                    )
+                } else {
+                    format!("{what} costs a {} ZKAS fee and no settled coin of this wallet covers it", fee as f64 / 1e8)
+                }
+            })?;
+        let position = n.position;
+        let path = match self.db.witness_paths_at(&[position], s).into_iter().next().flatten() {
+            Some(p) => p,
+            None => self.db.witness_path_at(position, s).ok_or("the coin to pay with has no path in this wallet's tree")?,
+        };
+        if path.root(ExtractedNoteCommitment::from(n.note.commitment())).to_bytes() != root {
+            return Err("this wallet's tree disagrees with the node at the anchor; it will rebuild".into());
+        }
+        let ctx = kaspa_shielded_wallet::tx::payment_tx_context();
+        let bundle = kaspa_shielded_core::wallet::build::build_wallet_payment_multi_anchored_with(
+            sk,
+            vec![(n.note, path)],
+            &payees,
+            fee,
+            &genesis(),
+            &ctx,
+            false,
+            Some(block),
+            kaspa_shielded_core::wallet::build::SendShape::LEGACY,
+        )
+        .map_err(|e| format!("building the carrier failed: {e:?}"))?;
+        let txid = kaspa_shielded_wallet::tx::payment_tx(bundle.clone()).id().to_string();
+        Ok(serde_json::json!({ "bundle_hex": hex::encode(bundle), "positions": [position], "fee": fee, "outflow": fee, "txid": txid, "merged": 0 }).to_string())
+    }
+
+    /// Decode a voter roll and require it to be for this network and synced past.
+    fn vote_roll(&self, roll_hex: &str) -> Result<kaspa_shielded_core::vote_roll::Roll, String> {
+        let bytes = hex::decode(roll_hex.trim()).map_err(|_| "the roll is not hex".to_string())?;
+        let roll = kaspa_shielded_core::vote_roll::Roll::from_bytes(&bytes).map_err(|e| e.to_string())?;
+        if roll.network != genesis() {
+            return Err("this roll belongs to another network".into());
+        }
+        if self.db.poisoned() {
+            return Err("this wallet received inconsistent chain data; it is being rebuilt".into());
+        }
+        if self.db.size() < roll.snapshot_leaves {
+            return Err("this wallet has not synced past the roll's snapshot yet".into());
+        }
+        Ok(roll)
+    }
+
+    /// This wallet's notes that were in the tree at `leaves`, largest first.
+    fn notes_at(&self, leaves: u64) -> Vec<kaspa_shielded_core::walletdb::OwnedNote> {
+        let mut notes: Vec<_> = self.db.notes().iter().filter(|n| n.position < leaves && n.value() > 0).cloned().collect();
+        notes.sort_by(|a, b| b.value().cmp(&a.value()).then(a.position.cmp(&b.position)));
+        notes
+    }
+
+    /// The notes at `positions` with their witnesses at tree size `leaves`.
+    fn inputs_at(&self, positions: &[u64], leaves: u64) -> Result<Vec<(kaspa_shielded_core::Note, kaspa_shielded_core::MerklePath)>, String> {
+        let notes = self.notes_at(leaves);
+        let batch = self.db.witness_paths_at(positions, leaves);
+        let mut inputs = Vec::with_capacity(positions.len());
+        for (i, p) in positions.iter().enumerate() {
+            if positions[..i].contains(p) {
+                return Err("a coin is named twice".into());
+            }
+            let n = notes.iter().find(|n| n.position == *p).ok_or("this wallet holds no coin from the snapshot at one of these positions")?;
+            let path = match batch.get(i).cloned().flatten() {
+                Some(path) => path,
+                None => self.db.witness_path_at(n.position, leaves).ok_or("this wallet's tree no longer reaches the snapshot")?,
+            };
+            inputs.push((n.note, path));
+        }
+        Ok(inputs)
+    }
+
+    /// A roll poll and this wallet's pool notes for it: the pool's records replayed with the
+    /// wallet's vote key for the roll. The records must lead to the poll's pool root.
+    fn pool_view(&self, sk_hex: &str, poll_hex: &str, records_hex: &str) -> Result<(kaspa_shielded_core::vote::Poll, WalletDb), String> {
+        let bytes = hex::decode(poll_hex.trim()).map_err(|_| "the poll is not hex".to_string())?;
+        let poll = kaspa_shielded_core::vote::Poll::from_bytes(&bytes).map_err(|e| e.to_string())?;
+        if poll.network != genesis() {
+            return Err("this poll belongs to another network".into());
+        }
+        let roll = poll.setup.roll.ok_or("this poll is voted with coins, not from a roll's pool")?;
+        let sk = self.own_key(sk_hex)?;
+        let records = hex::decode(records_hex.trim()).ok().and_then(|b| kaspa_shielded_core::vote_roll::records_from_bytes(&b)).ok_or("the pool records do not parse")?;
+        let mut db = WalletDb::from_seed(kaspa_shielded_core::vote_roll::vote_seed(&sk, &roll)).ok_or("not a valid vote key")?;
+        for r in &records {
+            db.ingest_block_compact_with_meta(&[], std::slice::from_ref(r), None);
+        }
+        if db.size() != poll.snapshot_leaves || db.anchor() != poll.snapshot_root {
+            return Err("the pool records do not lead to the poll's pool root".into());
+        }
+        Ok((poll, db))
+    }
+
     /// Decode a poll definition and require it to be for this network.
     fn vote_poll(&self, poll_hex: &str) -> Result<kaspa_shielded_core::vote::Poll, String> {
         let bytes = hex::decode(poll_hex.trim()).map_err(|_| "the poll is not hex".to_string())?;
         let poll = kaspa_shielded_core::vote::Poll::from_bytes(&bytes).map_err(|e| e.to_string())?;
         if poll.network != genesis() {
             return Err("this poll belongs to another network".into());
+        }
+        if poll.setup.roll.is_some() {
+            return Err("this poll is voted from a voter roll's pool: use pool_weight and prepare_pool_ballot".into());
         }
         if self.db.poisoned() {
             return Err("this wallet received inconsistent chain data; it is being rebuilt".into());
@@ -1131,9 +1371,7 @@ impl Engine {
 
     /// This wallet's notes that were in the tree at the poll's snapshot, largest first.
     fn vote_notes(&self, poll: &kaspa_shielded_core::vote::Poll) -> Vec<kaspa_shielded_core::walletdb::OwnedNote> {
-        let mut notes: Vec<_> = self.db.notes().iter().filter(|n| n.position < poll.snapshot_leaves && n.value() > 0).cloned().collect();
-        notes.sort_by(|a, b| b.value().cmp(&a.value()).then(a.position.cmp(&b.position)));
-        notes
+        self.notes_at(poll.snapshot_leaves)
     }
 
     /// Parse a spending key and require it to be this wallet's.
@@ -1408,6 +1646,7 @@ mod send_tests {
             text_hash: [0; 32],
             title: "browser poll".into(),
             choices: vec!["yes".into(), "no".into()],
+            setup: Default::default(),
         };
         let poll_hex = hex::encode(poll.to_bytes());
         let w: serde_json::Value = serde_json::from_str(&e.vote_weight(&poll_hex, "[]", "[]").unwrap()).unwrap();

@@ -21,6 +21,13 @@
 //! voted here, although the protocol counts it. `zkas-vote cast` replays a wallet to the
 //! snapshot and votes with those notes too; the response says when that applies.
 //!
+//! Setups ([`kaspa_shielded_core::vote::Setup`]): a sealed poll's ballots are built with the
+//! salt the device made (`salt_hex`); the daemon learns the choice, as it does for any ballot it
+//! proves, and the finished ballot comes back with its reveal. A poll that takes ballots anchored
+//! after the snapshot is voted at the newest checkpoint block the wallet has synced past, with the
+//! notes it holds then. A poll voted from a roll's pool is refused: it is signed with a vote key
+//! that only the device derives, and proving it here would show this daemon which pool notes vote.
+//!
 //! The client supplies the poll definition. The daemon checks that it is for this network and,
 //! when its node still keeps the snapshot block's frontier, that the stated tree matches; the
 //! ballot builder then refuses any witness that does not lead to the poll's stated root. A poll
@@ -29,7 +36,8 @@
 
 use super::*;
 use kaspa_shielded_core::vote::{
-    MAX_BALLOT_NOTES, Poll, VoteBuildError, build_ballot, check_ballot, check_ballot_signatures, finalize_ballot, prepare_ballot,
+    MAX_BALLOT_NOTES, Poll, Reveal, SALT_LEN, SEALED, SNAPSHOT_CHECKPOINT_INTERVAL, VoteBuildError, ballot_id, build_ballot_with, check_ballot,
+    check_ballot_signatures_with, check_sealed_ballot, finalize_ballot, prepare_ballot_with,
 };
 use zkas_sdk::{PreparedBallot as SdkPreparedBallot, PreparedBallotEnvelope};
 
@@ -40,6 +48,7 @@ struct BallotSession {
     prepared: PreparedPayment,
     poll: Poll,
     choice: u8,
+    salt: Option<[u8; SALT_LEN]>,
     created: std::time::Instant,
     /// The wallet it was proved for (its viewing key, hex).
     wallet: String,
@@ -77,6 +86,51 @@ pub(crate) struct VoteReq {
     /// ballots over time names what it has used instead of remembering old groups.
     #[serde(default)]
     exclude: Vec<u64>,
+    /// Sealed polls: the 32-byte salt that seals the choice (hex), made on the device. Required
+    /// by `/prepare`; `/ballot` makes one when it is missing and returns it in the reveal.
+    #[serde(default)]
+    salt_hex: Option<String>,
+}
+
+/// The tree a ballot is built at: the poll's snapshot, or (for a poll that takes ballots anchored
+/// after it) a later checkpoint block.
+#[derive(Clone, Copy)]
+struct At {
+    block: [u8; 32],
+    daa: u64,
+    leaves: u64,
+    root: [u8; 32],
+    /// The ballot names this anchor (it is not the poll's own snapshot).
+    later: bool,
+}
+
+impl At {
+    fn snapshot(poll: &Poll) -> Self {
+        At { block: poll.snapshot_block, daa: poll.snapshot_daa, leaves: poll.snapshot_leaves, root: poll.snapshot_root, later: false }
+    }
+    fn anchor(&self) -> Option<([u8; 32], [u8; 32])> {
+        self.later.then_some((self.block, self.root))
+    }
+}
+
+fn parse_salt(poll: &Poll, salt_hex: &Option<String>, make: bool) -> Result<Option<[u8; SALT_LEN]>, ApiError> {
+    match (poll.is_sealed(), salt_hex) {
+        (false, None) => Ok(None),
+        (false, Some(_)) => Err(err(StatusCode::BAD_REQUEST, "this poll's ballots are open; send no salt")),
+        (true, Some(h)) => unhex(h).and_then(|b| <[u8; SALT_LEN]>::try_from(b.as_slice()).ok()).map(Some).ok_or_else(|| err(StatusCode::BAD_REQUEST, "salt_hex must be 32 bytes of hex")),
+        (true, None) if make => {
+            use rand::RngCore;
+            let mut salt = [0u8; SALT_LEN];
+            rand::rngs::OsRng.fill_bytes(&mut salt);
+            Ok(Some(salt))
+        }
+        (true, None) => Err(err(StatusCode::BAD_REQUEST, "this poll's ballots are sealed: send the salt the device made (salt_hex)")),
+    }
+}
+
+/// The reveal of a sealed ballot (hex), for the device to keep and publish after the close.
+fn reveal_hex(body: &[u8], choice: u8, salt: Option<[u8; SALT_LEN]>) -> Option<String> {
+    salt.map(|salt| hex(&Reveal { ballot: ballot_id(body), choice, salt }.to_bytes()))
 }
 
 #[derive(Serialize)]
@@ -95,6 +149,9 @@ pub(crate) struct WeightResp {
     /// The wallet has sent since the snapshot. Notes it spent after the snapshot still count in
     /// the poll but are not in `weight_sompi`.
     spent_since_snapshot: bool,
+    /// The DAA score of the tree the groups are taken at: the snapshot, or for a poll that takes
+    /// ballots anchored after it, the newest checkpoint block the wallet has synced past.
+    at_daa: u64,
 }
 
 #[derive(Serialize)]
@@ -128,6 +185,10 @@ pub(crate) struct BallotResp {
     spent_since_snapshot: bool,
     /// The finished ballot: choice byte and bundle (hex). Post it to the ballot box.
     ballot_hex: String,
+    /// Sealed polls: the ballot's reveal (hex). Keep it: the ballot counts only once it is
+    /// published, after the close.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reveal_hex: Option<String>,
 }
 
 fn parse_poll(state: &AppState, poll_hex: &str) -> Result<Poll, ApiError> {
@@ -136,7 +197,47 @@ fn parse_poll(state: &AppState, poll_hex: &str) -> Result<Poll, ApiError> {
     if poll.network != state.genesis.as_bytes() {
         return Err(err(StatusCode::BAD_REQUEST, "this poll belongs to another network"));
     }
+    if poll.setup.roll.is_some() {
+        return Err(err(
+            StatusCode::CONFLICT,
+            "this poll is voted from a voter roll's pool, with a vote key only the device derives; vote on the device (zkas-vote cast --roll)",
+        ));
+    }
     Ok(poll)
+}
+
+/// The tree a ballot of `poll` is built at for a wallet synced to `synced_leaves`: the poll's
+/// snapshot, or for a poll that takes ballots anchored after it, the newest checkpoint chain block
+/// (a DAA score that is a multiple of 1,000) after the snapshot that the wallet has synced past.
+/// Only checkpoints are taken: every node keeps their trees, so the count can check the anchor.
+async fn ballot_tree(state: &AppState, poll: &Poll, synced_leaves: u64) -> Result<At, ApiError> {
+    if !poll.setup.any_anchor {
+        return Ok(At::snapshot(poll));
+    }
+    let client = state.request_client().await.ok_or_else(|| err(StatusCode::SERVICE_UNAVAILABLE, "no node connection"))?;
+    let tip = match tokio::time::timeout(SYNC_RPC_TIMEOUT, client.get_block_dag_info()).await {
+        Ok(Ok(d)) => d.virtual_daa_score,
+        _ => return Err(err(StatusCode::SERVICE_UNAVAILABLE, "the node did not answer")),
+    };
+    const STEP: u64 = SNAPSHOT_CHECKPOINT_INTERVAL;
+    let mut k = tip.saturating_sub(STEP) / STEP;
+    for _ in 0..64 {
+        if k * STEP <= poll.snapshot_daa {
+            break;
+        }
+        let req = kaspa_rpc_core::GetShieldedTreeStateRequest { block_hash: None, below_daa_score: Some(k * STEP + 1) };
+        let Ok(Ok(ts)) = tokio::time::timeout(SYNC_RPC_TIMEOUT, client.get_shielded_tree_state_call(None, req)).await else {
+            return Err(err(StatusCode::SERVICE_UNAVAILABLE, "the node did not answer"));
+        };
+        if ts.daa_score == k * STEP && ts.size <= synced_leaves {
+            let fs = FrontierState { size: ts.size, leaf: (ts.size > 0).then(|| ts.leaf.as_bytes()), ommers: ts.ommers.iter().map(|h| h.as_bytes()).collect() };
+            let root = GlobalTree::from_state(&fs).map_err(|_| err(StatusCode::BAD_GATEWAY, "the node served an inconsistent tree frontier"))?.anchor().to_bytes();
+            return Ok(At { block: ts.block_hash.as_bytes(), daa: ts.daa_score, leaves: ts.size, root, later: true });
+        }
+        k = if ts.daa_score == k * STEP { k - 1 } else { ts.daa_score / STEP };
+    }
+    // No checkpoint since the snapshot that this wallet has passed: vote at the snapshot itself.
+    Ok(At::snapshot(poll))
 }
 
 /// Check the poll's snapshot against the node when the node still keeps that block's frontier.
@@ -170,9 +271,9 @@ struct Selection {
     spent_since_snapshot: bool,
 }
 
-/// The wallet's notes that were already in the tree at the snapshot, largest first, and the
-/// notes at `positions` with their witnesses at the snapshot's leaf count.
-async fn select(state: &Arc<AppState>, w: &Wallet, poll: &Poll, positions: &[u64]) -> Result<Selection, ApiError> {
+/// The wallet's notes that were already in the tree at `at` (the snapshot, or a later checkpoint),
+/// largest first, and the notes at `positions` with their witnesses at that tree's leaf count.
+async fn select(state: &Arc<AppState>, w: &Wallet, at: &At, positions: &[u64]) -> Result<Selection, ApiError> {
     if positions.len() > MAX_BALLOT_NOTES {
         return Err(err(StatusCode::BAD_REQUEST, format!("a ballot votes with at most {MAX_BALLOT_NOTES} notes")));
     }
@@ -183,14 +284,14 @@ async fn select(state: &Arc<AppState>, w: &Wallet, poll: &Poll, positions: &[u64
     if e.db.poisoned() {
         return Err(err(StatusCode::CONFLICT, "this wallet received inconsistent data from its node and is being rebuilt"));
     }
-    if e.db.size() < poll.snapshot_leaves {
+    if e.db.size() < at.leaves {
         return Err(err(StatusCode::CONFLICT, "this wallet has not synced past the poll's snapshot yet; retry when it is synced"));
     }
-    let mut notes: Vec<&OwnedNote> = e.db.notes().iter().filter(|n| n.position < poll.snapshot_leaves && n.value() > 0).collect();
+    let mut notes: Vec<&OwnedNote> = e.db.notes().iter().filter(|n| n.position < at.leaves && n.value() > 0).collect();
     notes.sort_by(|a, b| b.value().cmp(&a.value()).then(a.position.cmp(&b.position)));
     let all: Vec<(u64, u64)> = notes.iter().map(|n| (n.position, n.value())).collect();
     let all_weight = sum_note_values(all.iter().map(|n| n.1))?;
-    let spent_since_snapshot = e.db.history().iter().any(|h| matches!(h.kind, HistoryKind::Sent) && h.daa_score > poll.snapshot_daa);
+    let spent_since_snapshot = e.db.history().iter().any(|h| matches!(h.kind, HistoryKind::Sent) && h.daa_score > at.daa);
     let mut chosen: Vec<&OwnedNote> = Vec::with_capacity(positions.len());
     for p in positions {
         chosen.push(notes.iter().copied().find(|n| n.position == *p).ok_or_else(|| {
@@ -203,11 +304,11 @@ async fn select(state: &Arc<AppState>, w: &Wallet, poll: &Poll, positions: &[u64
     let weight = chosen.iter().map(|n| n.value()).sum();
     let mut inputs = Vec::with_capacity(chosen.len());
     if !chosen.is_empty() {
-        let paths = tokio::task::block_in_place(|| state.batch_witness_paths(&e.db, positions, poll.snapshot_leaves));
+        let paths = tokio::task::block_in_place(|| state.batch_witness_paths(&e.db, positions, at.leaves));
         for (n, path) in chosen.iter().zip(paths) {
             let path = match path {
                 Some(p) => p,
-                None => tokio::task::block_in_place(|| e.db.witness_path_at(n.position, poll.snapshot_leaves)).ok_or_else(|| {
+                None => tokio::task::block_in_place(|| e.db.witness_path_at(n.position, at.leaves)).ok_or_else(|| {
                     err(
                         StatusCode::CONFLICT,
                         "this wallet's stored tree no longer reaches the poll's snapshot, so the daemon cannot build its ballot; vote with zkas-vote, which replays the wallet to the snapshot",
@@ -220,10 +321,17 @@ async fn select(state: &Arc<AppState>, w: &Wallet, poll: &Poll, positions: &[u64
     Ok(Selection { inputs, weight, all, all_weight, spent_since_snapshot })
 }
 
+/// The wallet's synced tree size, for [`ballot_tree`].
+async fn synced_leaves(w: &Wallet) -> u64 {
+    w.lock().await.db.size()
+}
+
 fn build_error(e: VoteBuildError) -> ApiError {
     match e {
         VoteBuildError::NotInSnapshot => err(StatusCode::CONFLICT, "the poll's snapshot root is not this chain's; do not vote in it"),
-        VoteBuildError::TooLight { .. } | VoteBuildError::NoteCount(_) | VoteBuildError::UnknownChoice => err(StatusCode::CONFLICT, e.to_string()),
+        VoteBuildError::TooLight { .. } | VoteBuildError::NoteCount(_) | VoteBuildError::UnknownChoice | VoteBuildError::Setup(_) => {
+            err(StatusCode::CONFLICT, e.to_string())
+        }
         other => err(StatusCode::INTERNAL_SERVER_ERROR, format!("failed to build the ballot: {other}")),
     }
 }
@@ -286,7 +394,8 @@ pub(crate) async fn weight(
     }
     let poll = parse_poll(&state, &req.poll_hex)?;
     let w = tracked_wallet(&state, &headers).await?;
-    let sel = select(&state, &w, &poll, &[]).await?;
+    let at = ballot_tree(&state, &poll, synced_leaves(&w).await).await?;
+    let sel = select(&state, &w, &at, &[]).await?;
     let free: Vec<_> = sel.all.iter().filter(|n| !req.exclude.contains(&n.0)).collect();
     let groups = free
         .chunks(MAX_BALLOT_NOTES)
@@ -300,6 +409,7 @@ pub(crate) async fn weight(
         ballots: free.len().div_ceil(MAX_BALLOT_NOTES),
         groups,
         spent_since_snapshot: sel.spent_since_snapshot,
+        at_daa: at.daa,
     }))
 }
 
@@ -320,6 +430,7 @@ pub(crate) async fn prepare(
     if req.choice as usize >= poll.choices.len() {
         return Err(err(StatusCode::BAD_REQUEST, "the poll has no such choice"));
     }
+    let salt = parse_salt(&poll, &req.salt_hex, false)?;
     let w = tracked_wallet(&state, &headers).await?;
     // The token names a wallet; the key proves the caller holds that wallet's viewing key.
     if w.lock().await.db.fvk().to_bytes() != fvk_bytes {
@@ -327,7 +438,8 @@ pub(crate) async fn prepare(
     }
     check_snapshot(&state, &poll).await?;
     let _preparing = preparing_guard(&state, &fvk_bytes)?;
-    let sel = select(&state, &w, &poll, &req.positions).await?;
+    let at = ballot_tree(&state, &poll, synced_leaves(&w).await).await?;
+    let sel = select(&state, &w, &at, &req.positions).await?;
     check_selection(&sel, &poll)?;
     let (weight, notes) = (sel.weight, sel.inputs.len());
 
@@ -336,7 +448,7 @@ pub(crate) async fn prepare(
     let (poll_for_proof, choice, inputs) = (poll.clone(), req.choice, sel.inputs);
     let prepared = tokio::task::spawn_blocking(move || {
         let _proving = ProvingGuard::new();
-        prepare_ballot(&fvk, inputs, &poll_for_proof, choice)
+        prepare_ballot_with(&fvk, inputs, &poll_for_proof, choice, salt.as_ref(), at.anchor())
     })
     .await
     .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, format!("proof task failed: {e}")))?
@@ -371,7 +483,7 @@ pub(crate) async fn prepare(
         if map.len() >= MAX_BALLOT_SESSIONS {
             return Err(err(StatusCode::SERVICE_UNAVAILABLE, "too many ballots are waiting for their signatures; retry in a few minutes"));
         }
-        map.insert(session.clone(), BallotSession { prepared, poll: poll.clone(), choice, created: now, wallet });
+        map.insert(session.clone(), BallotSession { prepared, poll: poll.clone(), choice, salt, created: now, wallet });
     }
     Ok(Json(VotePrepareResp {
         session,
@@ -392,6 +504,9 @@ pub(crate) struct FinishResp {
     choice: u8,
     weight_sompi: String,
     ballot_hex: String,
+    /// Sealed polls: the ballot's reveal (hex); see [`BallotResp`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reveal_hex: Option<String>,
 }
 
 pub(crate) async fn finish(Json(req): Json<SubmitReq>) -> Result<Json<FinishResp>, ApiError> {
@@ -418,22 +533,27 @@ pub(crate) async fn finish(Json(req): Json<SubmitReq>) -> Result<Json<FinishResp
         if given != wanted {
             return Err(err(StatusCode::BAD_REQUEST, format!("this ballot needs exactly one signature for each of actions {wanted:?}, got {given:?}")));
         }
-        check_ballot_signatures(&s.poll, s.choice, &s.prepared.effects, &sigs)
+        check_ballot_signatures_with(&s.poll, s.choice, s.salt.as_ref(), &s.prepared.effects, &sigs)
             .map_err(|_| err(StatusCode::BAD_REQUEST, "a signature does not verify for this ballot; nothing was used up, sign again"))?;
         map.remove(&req.session).expect("present: looked up under the same lock")
     };
-    let BallotSession { prepared, poll, choice, .. } = session;
+    let BallotSession { prepared, poll, choice, salt, .. } = session;
     // Finalizing and the check below verify a Halo 2 proof: off the async runtime.
     let body = tokio::task::spawn_blocking(move || {
-        let body = finalize_ballot(prepared, choice, sigs).map_err(|e| format!("{e}"))?;
+        let body = finalize_ballot(prepared, if salt.is_some() { SEALED } else { choice }, sigs).map_err(|e| format!("{e}"))?;
         // Never hand out a ballot the tally would reject for its own content.
-        let checked = check_ballot(&poll, &body).map_err(|e| format!("{e}"))?;
+        let checked = match &salt {
+            Some(salt) => check_sealed_ballot(&poll, &body, choice, salt),
+            None => check_ballot(&poll, &body),
+        }
+        .map_err(|e| format!("{e}"))?;
         Ok::<_, String>((body, checked.weight, poll.id()))
     })
     .await
     .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, format!("ballot task failed: {e}")))?
     .map_err(|e| err(StatusCode::BAD_REQUEST, format!("the ballot could not be completed with these signatures: {e}")))?;
-    Ok(Json(FinishResp { poll_id: hex(&body.2), choice, weight_sompi: body.1.to_string(), ballot_hex: hex(&body.0) }))
+    let reveal_hex = reveal_hex(&body.0, choice, salt);
+    Ok(Json(FinishResp { poll_id: hex(&body.2), choice, weight_sompi: body.1.to_string(), ballot_hex: hex(&body.0), reveal_hex }))
 }
 
 /// Build a whole ballot for a wallet whose seed this daemon holds.
@@ -449,6 +569,7 @@ pub(crate) async fn ballot(
     if req.choice as usize >= poll.choices.len() {
         return Err(err(StatusCode::BAD_REQUEST, "the poll has no such choice"));
     }
+    let salt = parse_salt(&poll, &req.salt_hex, true)?;
     let w = state.get_wallet(&token).await.ok_or_else(|| err(StatusCode::NOT_FOUND, "no wallet loaded"))?;
     let (seed, fvk_bytes) = {
         let e = w.lock().await;
@@ -456,7 +577,8 @@ pub(crate) async fn ballot(
     };
     check_snapshot(&state, &poll).await?;
     let _preparing = preparing_guard(&state, &fvk_bytes)?;
-    let sel = select(&state, &w, &poll, &req.positions).await?;
+    let at = ballot_tree(&state, &poll, synced_leaves(&w).await).await?;
+    let sel = select(&state, &w, &at, &req.positions).await?;
     check_selection(&sel, &poll)?;
     let (weight, notes) = (sel.weight, sel.inputs.len());
 
@@ -464,7 +586,7 @@ pub(crate) async fn ballot(
     let (poll_for_proof, choice, inputs) = (poll.clone(), req.choice, sel.inputs);
     let body = tokio::task::spawn_blocking(move || {
         let _proving = ProvingGuard::new();
-        build_ballot(seed, inputs, &poll_for_proof, choice)
+        build_ballot_with(seed, inputs, &poll_for_proof, choice, salt.as_ref(), at.anchor())
     })
     .await
     .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, format!("proof task failed: {e}")))?
@@ -475,6 +597,7 @@ pub(crate) async fn ballot(
         weight_sompi: weight.to_string(),
         notes,
         spent_since_snapshot: sel.spent_since_snapshot,
+        reveal_hex: reveal_hex(&body, choice, salt),
         ballot_hex: hex(&body),
     }))
 }
