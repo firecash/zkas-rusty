@@ -237,36 +237,42 @@ fn sealed_ballots_count_only_once_revealed() {
     assert_eq!(ballot_a[0], SEALED, "the posted ballot does not name its choice");
     let ballot_b = build_ballot_with(B, inputs(&b, &[20_000]), &sealed, 0, Some(&salt_b), None).unwrap();
 
-    // A copy of A's ballot with a broken signature, posted first (as a prover holding A's viewing
-    // key could): it is held as sealed, never opens, and does not block A's real ballot.
-    let mut bundle = ShieldedBundle::from_bytes_at(&ballot_a[1..], true).unwrap();
+    // A copy of A's ballot with a broken signature (as a prover holding A's viewing key could
+    // make): the commitment is in the ballot, so the tally verifies it when posted and refuses it.
+    let mut bundle = ShieldedBundle::from_bytes_at(&ballot_a[33..], true).unwrap();
     bundle.actions[0].spend_auth_sig[3] ^= 1;
-    let fake = kaspa_shielded_core::vote::sealed_ballot_body(&bundle);
+    let commitment: [u8; 32] = ballot_a[1..33].try_into().unwrap();
+    let fake = kaspa_shielded_core::vote::sealed_ballot_body(&commitment, &bundle);
+    // A second sealed ballot of A's coins for the other choice: a voter who posts both could
+    // reveal whichever suits them after seeing the others. The first posted stands.
+    let other_choice = build_ballot_with(A, inputs(&snap, &[10_000, 50_000]), &sealed, 0, Some(&[0x77; 32]), None).unwrap();
 
     let mut t = Tally::new(sealed.clone());
     let id = *t.poll_id();
-    assert_eq!(t.offer(&msg(&sealed, fake.clone()), 4, spent), Offered::Sealed { weight: 60_000 });
+    assert_eq!(t.offer(&msg(&sealed, fake), 4, spent), Offered::Rejected(BallotError::Invalid));
     assert_eq!(t.offer(&msg(&sealed, ballot_a.clone()), 5, spent), Offered::Sealed { weight: 60_000 });
+    assert_eq!(t.offer(&msg(&sealed, other_choice), 6, spent), Offered::Rejected(BallotError::AlreadyVoted));
     // B's reveal is mined before B's ballot: it waits for it.
     let reveal_b = Reveal { ballot: ballot_id(&ballot_b), choice: 0, salt: salt_b };
     assert_eq!(t.offer(&BoxMessage::reveal(&id, &reveal_b), 6, spent), Offered::Rejected(BallotError::UnknownBallot));
     assert_eq!(t.offer(&msg(&sealed, ballot_b), 7, spent), Offered::Revealed { choice: 0, weight: 20_000 });
     let c0 = t.count();
-    assert_eq!((c0.totals.clone(), c0.sealed, c0.sealed_weight), (vec![20_000, 0], 2, 120_000), "choices unknown while sealed");
+    assert_eq!((c0.totals.clone(), c0.sealed, c0.sealed_weight), (vec![20_000, 0], 1, 60_000), "A's choice unknown while sealed");
 
-    // The fake opens to nothing; a wrong salt or a wrong choice opens nothing either.
+    // A wrong salt or a wrong choice opens nothing; the right one opens A's ballot once.
     let try_open = |t: &mut Tally, ballot: &[u8], choice: u8, salt: [u8; 32], daa: u64| {
         t.offer(&BoxMessage::reveal(&id, &Reveal { ballot: ballot_id(ballot), choice, salt }), daa, spent)
     };
-    assert_eq!(try_open(&mut t, &fake, 1, salt_a, 101), Offered::Rejected(BallotError::Invalid));
     assert_eq!(try_open(&mut t, &ballot_a, 0, salt_a, 101), Offered::Rejected(BallotError::Invalid));
     assert_eq!(try_open(&mut t, &ballot_a, 1, [0; 32], 101), Offered::Rejected(BallotError::Invalid));
     assert_eq!(try_open(&mut t, &ballot_a, 1, salt_a, 102), Offered::Revealed { choice: 1, weight: 60_000 });
     assert_eq!(try_open(&mut t, &ballot_a, 1, salt_a, 103), Offered::Ignored, "a second reveal changes nothing");
     assert_eq!(t.totals(), vec![20_000, 60_000]);
-    let (fin, s) = t.final_standings();
-    assert_eq!(s[0].1, Standing::Out(BallotError::NotRevealed), "the fake never opened");
+    let (fin, _) = t.final_standings();
     assert_eq!((fin.totals, fin.sealed), (vec![20_000, 60_000], 0));
+    // check_sealed_ballot: what a relay holding the reveal checks before posting.
+    assert!(kaspa_shielded_core::vote::check_sealed_ballot(&sealed, &ballot_a, 1, &salt_a).is_ok());
+    assert_eq!(kaspa_shielded_core::vote::check_sealed_ballot(&sealed, &ballot_a, 0, &salt_a).map(|_| ()), Err(BallotError::Invalid));
 
     // Reveals after the end of the reveals do not count.
     let mut late = Tally::new(sealed.clone());
@@ -292,6 +298,9 @@ fn a_roll_with_a_lock_a_pool_and_a_delegation() {
         register_open: 3,
         register_close: 10,
         lock_until: 12,
+        // A fixed pool, so pool notes can be passed on (delegation, below).
+        standing: false,
+        delegation: true,
         title: "roll".into(),
     };
     roll.validate().unwrap();
@@ -339,15 +348,15 @@ fn a_roll_with_a_lock_a_pool_and_a_delegation() {
         }
         db
     };
-    let va = replay(vote_seed(&A, &rid), pool.records());
-    let vb = replay(vote_seed(&B, &rid), pool.records());
+    let va = replay(vote_seed(&A, &rid), &pool.records_at(u64::MAX));
+    let vb = replay(vote_seed(&B, &rid), &pool.records_at(u64::MAX));
     assert_eq!(va.anchor(), facts.root);
     let mut a_notes: Vec<u64> = va.notes().iter().map(|n| n.value()).collect();
     a_notes.sort();
     assert_eq!(a_notes, vec![4_000, 6_000], "A's pool notes; the dropped registration is not in the pool");
     assert_eq!(vb.notes().iter().map(|n| n.value()).sum::<u64>(), 25_000);
     // The wallet's own key (what a wallet service holds) sees nothing in the pool.
-    assert!(replay(A, pool.records()).notes().is_empty());
+    assert!(replay(A, &pool.records_at(u64::MAX)).notes().is_empty());
 
     // A poll voted from the pool, at a block after the freeze.
     let mut p = poll(&c, Setup::default(), 100);
@@ -381,7 +390,7 @@ fn a_roll_with_a_lock_a_pool_and_a_delegation() {
     let facts2 = pool.facts([0xF2; 32], 21).unwrap();
     assert_ne!(facts2.root, facts.root);
     assert_eq!(facts2.spent, transfer.actions.len() as u64, "the transfer's spends, its padding included");
-    let vd = replay(vote_seed(&D, &rid), pool.records());
+    let vd = replay(vote_seed(&D, &rid), &pool.records_at(u64::MAX));
     assert_eq!(vd.notes().iter().map(|n| n.value()).sum::<u64>(), 4_000, "the delegate holds the weight");
     let mut p2 = poll(&c, Setup::default(), 100);
     facts2.apply_to(rid, &mut p2);
@@ -389,7 +398,7 @@ fn a_roll_with_a_lock_a_pool_and_a_delegation() {
     let p2 = Poll::from_bytes(&p2.to_bytes()).unwrap();
     let shadow_spent2: HashSet<[u8; 32]> = pool.spent_sorted().into_iter().collect();
     let pool_spent2 = |n: &[u8; 32]| shadow_spent2.contains(n);
-    let va2 = replay(vote_seed(&A, &rid), pool.records());
+    let va2 = replay(vote_seed(&A, &rid), &pool.records_at(u64::MAX));
     let vote_d = build_ballot(vote_seed(&D, &rid), inputs(&vd, &[4_000]), &p2, 1).unwrap();
     let mut t2 = Tally::new(p2.clone());
     assert_eq!(t2.offer(&msg(&p2, vote_d), 23, pool_spent2), Offered::Counted { choice: 1, weight: 4_000 });
@@ -418,6 +427,8 @@ fn a_roll_without_a_lock_keeps_coins_that_move_after_registering() {
         register_open: 3,
         register_close: 10,
         lock_until: 2,
+        standing: false,
+        delegation: false,
         title: "no lock".into(),
     };
     assert!(!roll.has_lock());
@@ -438,4 +449,78 @@ fn a_roll_without_a_lock_keeps_coins_that_move_after_registering() {
     }
     pool.freeze();
     assert_eq!(pool.counts(), (0, 1, 0));
+}
+
+/// A STANDING roll: the lock never ends. A registration whose coins move after the pool formed is
+/// left out of the pool of every poll taken after the move, and stays in the pool of polls taken
+/// before it. Transfers are refused (a note passed on could not be dropped with its registration).
+#[test]
+fn a_standing_roll_drops_a_registration_whose_coins_move_after_the_pool_formed() {
+    let c = chain();
+    let a = wallet(A, &c, false);
+    let b = wallet(B, &c, false);
+    let spent = |n: &[u8; 32]| c.spent_at_snapshot.contains(n);
+    let roll = Roll {
+        network: CHAIN,
+        snapshot_block: SNAPSHOT_BLOCK,
+        snapshot_daa: 2,
+        snapshot_leaves: a.size(),
+        snapshot_root: a.anchor(),
+        snapshot_nullifiers: 0,
+        snapshot_spent_hash: spent_set_hash([]),
+        register_open: 3,
+        register_close: 4,
+        lock_until: 4,
+        standing: true,
+        delegation: false,
+        title: "standing".into(),
+    };
+    roll.validate().unwrap();
+    let rid = roll.id();
+    // A registers a1 (the coin b1 spends at daa 5, after the freeze at 4); B registers b0.
+    let reg_a1 = build_registration(A, inputs(&a, &[50_000]), &roll, &[50_000]).unwrap();
+    let reg_b = build_registration(B, inputs(&b, &[20_000]), &roll, &[20_000]).unwrap();
+    let mut pool = PoolBuilder::new(roll.clone());
+    assert_eq!(pool.offer(&roll.registration_message(&reg_a1), 3, spent), PoolOffered::Registered);
+    assert_eq!(pool.offer(&roll.registration_message(&reg_b), 4, spent), PoolOffered::Registered);
+    pool.freeze();
+    for nf in b1_spends(&c) {
+        pool.note_spent(nf, 5);
+    }
+    // A poll taken before the move sees both; one taken after sees only B's.
+    let before = pool.facts([0xE4; 32], 4).unwrap();
+    let after = pool.facts([0xE6; 32], 6).unwrap();
+    assert_ne!(before.root, after.root);
+    assert_eq!(pool.standing_at(4), (2, 0));
+    assert_eq!(pool.standing_at(6), (1, 1));
+    let va_before = {
+        let mut db = WalletDb::from_seed(vote_seed(&A, &rid)).unwrap();
+        for r in &pool.records_at(4) {
+            db.ingest_block_compact_with_meta(&[], std::slice::from_ref(r), None);
+        }
+        db
+    };
+    assert_eq!(va_before.anchor(), before.root);
+    let mut p_after = poll(&c, Setup::default(), 100);
+    after.apply_to(rid, &mut p_after);
+    p_after.open_daa = 7;
+    let p_after = Poll::from_bytes(&p_after.to_bytes()).unwrap();
+    // A's pool note, witnessed in the pool before the move, is no vote in the poll after it.
+    assert!(build_ballot(vote_seed(&A, &rid), inputs(&va_before, &[50_000]), &p_after, 0).is_err());
+    // B's still is.
+    let vb_after = {
+        let mut db = WalletDb::from_seed(vote_seed(&B, &rid)).unwrap();
+        for r in &pool.records_at(6) {
+            db.ingest_block_compact_with_meta(&[], std::slice::from_ref(r), None);
+        }
+        db
+    };
+    assert_eq!(vb_after.anchor(), after.root);
+    let vote_b = build_ballot(vote_seed(&B, &rid), inputs(&vb_after, &[20_000]), &p_after, 1).unwrap();
+    let mut t = Tally::new(p_after.clone());
+    assert_eq!(t.offer(&msg(&p_after, vote_b), 8, |_| false), Offered::Counted { choice: 1, weight: 20_000 });
+    // No transfers on a standing roll.
+    let d_vote = ShieldedKeys::from_seed(vote_seed(&D, &rid)).unwrap().address().to_raw_address_bytes();
+    let transfer = build_transfer(vote_seed(&B, &rid), inputs(&vb_after, &[20_000]), &roll, &[(d_vote, 20_000)]).unwrap();
+    assert_eq!(pool.offer(&roll.transfer_message(&transfer), 9, spent), PoolOffered::Rejected(RollError::NoDelegation));
 }

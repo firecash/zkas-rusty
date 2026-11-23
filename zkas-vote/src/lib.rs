@@ -676,11 +676,12 @@ impl Node {
     }
 
     /// The DAA score and note-tree root after a checkpoint chain block: what a ballot anchored
-    /// after the snapshot ([`kaspa_shielded_core::vote::Setup::any_anchor`]) may name. `None` for a
-    /// block this node keeps no tree for, or one that is not a checkpoint (only checkpoints stay
-    /// checkable once the block is pruned, so only they are accepted).
+    /// after the snapshot ([`kaspa_shielded_core::vote::Setup::any_anchor`]) may name. `None` when
+    /// this node keeps no tree for the block (it cannot tell). A block it knows that is not a
+    /// checkpoint is answered with an all-zero root, which matches no ballot: only checkpoints stay
+    /// checkable once the block is pruned, so only they are accepted.
     pub async fn anchor_root(&self, block: [u8; 32]) -> Result<Option<(u64, [u8; 32])>, String> {
-        Ok(self.snapshot_at(block).await?.filter(|s| is_checkpoint_snapshot(s.daa)).map(|s| (s.daa, s.root)))
+        Ok(self.snapshot_at(block).await?.map(|s| (s.daa, if is_checkpoint_snapshot(s.daa) { s.root } else { [0; 32] })))
     }
 
     /// Count further: every ballot (and reveal) whose carrier a chain block accepted since the
@@ -1135,19 +1136,19 @@ impl Node {
     }
 
     /// Whether a definition whose [`Poll::intent_hash`] (or [`Roll::intent_hash`]) is `hash` and
-    /// whose snapshot is at `snapshot_daa` was announced in advance: an intent with that hash was
-    /// accepted (searching from `since_daa`) before its target, and the snapshot is the first
-    /// checkpoint chain block at or after the target. Returns the intent found.
+    /// whose snapshot is at `snapshot_daa` was announced in advance: the EARLIEST intent with that
+    /// hash (searching from `since_daa`) was accepted before its target, and the snapshot is the
+    /// first checkpoint chain block at or after that target. Later intents with the same hash are
+    /// ignored, so a creator cannot announce several targets and keep the one that suits them.
+    /// Returns the intent that counts.
     pub async fn preannounced(&self, hash: [u8; 32], snapshot_daa: u64, since_daa: u64) -> Result<Option<IntentRecord>, String> {
         let previous = match self.checkpoint_below(snapshot_daa).await {
             Ok(s) => Some(s.daa),
             Err(_) => None,
         };
-        Ok(self
-            .intents(since_daa, snapshot_daa)
-            .await?
-            .into_iter()
-            .find(|r| r.intent.hash == hash && r.accepted_daa < r.intent.target_daa && r.intent.names_snapshot(snapshot_daa, previous)))
+        // `intents` lists them in the chain's acceptance order.
+        let first = self.intents(since_daa, snapshot_daa).await?.into_iter().find(|r| r.intent.hash == hash);
+        Ok(first.filter(|r| r.accepted_daa < r.intent.target_daa && r.intent.names_snapshot(snapshot_daa, previous)))
     }
 
     /// Check a roll against this node, as [`Self::check_poll`] does a poll.
@@ -1188,7 +1189,9 @@ impl Node {
         let mut reached = false;
         let id = roll.id();
         self.walk(RpcHash::from_bytes(roll.snapshot_block), |b, _| {
-            if b.daa_score <= freeze {
+            // A standing roll's pool depends on every spend of a registered coin, not only those
+            // before the freeze.
+            if roll.standing || b.daa_score <= freeze {
                 spends.extend(block_spends(b).map(|n| (n, b.daa_score)));
             }
             let addressed = b.daa_score >= roll.register_open
@@ -1207,8 +1210,10 @@ impl Node {
         })
         .await?;
         let mut pool = PoolBuilder::new(roll.clone());
-        for (n, daa) in spends {
-            pool.note_spent(n, daa);
+        // Spends up to the freeze first (any of them may drop a registration); a standing roll's
+        // later spends after the freeze, when the registered coins are known.
+        for (n, daa) in spends.iter().filter(|(_, d)| *d <= freeze) {
+            pool.note_spent(*n, *daa);
         }
         let past_freeze = last.is_some_and(|(_, d)| d > freeze);
         let mut froze = false;
@@ -1227,6 +1232,9 @@ impl Node {
         }
         if past_freeze && !froze {
             pool.freeze();
+        }
+        for (n, daa) in spends.into_iter().filter(|(_, d)| *d > freeze) {
+            pool.note_spent(n, daa);
         }
         Ok(PoolRun { pool, last, reached: stop.is_none() || reached })
     }

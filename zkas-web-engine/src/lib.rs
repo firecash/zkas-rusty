@@ -1145,7 +1145,7 @@ impl Engine {
     /// the snapshot or one of those: a snapshot coin that has not voted yet would leave the wallet,
     /// and with it that coin's weight in every later ballot of this poll.
     pub fn prepare_carrier(&mut self, sk_hex: &str, poll_hex: &str, ballot_hex: &str, voted_json: &str) -> Result<String, String> {
-        use kaspa_shielded_core::vote::{BoxMessage, Poll, check_ballot, parse_ballot};
+        use kaspa_shielded_core::vote::{BoxMessage, Poll, check_ballot};
         let bytes = hex::decode(poll_hex.trim()).map_err(|_| "the poll is not hex".to_string())?;
         let poll = Poll::from_bytes(&bytes).map_err(|e| e.to_string())?;
         if poll.network != genesis() {
@@ -1153,9 +1153,8 @@ impl Engine {
         }
         let voted: Vec<u64> = serde_json::from_str(voted_json).map_err(|e| format!("bad positions: {e}"))?;
         let body = hex::decode(ballot_hex.trim()).map_err(|_| "the ballot is not hex".to_string())?;
-        // A sealed ballot can be checked only with its reveal; this wallet built it, so its shape
-        // is checked here and the rest at the reveal.
-        if poll.is_sealed() { parse_ballot(&poll, &body).map(|_| ()) } else { check_ballot(&poll, &body).map(|_| ()) }.map_err(|e| e.to_string())?;
+        // Never pay for a ballot that cannot count (a sealed one is checked against its commitment).
+        check_ballot(&poll, &body).map_err(|e| e.to_string())?;
         let msg = BoxMessage::ballot(&poll.id(), body);
         // A coin still to vote must not pay: it would leave, and its weight with it. A roll
         // poll is voted from the pool, so no coin of the wallet carries a vote.

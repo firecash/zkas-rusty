@@ -94,10 +94,20 @@ struct RollSpec {
     /// Last DAA score at which a registration counts.
     #[arg(long)]
     register_close: u64,
-    /// Registered coins must stay unspent through this DAA score. Leave out (or pass --no-lock)
-    /// for a roll without a lock.
+    /// Registered coins must stay unspent through this DAA score. Leave out for a roll without a
+    /// lock before its pool forms.
     #[arg(long)]
     lock_until: Option<u64>,
+    /// Fix the pool when it forms. By default a roll is standing: each poll's pool holds only the
+    /// registrations whose coins are still unspent at the poll's pool block, so weight cannot be
+    /// sold and still voted.
+    #[arg(long)]
+    fixed_pool: bool,
+    /// Let pool notes be passed on after the pool forms (delegation). Implies --fixed-pool: a
+    /// note passed on cannot be dropped with the registration it came from. A pool note that can
+    /// be passed on can also be sold: votes become a market.
+    #[arg(long)]
+    allow_delegation: bool,
 }
 
 #[derive(Subcommand, Debug)]
@@ -253,6 +263,11 @@ enum Cmd {
         /// false snapshot root would count forged ballots.
         #[arg(long)]
         list_unchecked: bool,
+        /// List only polls announced before their snapshot: an intent for the definition, the
+        /// earliest one, accepted in the N days of blocks before the snapshot (`intent`). A poll
+        /// without one could have had its snapshot picked after the fact.
+        #[arg(long)]
+        require_intent_days: Option<u64>,
     },
     /// Count the poll. Needs the block bodies of the poll's window, and the snapshot's spent
     /// set: from `--spent-file`, else rebuilt from a node that serves history from genesis.
@@ -463,9 +478,14 @@ fn print_roll(roll: &Roll) {
     if roll.has_lock() {
         println!("lock:           registered coins must stay unspent through daa {}", roll.lock_until);
     } else {
-        println!("lock:           none");
+        println!("lock:           none before the pool forms");
     }
     println!("pool forms at:  daa {}", roll.freeze_daa());
+    if roll.standing {
+        println!("pool:           standing: each poll counts only registrations whose coins are still unspent at its pool block");
+    } else {
+        println!("pool:           fixed when it forms{}", if roll.delegation { "; pool notes may be passed on (delegation)" } else { "" });
+    }
 }
 
 /// Refuse to pay for a ballot the poll's window would not count.
@@ -547,6 +567,8 @@ fn roll_from_spec(spec: &RollSpec, network: [u8; 32], snapshot_daa: u64) -> Roll
         register_open: spec.register_open,
         register_close: spec.register_close,
         lock_until: spec.lock_until.unwrap_or(snapshot_daa),
+        standing: !spec.fixed_pool && !spec.allow_delegation,
+        delegation: spec.allow_delegation,
         title: spec.title.clone(),
     }
 }
@@ -672,6 +694,11 @@ async fn main() {
                 }
             }
             poll.validate().unwrap_or_else(|e| fatal(e.to_string()));
+            if poll.never_closes() && poll.setup.hold != Hold::WhileUnspent {
+                eprintln!(
+                    "warning: this poll never closes but does not hold coins while unspent: a coin that votes keeps its vote after it is sold, and its new owner cannot vote; consider --hold unspent --any-anchor"
+                );
+            }
             print_poll(&poll);
             println!("intent hash:    {}", hex(&poll.intent_hash()));
             println!("poll:           {}", hex(&poll.to_bytes()));
@@ -738,7 +765,7 @@ async fn main() {
                     let spent = roll_spent(&node, &roll, &roll_spent_file).await;
                     let (_, pool) = ok(node.check_roll_poll(&poll, &roll, &spent).await);
                     let vs = vote_seed(&seed, &rid);
-                    (vs, ok(pool_view(vs, pool.records(), &poll)), None)
+                    (vs, ok(pool_view(vs, &pool.records_at(poll.snapshot_daa), &poll)), None)
                 }
                 None if poll.setup.any_anchor => {
                     // Anchor at a recent checkpoint, so coins received since the snapshot vote too.
@@ -828,14 +855,8 @@ async fn main() {
             for path in &ballots {
                 let text = std::fs::read_to_string(path).unwrap_or_else(|e| fatal(format!("cannot read {path}: {e}")));
                 let body = unhex(&text).unwrap_or_else(|| fatal(format!("{path} is not hex")));
-                // Refuse to pay for a ballot that will not count (a sealed one is checked at its
-                // reveal; only its shape here).
-                let checked = if poll.is_sealed() {
-                    kaspa_shielded_core::vote::parse_ballot(&poll, &body).map(|_| ())
-                } else {
-                    kaspa_shielded_core::vote::check_ballot(&poll, &body).map(|_| ())
-                };
-                if let Err(e) = checked {
+                // Refuse to pay for a ballot that will not count.
+                if let Err(e) = kaspa_shielded_core::vote::check_ballot(&poll, &body) {
                     fatal(format!("{path}: {e}"));
                 }
                 messages.push(BoxMessage::ballot(&id, body));
@@ -867,7 +888,7 @@ async fn main() {
                 println!("revealed in transaction {}", hex(&txid));
             }
         }
-        Cmd::Serve { listen, polls_dir, tick_secs, relay_seed_file, relay_min_weight, relay_max_per_poll, list_unchecked } => {
+        Cmd::Serve { listen, polls_dir, tick_secs, relay_seed_file, relay_min_weight, relay_max_per_poll, list_unchecked, require_intent_days } => {
             let relay_seed = relay_seed_file.map(|path| {
                 let text = std::fs::read_to_string(&path).unwrap_or_else(|e| fatal(format!("cannot read {path}: {e}")));
                 unhex(&text).and_then(|v| <[u8; 32]>::try_from(v).ok()).unwrap_or_else(|| fatal(format!("{path} must hold 64 hex characters")))
@@ -880,6 +901,7 @@ async fn main() {
                 relay_min_weight,
                 relay_max_per_poll,
                 list_unchecked,
+                require_intent_days,
             };
             ok(zkas_vote::serve::serve(node, cfg).await);
         }
@@ -933,6 +955,10 @@ async fn main() {
                 println!("  sealed, not revealed: {} ZKAS in {} ballot(s)", zkas(report.count.sealed_weight), report.count.sealed);
             }
             println!("ballots counted: {}; not counted: {}; unreadable carriers: {}", report.count.counted, report.count.out, report.unreadable);
+            let unchecked = report.ballots.iter().filter(|b| b.outcome == Offered::Rejected(kaspa_shielded_core::vote::BallotError::AnchorUnchecked)).count();
+            if unchecked > 0 {
+                println!("NOT CHECKED HERE: {unchecked} ballot(s) anchored at blocks this node keeps no tree for; a node that ran through them may count them");
+            }
             let window = if poll.never_closes() { format!("from {}, never closes", poll.open_daa) } else { format!("{} to {}", poll.open_daa, poll.close_daa) };
             println!(
                 "counted to daa {} (window {window}): {}",
@@ -1087,10 +1113,15 @@ async fn main() {
             if let Some((block, daa)) = at
                 && let Some(f) = pool.facts(block, daa)
             {
+                if roll.standing {
+                    let (stand, gone) = pool.standing_at(daa);
+                    println!("standing at daa {daa}: {stand} registration(s); {gone} dropped since the pool formed (their coins moved)");
+                }
                 println!("pool at block {} (daa {daa}): {} leaves, root {}, {} spent by transfers", hex(&block), f.leaves, hex(&f.root), f.spent);
             }
             if let Some(path) = records_out {
-                std::fs::write(&path, records_to_bytes(pool.records())).unwrap_or_else(|e| fatal(format!("cannot write {path}: {e}")));
+                let daa = at.map(|(_, d)| d).unwrap_or(u64::MAX);
+                std::fs::write(&path, records_to_bytes(&pool.records_at(daa))).unwrap_or_else(|e| fatal(format!("cannot write {path}: {e}")));
                 println!("wrote {path}");
             }
         }
@@ -1104,6 +1135,9 @@ async fn main() {
             let roll = read_roll(&roll);
             let to: [u8; 43] = unhex(&to).and_then(|v| v.try_into().ok()).unwrap_or_else(|| fatal("--to is a raw address: 86 hex characters"));
             let seed = read_seed(seed_stdin);
+            if !roll.delegation {
+                fatal("this roll does not allow delegation (a standing roll never does)");
+            }
             let spent = roll_spent(&node, &roll, &spent_file).await;
             let run = ok(node.build_pool(&roll, &spent, None).await);
             if !run.pool.is_frozen() {
@@ -1111,7 +1145,7 @@ async fn main() {
             }
             let vs = vote_seed(&seed, &roll.id());
             let mut db = kaspa_shielded_core::walletdb::WalletDb::from_seed(vs).expect("a vote seed is a valid key");
-            for r in run.pool.records() {
+            for r in &run.pool.records_at(u64::MAX) {
                 db.ingest_block_compact_with_meta(&[], std::slice::from_ref(r), None);
             }
             let notes: Vec<_> = db.notes().iter().take(4).map(|n| (n.note, db.witness_path(n.position).expect("a witness"))).collect();

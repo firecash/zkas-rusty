@@ -519,8 +519,10 @@ fn intent_hash(kind: &[u8], blank_bytes: &[u8]) -> [u8; 32] {
 /// their side held the most. An intent removes that choice: it fixes everything but the snapshot
 /// facts ([`Poll::intent_hash`]) and names a future DAA score; the snapshot is then the first
 /// checkpoint chain block at or after that score, a block nobody picks. A definition is
-/// *pre-announced* when an intent with its hash was accepted on chain before `target_daa` and its
-/// snapshot is that block. Wallets can list only pre-announced polls.
+/// *pre-announced* when the EARLIEST intent with its hash was accepted on chain before
+/// `target_daa` and its snapshot is that block. Only the earliest counts: a creator who posted
+/// intents for one definition at several targets could otherwise pick, afterwards, the target whose
+/// snapshot suits them. Wallets can list only pre-announced polls.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Intent {
     /// [`Poll::intent_hash`] or [`crate::vote_roll::Roll::intent_hash`].
@@ -579,13 +581,20 @@ pub fn choice_context(choice: u8) -> Vec<u8> {
     v
 }
 
-/// The context a sealed ballot is signed with: the choice and a secret salt, neither of which is
-/// in the posted ballot. Without the salt no choice opens the signatures, so nobody can tell the
-/// choice by trying each one.
-pub fn sealed_context(choice: u8, salt: &[u8; SALT_LEN]) -> Vec<u8> {
+/// The commitment a sealed ballot carries in place of its choice: a hash of the poll, the choice
+/// and a secret salt. Without the salt nobody can tell the choice by trying each one; with it,
+/// anyone checks a reveal against it.
+pub fn seal(poll_id: &[u8; 32], choice: u8, salt: &[u8; SALT_LEN]) -> [u8; 32] {
+    hash32(b"zkas_vote_v2_cmt", &[poll_id, &[choice], salt])
+}
+
+/// The context a sealed ballot is signed with: its commitment ([`seal`]). The commitment is in
+/// the posted ballot, so the tally verifies a sealed ballot's proof and signatures when it is
+/// posted, like an open one, and settles which ballot of a coin counts then. A voter therefore
+/// cannot post ballots for several choices and later reveal only the one that suits them.
+pub fn sealed_context(commitment: &[u8; 32]) -> Vec<u8> {
     let mut v = SEALED_CONTEXT_PREFIX.to_vec();
-    v.push(choice);
-    v.extend_from_slice(salt);
+    v.extend_from_slice(commitment);
     v
 }
 
@@ -601,7 +610,7 @@ pub fn derive_salt(seed: &[u8; 32], poll_id: &[u8; 32], tag: &[u8]) -> [u8; SALT
 pub fn ballot_context(poll: &Poll, choice: u8, salt: Option<&[u8; SALT_LEN]>) -> Result<Vec<u8>, BallotError> {
     match (poll.is_sealed(), salt) {
         (false, None) => Ok(choice_context(choice)),
-        (true, Some(salt)) => Ok(sealed_context(choice, salt)),
+        (true, Some(salt)) => Ok(sealed_context(&seal(&poll.id(), choice, salt))),
         (false, Some(_)) => Err(BallotError::NotSealed),
         (true, None) => Err(BallotError::NeedsSalt),
     }
@@ -901,9 +910,13 @@ pub fn ballot_body(choice: u8, bundle: &ShieldedBundle) -> Vec<u8> {
     v
 }
 
-/// The bytes posted for a sealed ballot: [`SEALED`], then the bundle. The choice is not in it.
-pub fn sealed_ballot_body(bundle: &ShieldedBundle) -> Vec<u8> {
-    ballot_body(SEALED, bundle)
+/// The bytes posted for a sealed ballot: [`SEALED`], the commitment ([`seal`]), then the bundle.
+/// The choice is not in it.
+pub fn sealed_ballot_body(commitment: &[u8; 32], bundle: &ShieldedBundle) -> Vec<u8> {
+    let mut v = vec![SEALED];
+    v.extend_from_slice(commitment);
+    v.extend_from_slice(&bundle.to_bytes());
+    v
 }
 
 /// Why a ballot is not counted.
@@ -928,7 +941,7 @@ pub enum BallotError {
     OutsideWindow,
     /// A salt was given for a poll whose ballots are open.
     NotSealed,
-    /// The poll's ballots are sealed: checking one needs its choice and salt.
+    /// The poll's ballots are sealed: building or signing one needs its salt.
     NeedsSalt,
     /// One of its coins moved while the poll held them: the ballot no longer counts.
     Moved,
@@ -938,6 +951,10 @@ pub enum BallotError {
     NotRevealed,
     /// A reveal for a ballot this poll has not seen.
     UnknownBallot,
+    /// The ballot is anchored at a block whose tree this tally's node does not keep (a node that
+    /// started after that block). Another node may count it: the tally reports these apart, so a
+    /// difference between two counts is visible, not silent.
+    AnchorUnchecked,
 }
 
 impl core::fmt::Display for BallotError {
@@ -953,11 +970,12 @@ impl core::fmt::Display for BallotError {
             Self::AlreadyVoted => "a note of the ballot has already voted",
             Self::OutsideWindow => "the ballot was posted outside the voting window",
             Self::NotSealed => "the poll's ballots are open; a salt has no place in them",
-            Self::NeedsSalt => "the poll's ballots are sealed; the choice needs its salt",
+            Self::NeedsSalt => "the poll's ballots are sealed; building or signing one needs its salt",
             Self::Moved => "a coin of the ballot moved while the poll held it",
             Self::Replaced => "a later ballot of the same coins replaced it",
             Self::NotRevealed => "the sealed ballot was not revealed in time",
             Self::UnknownBallot => "the reveal names no ballot of this poll",
+            Self::AnchorUnchecked => "this node keeps no tree for the ballot's anchor block, so it cannot check the ballot",
         })
     }
 }
@@ -1043,6 +1061,8 @@ pub fn check_ballot_signatures(poll: &Poll, choice: u8, bundle: &ShieldedBundle,
 pub struct CheckedBallot {
     /// The choice index, or [`SEALED`] for a sealed ballot not yet revealed.
     pub choice: u8,
+    /// A sealed ballot's commitment to its choice ([`seal`]).
+    pub commitment: Option<[u8; 32]>,
     pub weight: u64,
     /// Every nullifier in the bundle. Padding actions contribute random ones, which match nothing.
     pub nullifiers: Vec<[u8; 32]>,
@@ -1056,40 +1076,57 @@ pub struct CheckedBallot {
 /// A relay uses this to refuse a ballot whose notes have already voted, or were spent at the
 /// snapshot, before paying for the proof check ([`check_ballot`]).
 pub fn parse_ballot(poll: &Poll, body: &[u8]) -> Result<(CheckedBallot, ShieldedBundle), BallotError> {
-    let (&choice, bytes) = body.split_first().ok_or(BallotError::Malformed)?;
+    let (&choice, mut bytes) = body.split_first().ok_or(BallotError::Malformed)?;
     // A sealed poll takes sealed ballots only, and an open poll none: a sealed poll's ballot that
     // named its choice would give away what sealing hides.
     if poll.is_sealed() != (choice == SEALED) {
         return Err(BallotError::Malformed);
     }
+    let commitment = if choice == SEALED {
+        let (c, rest) = bytes.split_first_chunk::<32>().ok_or(BallotError::Malformed)?;
+        bytes = rest;
+        Some(*c)
+    } else {
+        None
+    };
     let bundle = ShieldedBundle::from_bytes_at(bytes, true).map_err(|_| BallotError::Malformed)?;
     let weight = check_ballot_shape(poll, choice, &bundle)?;
-    let checked = CheckedBallot { choice, weight, nullifiers: bundle.actions.iter().map(|a| a.nullifier).collect() };
+    let checked = CheckedBallot { choice, commitment, weight, nullifiers: bundle.actions.iter().map(|a| a.nullifier).collect() };
     Ok((checked, bundle))
 }
 
-/// Parse and fully verify an open ballot body for `poll`: shape, proof and signatures. What
-/// remains for the tally is the state it alone knows: the spent set at the snapshot, earlier
-/// ballots, and (for a poll that holds coins) whether the coins moved. A sealed ballot cannot be
-/// checked this way ([`BallotError::NeedsSalt`]); see [`check_sealed_ballot`].
+/// The hash a posted ballot's signatures must cover: under the poll's domain, with its choice
+/// (open) or its commitment (sealed) as context. Everything needed is in the ballot itself.
+fn posted_sighash(poll: &Poll, checked: &CheckedBallot, bundle: &ShieldedBundle) -> [u8; 32] {
+    let context = match &checked.commitment {
+        Some(c) => sealed_context(c),
+        None => choice_context(checked.choice),
+    };
+    crate::verify::sighash(bundle, &poll.domain(), &context)
+}
+
+/// Parse and fully verify a ballot body for `poll`: shape, proof and signatures, open or sealed
+/// (a sealed ballot is signed over its commitment, which it carries). What remains for the tally
+/// is the state it alone knows: the spent set at the snapshot, earlier ballots, and (for a poll
+/// that holds coins) whether the coins moved.
 #[cfg(feature = "circuit-core")]
 pub fn check_ballot(poll: &Poll, body: &[u8]) -> Result<CheckedBallot, BallotError> {
     let (checked, bundle) = parse_ballot(poll, body)?;
-    if checked.choice == SEALED {
-        return Err(BallotError::NeedsSalt);
-    }
-    let sighash = ballot_sighash(poll, checked.choice, &bundle)?;
-    crate::verify::verify_bundle(&bundle, &sighash).map_err(|_| BallotError::Invalid)?;
+    crate::verify::verify_bundle(&bundle, &posted_sighash(poll, &checked, &bundle)).map_err(|_| BallotError::Invalid)?;
     Ok(checked)
 }
 
-/// Verify a sealed ballot body against a reveal's choice and salt. On success the result carries
-/// the revealed choice.
+/// Verify a sealed ballot body and that a reveal's choice and salt open its commitment. On
+/// success the result carries the revealed choice.
 #[cfg(feature = "circuit-core")]
 pub fn check_sealed_ballot(poll: &Poll, body: &[u8], choice: u8, salt: &[u8; SALT_LEN]) -> Result<CheckedBallot, BallotError> {
-    let (mut checked, bundle) = parse_ballot(poll, body)?;
-    let sighash = ballot_sighash_with(poll, choice, Some(salt), &bundle)?;
-    crate::verify::verify_bundle(&bundle, &sighash).map_err(|_| BallotError::Invalid)?;
+    let mut checked = check_ballot(poll, body)?;
+    if choice as usize >= poll.choices.len() {
+        return Err(BallotError::UnknownChoice);
+    }
+    if checked.commitment != Some(seal(&poll.id(), choice, salt)) {
+        return Err(BallotError::Invalid);
+    }
     checked.choice = choice;
     Ok(checked)
 }
@@ -1102,8 +1139,8 @@ struct Entry {
     nullifiers: Vec<[u8; 32]>,
     /// `None` while a sealed ballot waits for its reveal.
     choice: Option<u8>,
-    /// A sealed ballot's bundle, kept until a reveal opens it.
-    sealed: Option<ShieldedBundle>,
+    /// A sealed ballot's commitment, which a reveal must open.
+    commitment: Option<[u8; 32]>,
 }
 
 /// Where a ballot stands in the count as it is now. A ballot's standing can change after it was
@@ -1201,9 +1238,10 @@ impl Tally {
     /// The rules, applied to every ballot held, in acceptance order:
     /// 1. A ballot whose coins moved inside the hold is out, whenever the move came, and its coins
     ///    are free: its other coins may count in a later ballot.
-    /// 2. A sealed ballot not yet revealed waits; it holds no coin until it is opened.
-    /// 3. Among the rest, a ballot that shares a coin with an earlier counted one is out (first
-    ///    wins), or puts that earlier ballot out (when the poll allows voting again).
+    /// 2. Among the rest, a ballot that shares a coin with an earlier one is out (first wins), or
+    ///    puts that earlier ballot out (when the poll allows voting again). Sealed ballots take
+    ///    part like open ones: they were verified when posted.
+    /// 3. A sealed ballot that stands counts once revealed; until then its weight is shown apart.
     pub fn standings(&self) -> (Count, Vec<([u8; 32], Standing)>) {
         let n = self.entries.len();
         let hold = self.poll.hold_end();
@@ -1215,10 +1253,6 @@ impl Tally {
                 standing.push(Standing::Out(BallotError::Moved));
                 continue;
             }
-            let Some(choice) = e.choice else {
-                standing.push(Standing::Sealed { weight: e.weight });
-                continue;
-            };
             let earlier: Vec<usize> = {
                 let mut v: Vec<usize> = e.nullifiers.iter().filter_map(|nf| owner.get(nf).copied()).collect();
                 v.sort_unstable();
@@ -1240,7 +1274,12 @@ impl Tally {
             for nf in &e.nullifiers {
                 owner.insert(*nf, i);
             }
-            standing.push(Standing::Counted { choice, weight: e.weight });
+            // A sealed ballot was verified when posted and holds its coins like any other; it
+            // counts once revealed.
+            standing.push(match e.choice {
+                Some(choice) => Standing::Counted { choice, weight: e.weight },
+                None => Standing::Sealed { weight: e.weight },
+            });
         }
         let mut count = Count { totals: vec![0; self.poll.choices.len()], out: self.refused, ..Count::default() };
         for s in &standing {
@@ -1300,8 +1339,9 @@ impl Tally {
     }
 
     /// [`Self::offer`] with `anchor_root`, which gives the DAA score and the note-tree root after a
-    /// checkpoint chain block (`None` if the block is not a checkpoint block of the selected
-    /// chain). Only a poll with [`Setup::any_anchor`] asks it.
+    /// checkpoint chain block, or `None` when the caller's node cannot tell (it keeps no tree for
+    /// that block). A block that is not a checkpoint of the selected chain must be answered with a
+    /// root that matches nothing. Only a poll with [`Setup::any_anchor`] asks it.
     #[cfg(feature = "circuit-core")]
     pub fn offer_with(
         &mut self,
@@ -1350,35 +1390,25 @@ impl Tally {
             let block = bundle.anchor_block.expect("shape-checked");
             match anchor_root(&block) {
                 Some((daa, root)) if root == bundle.anchor && daa >= self.poll.snapshot_daa && daa <= accepted_daa => {}
-                _ => return Offered::Rejected(BallotError::WrongSnapshot),
+                Some(_) => return Offered::Rejected(BallotError::WrongSnapshot),
+                None => return Offered::Rejected(BallotError::AnchorUnchecked),
             }
         }
-        if checked.choice != SEALED {
-            let Ok(sighash) = ballot_sighash(&self.poll, checked.choice, &bundle) else { return Offered::Rejected(BallotError::Invalid) };
-            if crate::verify::verify_bundle(&bundle, &sighash).is_err() {
-                return Offered::Rejected(BallotError::Invalid);
-            }
+        if crate::verify::verify_bundle(&bundle, &posted_sighash(&self.poll, &checked, &bundle)).is_err() {
+            return Offered::Rejected(BallotError::Invalid);
         }
         if checked.nullifiers.iter().any(&spent_at_snapshot) {
             return Offered::Rejected(BallotError::SpentAtSnapshot);
         }
         // Where it can, a first-wins poll refuses a ballot that shares a coin with one it holds at
-        // once. A sealed poll cannot: which of two sealed ballots is valid is known only at the
-        // reveals, and a ballot whose signatures never open must not block the owner's real one.
-        // Nor can a poll that holds coins: a ballot whose coins move frees its other coins.
-        if !self.poll.setup.revote && !self.poll.is_sealed() && self.poll.hold_end().is_none() && checked.nullifiers.iter().any(|nf| self.held.contains(nf)) {
-            // In an open first-wins poll without a hold no ballot ever leaves the count, so every
-            // coin the tally holds is taken for good.
+        // once. A poll that holds coins cannot: a ballot whose coins move frees its other coins.
+        if !self.poll.setup.revote && self.poll.hold_end().is_none() && checked.nullifiers.iter().any(|nf| self.held.contains(nf)) {
+            // Without a hold no ballot ever leaves the count, so every coin the tally holds is
+            // taken for good.
             return Offered::Rejected(BallotError::AlreadyVoted);
         }
         let sealed = checked.choice == SEALED;
-        let entry = Entry {
-            id,
-            weight: checked.weight,
-            nullifiers: checked.nullifiers,
-            choice: (!sealed).then_some(checked.choice),
-            sealed: sealed.then_some(bundle),
-        };
+        let entry = Entry { id, weight: checked.weight, nullifiers: checked.nullifiers, choice: (!sealed).then_some(checked.choice), commitment: checked.commitment };
         self.held.extend(entry.nullifiers.iter().copied());
         self.by_id.insert(id, self.entries.len());
         self.entries.push(entry);
@@ -1425,7 +1455,7 @@ impl Tally {
         if single { last } else { Offered::Opened { count: opened } }
     }
 
-    /// Open the sealed ballot `id` with a choice and salt, if they open its signatures.
+    /// Open the sealed ballot `id` with a choice and salt, if they open its commitment.
     #[cfg(feature = "circuit-core")]
     fn open(&mut self, id: [u8; 32], choice: u8, salt: &[u8; SALT_LEN]) -> Offered {
         let i = self.by_id[&id];
@@ -1434,13 +1464,10 @@ impl Tally {
             // Already open; a second reveal changes nothing.
             return Offered::Ignored;
         }
-        let bundle = e.sealed.as_ref().expect("a sealed ballot keeps its bundle until opened");
-        let Ok(sighash) = ballot_sighash_with(&self.poll, choice, Some(salt), bundle) else { return Offered::Rejected(BallotError::Invalid) };
-        if crate::verify::verify_bundle(bundle, &sighash).is_err() {
+        if choice as usize >= self.poll.choices.len() || e.commitment != Some(seal(&self.id, choice, salt)) {
             return Offered::Rejected(BallotError::Invalid);
         }
         e.choice = Some(choice);
-        e.sealed = None;
         Offered::Revealed { choice, weight: e.weight }
     }
 
@@ -1465,7 +1492,7 @@ impl Tally {
 // ------------------------------------------------------------------------------------------
 
 #[cfg(feature = "circuit-core")]
-pub use build::{VoteBuildError, build_ballot, build_ballot_with, finalize_ballot, prepare_ballot, prepare_ballot_with};
+pub use build::{VoteBuildError, build_ballot, build_ballot_with, finalize_ballot, finalize_ballot_with, prepare_ballot, prepare_ballot_with};
 
 #[cfg(feature = "circuit-core")]
 mod build {
@@ -1560,11 +1587,29 @@ mod build {
         Ok(prepared)
     }
 
-    /// Apply the voter's signatures and give the ballot body to post ([`BoxMessage::ballot`]).
-    /// `lead` is the body's first byte: the choice for an open poll, [`SEALED`] for a sealed one.
-    pub fn finalize_ballot(prepared: PreparedPayment, lead: u8, signatures: Vec<(usize, [u8; 64])>) -> Result<Vec<u8>, VoteBuildError> {
+    /// Apply the voter's signatures and give the body of an open ballot to post
+    /// ([`BoxMessage::ballot`]).
+    pub fn finalize_ballot(prepared: PreparedPayment, choice: u8, signatures: Vec<(usize, [u8; 64])>) -> Result<Vec<u8>, VoteBuildError> {
         let bundle = finalize_payment(prepared, signatures).map_err(VoteBuildError::Build)?;
-        Ok(ballot_body(lead, &bundle))
+        Ok(ballot_body(choice, &bundle))
+    }
+
+    /// [`finalize_ballot`] for any poll: a sealed ballot's body carries its commitment
+    /// ([`seal`]) made from the same choice and salt the ballot was prepared and signed with.
+    pub fn finalize_ballot_with(
+        prepared: PreparedPayment,
+        poll: &Poll,
+        choice: u8,
+        salt: Option<&[u8; SALT_LEN]>,
+        signatures: Vec<(usize, [u8; 64])>,
+    ) -> Result<Vec<u8>, VoteBuildError> {
+        let bundle = finalize_payment(prepared, signatures).map_err(VoteBuildError::Build)?;
+        match (poll.is_sealed(), salt) {
+            (true, Some(salt)) => Ok(sealed_ballot_body(&seal(&poll.id(), choice, salt), &bundle)),
+            (false, None) => Ok(ballot_body(choice, &bundle)),
+            (true, None) => Err(VoteBuildError::Setup(BallotError::NeedsSalt)),
+            (false, Some(_)) => Err(VoteBuildError::Setup(BallotError::NotSealed)),
+        }
     }
 
     /// Build a whole open ballot body with the seed at hand (a command-line wallet, a wallet
@@ -1594,7 +1639,7 @@ mod build {
             .iter()
             .map(|(i, alpha)| sign_spend_auth(&ask, *alpha, sighash).map(|s| (*i, s)).ok_or(VoteBuildError::BadSeed))
             .collect::<Result<Vec<_>, _>>()?;
-        finalize_ballot(prepared, if poll.is_sealed() { SEALED } else { choice }, signatures)
+        finalize_ballot_with(prepared, poll, choice, salt, signatures)
     }
 }
 

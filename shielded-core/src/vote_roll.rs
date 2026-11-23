@@ -18,6 +18,13 @@
 //! (delegations, splits, merges) are further unbroadcast bundles under the roll's transfer domain
 //! that spend pool notes against any root the pool has had and add their outputs.
 //!
+//! A **standing** roll (the default) keeps its lock for good: the pool a poll is voted from holds
+//! only the registrations whose coins are still unspent at that poll's pool block, so weight cannot
+//! be sold and still voted. Every tallier recomputes it from the registrations' public
+//! spent-markers; nothing about who voted is shown. A standing roll has no transfers: a pool note
+//! passed on could not be dropped with the registration it came from. A roll with a fixed pool
+//! (its lock ends at the freeze) may allow **delegation**.
+//!
 //! A poll voted from the pool is an ordinary [`crate::vote::Poll`] whose snapshot fields describe
 //! the pool at a chain block after the freeze ([`PoolFacts`]): its root, its leaf count, and the
 //! pool notes spent by transfers by then. Its ballots are ordinary ballots made with the vote
@@ -70,8 +77,16 @@ pub struct Roll {
     /// A registration's coins must stay unspent through this DAA score. Equal to `snapshot_daa`:
     /// no lock.
     pub lock_until: u64,
+    /// Standing: each poll's pool holds only the registrations whose coins are still unspent at
+    /// the poll's pool block (the lock never ends). Otherwise the pool is fixed at the freeze.
+    pub standing: bool,
+    /// Pool notes may be paid on (delegation, splits) after the freeze. Only for a fixed pool.
+    pub delegation: bool,
     pub title: String,
 }
+
+const ROLL_STANDING: u8 = 1;
+const ROLL_DELEGATION: u8 = 2;
 
 impl Roll {
     pub fn validate(&self) -> Result<(), PollError> {
@@ -83,6 +98,9 @@ impl Roll {
         }
         if self.lock_until < self.snapshot_daa {
             return Err(PollError::BadSetup("the lock cannot end before the snapshot"));
+        }
+        if self.standing && self.delegation {
+            return Err(PollError::BadSetup("a standing roll drops a registration whose coins move, which it cannot do once its pool notes are passed on: delegation needs a fixed pool"));
         }
         if self.snapshot_leaves == 0 || self.snapshot_nullifiers > self.snapshot_leaves {
             return Err(PollError::BadSnapshot);
@@ -114,6 +132,7 @@ impl Roll {
         v.extend_from_slice(&self.register_open.to_le_bytes());
         v.extend_from_slice(&self.register_close.to_le_bytes());
         v.extend_from_slice(&self.lock_until.to_le_bytes());
+        v.push(if self.standing { ROLL_STANDING } else { 0 } | if self.delegation { ROLL_DELEGATION } else { 0 });
         v.extend_from_slice(&(self.title.len() as u16).to_le_bytes());
         v.extend_from_slice(self.title.as_bytes());
         v
@@ -145,6 +164,10 @@ impl Roll {
         let register_open = u64_(&mut b)?;
         let register_close = u64_(&mut b)?;
         let lock_until = u64_(&mut b)?;
+        let flags = take(&mut b, 1)?[0];
+        if flags & !(ROLL_STANDING | ROLL_DELEGATION) != 0 {
+            return Err(PollError::BadSetup("unknown roll flags"));
+        }
         let title_len = u16::from_le_bytes(take(&mut b, 2)?.try_into().expect("2 bytes")) as usize;
         let title = String::from_utf8(take(&mut b, title_len)?).map_err(|_| PollError::NotUtf8)?;
         if !b.is_empty() {
@@ -161,6 +184,8 @@ impl Roll {
             register_open,
             register_close,
             lock_until,
+            standing: flags & ROLL_STANDING != 0,
+            delegation: flags & ROLL_DELEGATION != 0,
             title,
         };
         roll.validate()?;
@@ -252,6 +277,8 @@ pub enum RollError {
     /// One of its coins moved before the lock ended (or before the registration was accepted).
     Moved,
     TooManyNotes,
+    /// A transfer on a roll that does not allow delegation.
+    NoDelegation,
 }
 
 impl core::fmt::Display for RollError {
@@ -267,6 +294,7 @@ impl core::fmt::Display for RollError {
             Self::AlreadyRegistered => "a coin (or pool note) is already in an earlier registration (or transfer)",
             Self::Moved => "a coin moved before the lock ended",
             Self::TooManyNotes => "a registration spends at most four coins",
+            Self::NoDelegation => "this roll does not allow pool notes to be passed on",
         })
     }
 }
@@ -378,8 +406,12 @@ pub struct PoolBuilder {
     id: [u8; 32],
     registrations: Vec<Registration>,
     registered: HashSet<[u8; 32]>,
-    /// Nullifiers the chain spent after the snapshot, up to the freeze, with the DAA score.
+    /// Nullifiers the chain spent after the snapshot, with the DAA score: up to the freeze, or
+    /// for good for a standing roll.
     moved: HashMap<[u8; 32], u64>,
+    /// A standing roll's registrations that counted at the freeze, in acceptance order: each
+    /// poll's pool is built from those whose coins are still unspent at its pool block.
+    kept: Vec<Registration>,
     frozen: bool,
     tree: GlobalTree,
     /// Every root the pool has had since the freeze: a transfer may anchor at any of them.
@@ -403,6 +435,7 @@ impl PoolBuilder {
             registrations: Vec::new(),
             registered: HashSet::new(),
             moved: HashMap::new(),
+            kept: Vec::new(),
             frozen: false,
             tree: GlobalTree::new(),
             roots: HashSet::new(),
@@ -433,9 +466,13 @@ impl PoolBuilder {
         matches!(msg.kind, BoxKind::Registration | BoxKind::Transfer) && msg.poll_prefix == self.id[..8]
     }
 
-    /// Tell the builder the chain spent `nullifier` in a chain block with DAA score `daa`.
+    /// Tell the builder the chain spent `nullifier` in a chain block with DAA score `daa`. A
+    /// standing roll needs every spend after the snapshot; a fixed one only those up to the freeze.
     pub fn note_spent(&mut self, nullifier: [u8; 32], daa: u64) {
-        if !self.frozen && daa > self.roll.snapshot_daa && daa <= self.roll.freeze_daa() {
+        let wanted = if self.roll.standing { true } else { !self.frozen && daa <= self.roll.freeze_daa() };
+        // After the freeze the registered coins are final, and only their spends can change the
+        // pool; before it a spend may come before the registration of its coin.
+        if wanted && daa > self.roll.snapshot_daa && (!self.frozen || self.registered.contains(&nullifier)) {
             self.moved.entry(nullifier).or_insert(daa);
         }
     }
@@ -482,6 +519,9 @@ impl PoolBuilder {
 
     #[cfg(feature = "circuit-core")]
     fn offer_transfer(&mut self, body: &[u8], accepted_daa: u64) -> PoolOffered {
+        if !self.roll.delegation {
+            return PoolOffered::Rejected(RollError::NoDelegation);
+        }
         if !self.frozen || accepted_daa <= self.roll.freeze_daa() {
             return PoolOffered::Rejected(RollError::OutsideWindow);
         }
@@ -526,35 +566,67 @@ impl PoolBuilder {
         self.frozen = true;
         let lock = self.roll.lock_until;
         let regs = std::mem::take(&mut self.registrations);
-        for r in &regs {
+        for r in regs {
             let limit = lock.max(r.accepted_daa);
             if r.nullifiers.iter().any(|n| self.moved.get(n).is_some_and(|&d| d <= limit)) {
                 self.dropped += 1;
                 continue;
             }
             self.counted += 1;
-            self.append(&r.bundle);
+            if self.roll.standing {
+                self.kept.push(r);
+            } else {
+                self.append(&r.bundle);
+            }
         }
         // The empty pool's root is a root too (a pool nobody registered in).
         self.roots.insert(self.tree.anchor().to_bytes());
-        self.moved = HashMap::new();
+        if !self.roll.standing {
+            self.moved = HashMap::new();
+        }
     }
 
-    /// The pool facts as of now (the caller has offered everything up to `block`).
+    /// A standing roll's pool at DAA score `daa`: its kept registrations whose coins have not
+    /// moved by then, in acceptance order. Returns the tree and the records.
+    fn standing_pool(&self, daa: u64) -> (GlobalTree, Vec<Vec<CompactActionRecord>>) {
+        let mut tree = GlobalTree::new();
+        let mut records = Vec::new();
+        for r in &self.kept {
+            if r.nullifiers.iter().any(|n| self.moved.get(n).is_some_and(|&d| d <= daa)) {
+                continue;
+            }
+            for a in &r.bundle.actions {
+                if let Some(cmx) = Option::<orchard::note::ExtractedNoteCommitment>::from(orchard::note::ExtractedNoteCommitment::from_bytes(&a.cmx)) {
+                    let _ = tree.append(cmx);
+                }
+            }
+            records.push(r.bundle.actions.iter().map(CompactActionRecord::from_wire).collect());
+        }
+        (tree, records)
+    }
+
+    /// A standing roll's registrations that stand at `daa` (counted at the freeze, coins not moved
+    /// since), and those that were dropped since the freeze.
+    pub fn standing_at(&self, daa: u64) -> (u64, u64) {
+        let gone = self.kept.iter().filter(|r| r.nullifiers.iter().any(|n| self.moved.get(n).is_some_and(|&d| d <= daa))).count() as u64;
+        (self.kept.len() as u64 - gone, gone)
+    }
+
+    /// The pool facts at chain block `block` with DAA score `daa` (the caller has offered
+    /// everything, and noted every spend, up to it). A standing roll's pool is the one at `daa`.
     pub fn facts(&self, block: [u8; 32], daa: u64) -> Option<PoolFacts> {
         if !self.frozen {
             return None;
         }
         let mut spent: Vec<[u8; 32]> = self.spent.iter().copied().collect();
         spent.sort_unstable();
-        Some(PoolFacts {
-            block,
-            daa,
-            leaves: self.tree.size(),
-            root: self.tree.anchor().to_bytes(),
-            spent: spent.len() as u64,
-            spent_hash: spent_set_hash(&spent),
-        })
+        let (leaves, root) = if self.roll.standing {
+            let (tree, _) = self.standing_pool(daa);
+            (tree.size(), tree.anchor().to_bytes())
+        } else {
+            (self.tree.size(), self.tree.anchor().to_bytes())
+        };
+        Some(PoolFacts { block, daa, leaves, root, spent: spent.len() as u64, spent_hash: spent_set_hash(&spent) })
     }
 
     /// Pool notes spent by transfers, sorted: the spent set a poll voted from the pool counts
@@ -565,11 +637,12 @@ impl PoolBuilder {
         v
     }
 
-    /// The pool's bundles as compact records, in pool order. A voter's device replays them with
-    /// its vote key ([`vote_seed`]) to find its pool notes and build their witnesses, so it never
-    /// asks anyone which note is about to vote.
-    pub fn records(&self) -> &[Vec<CompactActionRecord>] {
-        &self.records
+    /// The pool's bundles as compact records, in pool order, at DAA score `daa` (a standing
+    /// roll's pool depends on it; a fixed pool is the one the builder holds). A voter's device
+    /// replays them with its vote key ([`vote_seed`]) to find its pool notes and build their
+    /// witnesses, so it never asks anyone which note is about to vote.
+    pub fn records_at(&self, daa: u64) -> Vec<Vec<CompactActionRecord>> {
+        if self.roll.standing { self.standing_pool(daa).1 } else { self.records.clone() }
     }
 }
 
@@ -701,6 +774,8 @@ mod tests {
             register_open: 1_001,
             register_close: 5_000,
             lock_until: 8_000,
+            standing: true,
+            delegation: false,
             title: "Roll of December".into(),
         }
     }
@@ -726,6 +801,20 @@ mod tests {
         let mut bad = r.clone();
         bad.register_open = r.snapshot_daa;
         assert_eq!(bad.validate(), Err(PollError::BadWindow));
+        // A standing roll cannot allow delegation; a fixed one can, and they are different rolls.
+        let mut bad = r.clone();
+        bad.delegation = true;
+        assert!(matches!(bad.validate(), Err(PollError::BadSetup(_))));
+        let mut fixed = r.clone();
+        fixed.standing = false;
+        fixed.delegation = true;
+        assert_eq!(Roll::from_bytes(&fixed.to_bytes()), Ok(fixed.clone()));
+        assert_ne!(fixed.id(), r.id());
+        assert_ne!(fixed.intent_hash(), r.intent_hash());
+        let mut unknown = r.to_bytes();
+        let flags_at = 1 + 32 * 2 + 8 * 2 + 32 + 8 + 32 + 8 * 3;
+        unknown[flags_at] = 0x80;
+        assert!(matches!(Roll::from_bytes(&unknown), Err(PollError::BadSetup(_))));
         // Domains are per roll and differ from each other.
         assert_ne!(r.register_domain(), r.transfer_domain());
         assert_ne!(r.register_domain(), no_lock.register_domain());

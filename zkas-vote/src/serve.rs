@@ -78,6 +78,9 @@ pub struct ServeConfig {
     /// List a poll whose snapshot this node cannot check (it no longer keeps that block's tree).
     /// Off by default: a poll with a false snapshot root would count forged ballots here.
     pub list_unchecked: bool,
+    /// List only polls (and their rolls) announced by an intent in this many days of blocks
+    /// before the snapshot (`Node::preannounced`).
+    pub require_intent_days: Option<u64>,
 }
 
 /// A ballot this relay posted, so the same ballot handed in again gets the same answer.
@@ -115,10 +118,10 @@ struct Listed {
     posted: HashMap<[u8; 32], Posted>,
     /// When the shown count last caught up with the chain with nothing wrong.
     current_at: Option<std::time::Instant>,
-    /// Sealed polls: the reveals this escrow holds, by ballot id, and whether they were
-    /// published after the close.
+    /// Sealed polls: the reveals this escrow holds, by ballot id, and which of them it has
+    /// published (after the close; one handed in later is published on a later pass).
     reveals: BTreeMap<[u8; 32], Reveal>,
-    reveals_published: bool,
+    published: std::collections::HashSet<[u8; 32]>,
     /// Roll polls: the pool's records, served to voters.
     pool_records: Option<Arc<Vec<u8>>>,
 }
@@ -137,7 +140,7 @@ impl Listed {
             posted: HashMap::new(),
             current_at: None,
             reveals: BTreeMap::new(),
-            reveals_published: false,
+            published: std::collections::HashSet::new(),
             pool_records: None,
         }
     }
@@ -150,7 +153,7 @@ impl Listed {
     /// Whether a ballot sharing a coin with one already held is refused before posting: only in a
     /// poll where such a ballot can never count (first wins, open, no hold), as the tally does.
     fn refuses_repeats(&self) -> bool {
-        !self.poll.setup.revote && !self.poll.is_sealed() && self.poll.hold_end().is_none()
+        !self.poll.setup.revote && self.poll.hold_end().is_none()
     }
 
     /// Whether a note is held by a ballot this relay posted that is not counted yet.
@@ -261,10 +264,14 @@ fn listed_json(l: &Listed, tip_daa: u64, relay: bool, current: bool, with_ballot
     o.insert("ballots_sealed".into(), json!(count.sealed));
     o.insert("ballots_rejected".into(), json!(count.out));
     o.insert("unreadable_carriers".into(), json!(l.run.unreadable));
+    // Ballots this service's node could not judge (anchored at a block it keeps no tree for):
+    // another node may count them, so a count that differs says so here.
+    let unchecked = l.run.ballots.iter().filter(|b| b.outcome == Offered::Rejected(kaspa_shielded_core::vote::BallotError::AnchorUnchecked)).count();
+    o.insert("ballots_unchecked".into(), json!(unchecked));
     o.insert("relay".into(), json!(relay && current && l.spent.is_some() && l.poll.is_open_at(tip_daa)));
     if l.poll.is_sealed() {
         o.insert("reveals_held".into(), json!(l.reveals.len()));
-        o.insert("reveals_published".into(), json!(l.reveals_published));
+        o.insert("reveals_published".into(), json!(!l.reveals.is_empty() && l.published.len() == l.reveals.len()));
     }
     if let Some(p) = &l.problem {
         o.insert("problem".into(), json!(p));
@@ -417,6 +424,8 @@ async fn rolls(State(app): State<Arc<App>>) -> Json<Value> {
                 "register_close": r.register_close,
                 "lock_until": r.lock_until,
                 "freeze_daa": r.freeze_daa(),
+                "standing": r.standing,
+                "delegation": r.delegation,
                 "tip_daa": tip,
                 "registering": (r.register_open..=r.register_close).contains(&tip),
                 "frozen": tip > r.freeze_daa(),
@@ -631,6 +640,29 @@ async fn load_polls(app: &App) {
         if app.polls.read().await.contains_key(&id) {
             continue;
         }
+        if let Some(days) = app.cfg.require_intent_days {
+            // A roll poll's snapshot is its roll's: the roll is the one announced in advance.
+            let target = match poll.setup.roll {
+                Some(r) => app.rolls.read().await.get(&r).map(|roll| (roll.intent_hash(), roll.snapshot_daa)),
+                None => Some((poll.intent_hash(), poll.snapshot_daa)),
+            };
+            let window = days.saturating_mul(86_400).saturating_mul(app.node.params().bps());
+            let announced = match target {
+                Some((hash, daa)) => app.node.preannounced(hash, daa, daa.saturating_sub(window)).await,
+                None => Ok(None),
+            };
+            match announced {
+                Ok(Some(_)) => {}
+                Ok(None) => {
+                    log::warn!("{}: not listed: no intent announced it before its snapshot (--require-intent-days)", path.display());
+                    continue;
+                }
+                Err(e) => {
+                    log::warn!("{}: not listed yet: {e}", path.display());
+                    continue;
+                }
+            }
+        }
         if let Some(roll) = poll.setup.roll {
             // Checked when its pool is built (`spent_set`): the pool must have the stated facts.
             if !app.rolls.read().await.contains_key(&roll) {
@@ -700,11 +732,12 @@ async fn spent_set(app: &App, poll: &Poll) -> Result<(SpentSet, Option<Vec<u8>>)
     let roll_spent =
         cached_spent(path, roll.snapshot_nullifiers, roll.snapshot_spent_hash, app.node.spent_at_roll_snapshot(&roll, |at, to| log::info!("  daa {at} of {to}"))).await?;
     let (spent, pool) = app.node.check_roll_poll(poll, &roll, &roll_spent).await?;
-    Ok((spent, Some(records_to_bytes(pool.records()))))
+    Ok((spent, Some(records_to_bytes(&pool.records_at(poll.snapshot_daa)))))
 }
 
 /// Publish the reveals this escrow holds for a sealed poll, once the poll has closed (and the
-/// close is past the settle depth), many per carrier. Once only.
+/// close is past the settle depth), many per carrier. Each reveal is published once; one handed in
+/// after an earlier batch, or left over by a failure, goes out on a later pass.
 async fn publish_reveals(app: &App, id: &str) {
     let Some(wallet) = app.relay.as_ref() else { return };
     let tip = app.tip_daa.load(std::sync::atomic::Ordering::Relaxed);
@@ -712,10 +745,14 @@ async fn publish_reveals(app: &App, id: &str) {
         let map = app.polls.read().await;
         let Some(l) = map.get(id) else { return };
         let Some(until) = l.poll.setup.reveal_until else { return };
-        if l.reveals_published || l.reveals.is_empty() || tip <= l.poll.close_daa.saturating_add(SETTLE) || tip.saturating_add(SETTLE) > until {
+        if tip <= l.poll.close_daa.saturating_add(SETTLE) || tip.saturating_add(SETTLE) > until {
             return;
         }
-        (l.poll.clone(), l.reveals.values().copied().collect::<Vec<_>>())
+        let todo: Vec<Reveal> = l.reveals.values().filter(|r| !l.published.contains(&r.ballot)).copied().collect();
+        if todo.is_empty() {
+            return;
+        }
+        (l.poll.clone(), todo)
     };
     let mut wallet = wallet.lock().await;
     if let Err(e) = app.node.advance_wallet(&mut wallet).await {
@@ -728,15 +765,15 @@ async fn publish_reveals(app: &App, id: &str) {
             Ok(txid) => {
                 published += batch.len();
                 log::info!("poll {}: published {} reveal(s) in {}", &id[..16], batch.len(), hex(&txid));
+                if let Some(l) = app.polls.write().await.get_mut(id) {
+                    l.published.extend(batch.iter().map(|r| r.ballot));
+                }
             }
             Err(e) => {
                 log::warn!("poll {}: publishing reveals failed after {published}: {e}; retried next pass", &id[..16]);
                 return;
             }
         }
-    }
-    if let Some(l) = app.polls.write().await.get_mut(id) {
-        l.reveals_published = true;
     }
 }
 

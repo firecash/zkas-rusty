@@ -36,8 +36,8 @@
 
 use super::*;
 use kaspa_shielded_core::vote::{
-    MAX_BALLOT_NOTES, Poll, Reveal, SALT_LEN, SEALED, SNAPSHOT_CHECKPOINT_INTERVAL, VoteBuildError, ballot_id, build_ballot_with, check_ballot,
-    check_ballot_signatures_with, check_sealed_ballot, finalize_ballot, prepare_ballot_with,
+    MAX_BALLOT_NOTES, Poll, Reveal, SALT_LEN, SNAPSHOT_CHECKPOINT_INTERVAL, VoteBuildError, ballot_id, build_ballot_with, check_ballot,
+    check_ballot_signatures_with, check_sealed_ballot, finalize_ballot_with, prepare_ballot_with,
 };
 use zkas_sdk::{PreparedBallot as SdkPreparedBallot, PreparedBallotEnvelope};
 
@@ -540,7 +540,7 @@ pub(crate) async fn finish(Json(req): Json<SubmitReq>) -> Result<Json<FinishResp
     let BallotSession { prepared, poll, choice, salt, .. } = session;
     // Finalizing and the check below verify a Halo 2 proof: off the async runtime.
     let body = tokio::task::spawn_blocking(move || {
-        let body = finalize_ballot(prepared, if salt.is_some() { SEALED } else { choice }, sigs).map_err(|e| format!("{e}"))?;
+        let body = finalize_ballot_with(prepared, &poll, choice, salt.as_ref(), sigs).map_err(|e| format!("{e}"))?;
         // Never hand out a ballot the tally would reject for its own content.
         let checked = match &salt {
             Some(salt) => check_sealed_ballot(&poll, &body, choice, salt),
