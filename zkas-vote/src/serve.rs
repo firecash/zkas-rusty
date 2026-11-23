@@ -23,6 +23,7 @@
 //!   GET  /health
 //!   GET  /polls                 every listed poll with its running count
 //!   GET  /polls/:id             one poll, with every ballot seen
+//!   GET  /rolls                 the voter rolls listed, with their windows
 //!   GET  /polls/:id/pool        a roll poll's pool records (binary), for voters to build witnesses
 //!   POST /polls/:id/ballot      {"ballot_hex": "...", "reveal_hex"?: "..."} -> {"txid": "..."}   (relay)
 //!   POST /polls/:id/reveal      {"reveal_hex": "..."} -> {"held": n}                            (escrow)
@@ -396,6 +397,32 @@ fn load_reveals(dir: &std::path::Path, id: &str) -> BTreeMap<[u8; 32], Reveal> {
         .ok()
         .map(|b| b.chunks_exact(Reveal::LEN).filter_map(Reveal::from_bytes).map(|r| (r.ballot, r)).collect())
         .unwrap_or_default()
+}
+
+/// The voter rolls this service lists (`<name>.roll` files), each with its windows and where the
+/// chain is: a wallet registers while `registering`, and must keep the coins it registered still
+/// until `lock_until`.
+async fn rolls(State(app): State<Arc<App>>) -> Json<Value> {
+    let tip = app.tip_daa.load(std::sync::atomic::Ordering::Relaxed);
+    let rolls = app.rolls.read().await;
+    Json(json!(
+        rolls
+            .values()
+            .map(|r| json!({
+                "id": hex(&r.id()),
+                "title": r.title,
+                "roll_hex": hex(&r.to_bytes()),
+                "snapshot_daa": r.snapshot_daa,
+                "register_open": r.register_open,
+                "register_close": r.register_close,
+                "lock_until": r.lock_until,
+                "freeze_daa": r.freeze_daa(),
+                "tip_daa": tip,
+                "registering": (r.register_open..=r.register_close).contains(&tip),
+                "frozen": tip > r.freeze_daa(),
+            }))
+            .collect::<Vec<_>>()
+    ))
 }
 
 /// A roll poll's pool records, for a voter's device to build its witnesses from (it never asks
@@ -848,6 +875,7 @@ pub async fn serve(node: Node, cfg: ServeConfig) -> Result<(), String> {
         .route("/polls/:id/ballot", post(relay_ballot))
         .route("/polls/:id/reveal", post(escrow_reveal))
         .route("/polls/:id/pool", get(pool_records))
+        .route("/rolls", get(rolls))
         // A four-note ballot is 31 KB of hex; nothing larger is a ballot.
         .layer(axum::extract::DefaultBodyLimit::max(64 * 1024))
         // Public data and a public relay: a wallet page on any origin may use both.

@@ -1063,20 +1063,24 @@ impl Engine {
         self.carrier(sk_hex, &msg, |n| !registered.contains(&n.position), "posting a registration")
     }
 
-    /// This wallet's pool notes for a poll voted from a roll's pool, in groups of up to four.
+    /// This wallet's pool notes for a poll voted from a roll's pool, in groups of up to four,
+    /// leaving out the positions in `exclude_json` (pool notes already voted with). The weight
+    /// and count cover every pool note.
     /// `records_hex` is the pool's records (the vote service's `/polls/:id/pool`); they must lead
     /// to the poll's pool root, so a wrong set yields nothing. The pool notes are found with the
     /// vote key derived from the seed, so this needs the spending key.
-    pub fn pool_weight(&self, sk_hex: &str, poll_hex: &str, records_hex: &str) -> Result<String, String> {
+    pub fn pool_weight(&self, sk_hex: &str, poll_hex: &str, records_hex: &str, exclude_json: &str) -> Result<String, String> {
         let (poll, view) = self.pool_view(sk_hex, poll_hex, records_hex)?;
-        let mut notes: Vec<_> = view.notes().iter().filter(|n| n.value() > 0).collect();
+        let exclude: Vec<u64> = serde_json::from_str(exclude_json).map_err(|e| format!("bad positions: {e}"))?;
+        let all_weight: u128 = view.notes().iter().map(|n| n.value() as u128).sum();
+        let all_notes = view.notes().iter().filter(|n| n.value() > 0).count();
+        let mut notes: Vec<_> = view.notes().iter().filter(|n| n.value() > 0 && !exclude.contains(&n.position)).collect();
         notes.sort_by(|a, b| b.value().cmp(&a.value()).then(a.position.cmp(&b.position)));
-        let weight: u128 = notes.iter().map(|n| n.value() as u128).sum();
         let groups: Vec<serde_json::Value> = notes
             .chunks(kaspa_shielded_core::vote::MAX_BALLOT_NOTES)
             .map(|g| serde_json::json!({ "positions": g.iter().map(|n| n.position).collect::<Vec<_>>(), "weight_sompi": g.iter().map(|n| n.value()).sum::<u64>().to_string() }))
             .collect();
-        Ok(serde_json::json!({ "poll_id": hex::encode(poll.id()), "weight_sompi": weight.to_string(), "notes": notes.len(), "groups": groups }).to_string())
+        Ok(serde_json::json!({ "poll_id": hex::encode(poll.id()), "weight_sompi": all_weight.to_string(), "notes": all_notes, "groups": groups }).to_string())
     }
 
     /// Build a ballot from pool notes (positions from [`Engine::pool_weight`]), signed with the
