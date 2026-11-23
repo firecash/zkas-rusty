@@ -802,11 +802,13 @@ impl Node {
         let id = poll.id();
         let mut out = HashSet::new();
         let mut take = |msg: &BoxMessage| {
+            // The ballot parser knows both layouts (a sealed body carries its commitment before the
+            // bundle); nothing is verified, so this stays a superset.
             if msg.kind == BoxKind::Ballot
                 && msg.poll_prefix == id[..8]
-                && let Some(bundle) = msg.body.get(1..).and_then(|b| ShieldedBundle::from_bytes(b).ok())
+                && let Ok((checked, _)) = parse_ballot(poll, &msg.body)
             {
-                out.extend(bundle.actions.iter().map(|a| a.nullifier));
+                out.extend(checked.nullifiers);
             }
         };
         let start = RpcHash::from_bytes(self.snapshot_below(poll.open_daa).await?.block);

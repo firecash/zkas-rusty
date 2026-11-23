@@ -964,13 +964,19 @@ async fn main() {
                 "counted to daa {} (window {window}): {}",
                 report.counted_to_daa,
                 if report.is_final {
-                    "FINAL"
+                    "FINAL".to_string()
                 } else if report.closed {
-                    "settled, not yet final"
+                    "settled, not yet final".to_string()
                 } else if poll.settles_at().is_none() {
-                    "running (this poll never settles)"
+                    "running (this poll never settles)".to_string()
+                } else if report.counted_to_daa > poll.close_daa {
+                    match (poll.setup.reveal_until, poll.hold_end()) {
+                        (Some(r), _) if report.counted_to_daa <= r => format!("closed; reveals count until daa {r}"),
+                        (_, Some(h)) if report.counted_to_daa <= h => format!("closed; coins are held until daa {h}"),
+                        _ => "closed".to_string(),
+                    }
                 } else {
-                    "still open"
+                    "still open".to_string()
                 }
             );
             if verbose {
