@@ -39,7 +39,7 @@ use axum::{
     http::StatusCode,
     routing::{get, post},
 };
-use kaspa_shielded_core::vote::{BoxMessage, Offered, Poll, Reveal, Standing, ballot_id, check_ballot, check_sealed_ballot, parse_ballot};
+use kaspa_shielded_core::vote::{BoxMessage, Offered, Poll, Reveal, SEALED, Standing, ballot_id, check_ballot, check_sealed_ballot, parse_ballot, seal};
 use kaspa_shielded_core::vote_roll::{Roll, records_to_bytes};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -149,15 +149,23 @@ impl Listed {
         }
     }
 
-    /// Whether a note has voted in a counted ballot (in the shown count or the recount).
-    fn has_voted(&self, nullifier: &[u8; 32]) -> bool {
-        self.run.tally.has_voted(nullifier) || self.recount.as_ref().is_some_and(|r| r.tally.has_voted(nullifier))
+    /// Whether one of these coins is held by a ballot that stands now, in a poll where the first
+    /// ballot of a coin wins: another ballot with it cannot count, so the relay does not pay for
+    /// it. Never in a poll that takes a later ballot over an earlier one.
+    fn taken(&self, nullifiers: &[[u8; 32]]) -> bool {
+        if self.poll.setup.revote {
+            return false;
+        }
+        let mut taken = self.run.tally.taken();
+        if let Some(r) = &self.recount {
+            taken.extend(r.tally.taken());
+        }
+        nullifiers.iter().any(|n| taken.contains(n))
     }
 
-    /// Whether a ballot sharing a coin with one already held is refused before posting: only in a
-    /// poll where such a ballot can never count (first wins, open, no hold), as the tally does.
-    fn refuses_repeats(&self) -> bool {
-        !self.poll.setup.revote && self.poll.hold_end().is_none()
+    /// The commitment of a sealed ballot the count holds.
+    fn commitment_of(&self, ballot: &[u8; 32]) -> Option<[u8; 32]> {
+        self.run.tally.commitment_of(ballot).or_else(|| self.recount.as_ref().and_then(|r| r.tally.commitment_of(ballot)))
     }
 
     /// Whether a note is held by a ballot this relay posted that is not counted yet.
@@ -389,6 +397,13 @@ async fn escrow_reveal(State(app): State<Arc<App>>, Path(id): Path<String>, Json
     if app.tip_daa.load(std::sync::atomic::Ordering::Relaxed) > until {
         return Err(refusal(StatusCode::CONFLICT, "not_open", "the reveals of this poll are over"));
     }
+    // Only a reveal that opens a ballot the count holds is kept: anything else would let anyone
+    // fill the escrow and make the relay pay to publish junk.
+    match l.commitment_of(&reveal.ballot) {
+        None => return Err(refusal(StatusCode::CONFLICT, "unknown_ballot", "the count has not seen this ballot yet; hand the reveal in once the ballot is mined")),
+        Some(c) if (reveal.choice as usize) < l.poll.choices.len() && c == seal(&l.poll.id(), reveal.choice, &reveal.salt) => {}
+        Some(_) => return Err(api_err(StatusCode::BAD_REQUEST, "the reveal does not open this ballot")),
+    }
     if l.reveals.len() >= MAX_REVEALS && !l.reveals.contains_key(&reveal.ballot) {
         return Err(refusal(StatusCode::FORBIDDEN, "no_relay", "this escrow holds as many reveals as it will; publish yours with any wallet"));
     }
@@ -469,6 +484,8 @@ async fn relay_ballot(State(app): State<Arc<App>>, Path(id): Path<String>, Json(
         // The same ballot again (a wallet whose answer was lost tries again): the carrier that
         // already brought it, whoever posted it. Answered even after the poll has closed.
         if let Some(txid) = l.already_posted(&bid) {
+            // A sealed ballot's choice is never in an answer: the ballot's bytes are public once
+            // mined, so anyone could hand them in and read it here.
             let (choice, weight) = match l.posted.get(&bid) {
                 Some(p) => (p.choice, p.weight),
                 None => parse_ballot(&l.poll, &body).map(|(c, _)| (c.choice, c.weight)).unwrap_or((0, 0)),
@@ -524,7 +541,7 @@ async fn relay_ballot(State(app): State<Arc<App>>, Path(id): Path<String>, Json(
     {
         let map = app.polls.read().await;
         let l = map.get(&id).ok_or_else(|| api_err(StatusCode::NOT_FOUND, "no such poll"))?;
-        if unverified.nullifiers.iter().any(|n| (l.refuses_repeats() && l.has_voted(n)) || l.reserved(n)) {
+        if l.taken(&unverified.nullifiers) || unverified.nullifiers.iter().any(|n| l.reserved(n)) {
             return Err(refusal(StatusCode::CONFLICT, "already_voted", "a note of this ballot has already voted in another ballot"));
         }
     }
@@ -545,6 +562,8 @@ async fn relay_ballot(State(app): State<Arc<App>>, Path(id): Path<String>, Json(
             .map_err(|e| api_err(StatusCode::BAD_REQUEST, e.to_string()))?
     };
 
+    // What an answer may say about the choice: nothing, for a sealed ballot (see above).
+    let shown_choice = if poll.is_sealed() { SEALED } else { checked.choice };
     // One relay at a time: the wallet lock also orders the checks below against each other.
     let mut wallet = wallet.lock().await;
     // A ballot this relay posted longer ago than the reservation and the count has not seen: its
@@ -569,11 +588,11 @@ async fn relay_ballot(State(app): State<Arc<App>>, Path(id): Path<String>, Json(
         let l = map.get_mut(&id).ok_or_else(|| api_err(StatusCode::NOT_FOUND, "no such poll"))?;
         // A request for the same ballot that got here first has posted it meanwhile.
         if let Some(txid) = l.already_posted(&bid) {
-            return Ok(posted_json(&txid, checked.weight, checked.choice, true));
+            return Ok(posted_json(&txid, checked.weight, shown_choice, true));
         }
         l.relayed.retain(|_, at| at.elapsed() < RELAY_RESERVE);
         l.posted.retain(|_, p| p.at.elapsed() < RELAY_RESERVE);
-        if checked.nullifiers.iter().any(|n| (l.refuses_repeats() && l.has_voted(n)) || l.reserved(n)) {
+        if l.taken(&checked.nullifiers) || checked.nullifiers.iter().any(|n| l.reserved(n)) {
             return Err(refusal(StatusCode::CONFLICT, "already_voted", "a note of this ballot has already voted in another ballot"));
         }
         if l.relayed_count >= app.cfg.relay_max_per_poll {
@@ -593,13 +612,13 @@ async fn relay_ballot(State(app): State<Arc<App>>, Path(id): Path<String>, Json(
         Ok(txid) => {
             log::info!("relayed a ballot of {} sompi for poll {} in {}", checked.weight, &id[..16], hex(&txid));
             if let Some(l) = map.get_mut(&id) {
-                l.posted.insert(bid, Posted { txid, weight: checked.weight, choice: checked.choice, at: std::time::Instant::now() });
+                l.posted.insert(bid, Posted { txid, weight: checked.weight, choice: shown_choice, at: std::time::Instant::now() });
                 if let Some(r) = reveal {
                     l.reveals.insert(bid, r);
                     save_reveals(&app.cfg.polls_dir, &id, &l.reveals);
                 }
             }
-            Ok(posted_json(&txid, checked.weight, checked.choice, false))
+            Ok(posted_json(&txid, checked.weight, shown_choice, false))
         }
         Err(e) => {
             // Not posted, or not known to be: a carrier whose submit timed out keeps its fee note

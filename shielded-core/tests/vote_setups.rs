@@ -163,10 +163,13 @@ fn holds_and_voting_again() {
     assert_eq!(t.offer(&msg(&lockin, x), 3, spent), Offered::Counted { choice: 0, weight: 60_000 });
     t.offer(&msg(&lockin, y), 4, spent);
     assert_eq!(t.totals(), vec![60_000, 0]);
+    // What a relay asks before paying for another ballot: X's coins are taken while X stands.
+    assert_eq!(t.taken().len(), 2);
     for nf in b1_spends(&c) {
         t.note_spent(nf, 5);
     }
     assert_eq!(t.totals(), vec![0, 0], "the move takes X out and does not bring Y back");
+    assert!(t.taken().is_empty(), "a ballot whose coin moved holds nothing");
     let (_, s) = t.standings();
     assert_eq!((s[0].1, s[1].1), (Standing::Out(BallotError::Moved), Standing::Out(BallotError::AlreadyVoted)));
     assert_eq!(t.offer(&msg(&lockin, z), 6, spent), Offered::Counted { choice: 0, weight: 10_000 });
@@ -295,6 +298,9 @@ fn sealed_ballots_count_only_once_revealed() {
     let id = *t.poll_id();
     assert_eq!(t.offer(&msg(&sealed, fake), 4, spent), Offered::Rejected(BallotError::Invalid));
     assert_eq!(t.offer(&msg(&sealed, ballot_a.clone()), 5, spent), Offered::Sealed { weight: 60_000 });
+    // What a reveal escrow checks a reveal against: the commitment the ballot carries.
+    assert_eq!(t.commitment_of(&ballot_id(&ballot_a)), Some(kaspa_shielded_core::vote::seal(&id, 1, &salt_a)));
+    assert_eq!(t.commitment_of(&[0; 32]), None);
     assert_eq!(t.offer(&msg(&sealed, other_choice), 6, spent), Offered::Rejected(BallotError::AlreadyVoted));
     // B's reveal is mined before B's ballot: it waits for it.
     let reveal_b = Reveal { ballot: ballot_id(&ballot_b), choice: 0, salt: salt_b };

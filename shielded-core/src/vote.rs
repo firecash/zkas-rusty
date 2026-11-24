@@ -1346,6 +1346,26 @@ impl Tally {
         self.held.contains(nullifier)
     }
 
+    /// The coins held by ballots that stand now (counted, or sealed and waiting). In a poll where
+    /// the first ballot of a coin wins, another ballot with one of them cannot count while that
+    /// ballot stands: a relay refuses it before paying. (A ballot whose coins moved no longer
+    /// holds them.)
+    pub fn taken(&self) -> HashSet<[u8; 32]> {
+        let (_, standing) = self.standings();
+        self.entries
+            .iter()
+            .zip(&standing)
+            .filter(|(_, (_, s))| matches!(s, Standing::Counted { .. } | Standing::Sealed { .. }))
+            .flat_map(|(e, _)| e.nullifiers.iter().copied())
+            .collect()
+    }
+
+    /// The commitment of a sealed ballot this tally holds: what a reveal for it must open
+    /// ([`seal`]). A reveal escrow checks a reveal against it before holding it.
+    pub fn commitment_of(&self, ballot: &[u8; 32]) -> Option<[u8; 32]> {
+        self.by_id.get(ballot).and_then(|i| self.entries[*i].commitment)
+    }
+
     /// Whether a message is addressed to this poll (by the 8-byte prefix it carries).
     pub fn wants(&self, msg: &BoxMessage) -> bool {
         matches!(msg.kind, BoxKind::Ballot | BoxKind::Reveal) && msg.poll_prefix == self.id[..8]
