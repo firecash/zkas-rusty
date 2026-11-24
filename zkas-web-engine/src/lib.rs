@@ -1300,7 +1300,15 @@ impl Engine {
             .min_by_key(|n| n.value())
             .ok_or_else(|| {
                 let any = self.db.notes().iter().any(|n| n.position < s && n.value() >= fee);
-                if any {
+                // A coin that may pay exists but arrived after the point this wallet can pay
+                // from: said as what it is, not as "your coins have to stay put".
+                let settling = self.db.notes().iter().any(|n| n.position >= s && n.value() >= fee && may_pay(n) && !self.is_reserved(n.position));
+                if settling {
+                    format!(
+                        "{what} costs a {} ZKAS fee, and the coin that can pay it arrived a few minutes ago and is still settling; try again in about ten minutes",
+                        fee as f64 / 1e8
+                    )
+                } else if any {
                     format!(
                         "{what} costs a {} ZKAS fee, and the only coins that cover it still have to vote or stay registered; receive a coin to pay from",
                         fee as f64 / 1e8

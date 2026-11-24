@@ -283,8 +283,9 @@ enum Cmd {
         /// `--announced-min-weight` to keep made-up polls out of the list.
         #[arg(long)]
         list_announced_since_daa: Option<u64>,
-        /// A poll taken from the chain is shown (and relayed for) once ballots of at least this
-        /// weight, in sompi, stand in it: holders second it by voting with its definition.
+        /// A poll taken from the chain is shown in the list once ballots of at least this weight,
+        /// in sompi, stand in it: holders second it by voting, which a wallet can do with the
+        /// poll's id.
         #[arg(long, default_value_t = 0)]
         announced_min_weight: u64,
         /// Most polls and rolls taken from the chain.

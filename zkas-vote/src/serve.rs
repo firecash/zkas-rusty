@@ -85,9 +85,9 @@ pub struct ServeConfig {
     /// after this DAA score: nobody has to ask the operator. Each goes through the same checks
     /// as a file in the directory (it is written there as `chain-<id>.poll`).
     pub announced_since: Option<u64>,
-    /// A poll taken from the chain shows in the list (and gets the relay) once ballots of at
-    /// least this weight, in sompi, stand in it: holders second it by voting, which they can do
-    /// with the definition alone (`GET /polls/<id>` answers for it meanwhile). 0 lists it at once.
+    /// A poll taken from the chain shows in the list once ballots of at least this weight, in
+    /// sompi, stand in it: holders second it by voting, which they can do with its id alone
+    /// (`GET /polls/<id>` answers and the relay posts for it meanwhile). 0 lists it at once.
     pub announced_min_weight: u64,
     /// Most polls and rolls taken from the chain.
     pub announced_max: usize,
@@ -562,11 +562,10 @@ async fn relay_ballot(State(app): State<Arc<App>>, Path(id): Path<String>, Json(
         if !l.current(app.cfg.tick) {
             return Err(not_posted(StatusCode::SERVICE_UNAVAILABLE, "the count of this poll is catching up with the chain; retry in a few minutes"));
         }
-        // A poll taken from the chain gets the relay once it is seconded: until then anyone
-        // could make this wallet pay for ballots in polls nobody asked for.
-        if !l.shown(app.cfg.announced_min_weight) {
-            return Err(refusal(StatusCode::FORBIDDEN, "no_relay", "this poll is not listed here yet; post your ballot with any wallet"));
-        }
+        // A poll taken from the chain is relayed for before it shows in the list: that is how
+        // holders second it. It costs this wallet nothing an announcer does not pay too: each
+        // made-up poll costs its announcer a fee, and each ballot in it needs coins of at least
+        // the relay's minimum weight that have not voted in it.
         (l.poll.clone(), spent)
     };
     let tip = app.node.tip_daa().await.map_err(|e| not_posted(StatusCode::BAD_GATEWAY, e))?;
