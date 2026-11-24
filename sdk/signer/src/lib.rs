@@ -121,6 +121,17 @@ pub struct BallotAuthorization {
     pub weight: u64,
 }
 
+/// Material a prover gives a signer to authorize one voter-roll registration
+/// ([`kaspa_shielded_core::vote_roll`]): the roll definition, the unsigned registration bundle,
+/// the plaintext of its actions and the spends to authorize.
+#[derive(Clone, Debug)]
+pub struct PreparedRegistration {
+    pub roll: Vec<u8>,
+    pub bundle: ShieldedBundle,
+    pub disclosure: Vec<ActionDisclosure>,
+    pub spend_auth: Vec<SpendAuthRequest>,
+}
+
 #[derive(Debug)]
 pub enum SignerError {
     InvalidSeed,
@@ -156,6 +167,8 @@ pub enum SignerError {
     BallotIntentMismatch(&'static str),
     /// The bundle is not a ballot for the approved poll and choice.
     BallotRejected(BallotError),
+    /// The bundle is not a registration of this wallet's coins on the approved roll.
+    RegistrationRejected(&'static str),
 }
 
 impl core::fmt::Display for SignerError {
@@ -181,6 +194,7 @@ impl core::fmt::Display for SignerError {
             Self::InvalidPoll(error) => write!(f, "refusing to sign: {error}"),
             Self::BallotIntentMismatch(what) => write!(f, "refusing to sign: the envelope's {what} is not the one approved"),
             Self::BallotRejected(error) => write!(f, "refusing to sign: {error}"),
+            Self::RegistrationRejected(why) => write!(f, "refusing to sign the registration: {why}"),
         }
     }
 }
@@ -334,6 +348,68 @@ impl SoftwareSigner {
         }
         Ok(BallotAuthorization { signatures, weight })
     }
+
+    /// Verify and authorize a prepared voter-roll registration.
+    ///
+    /// A registration spends the wallet's coins **under the roll's own domain**, which no chain
+    /// accepts as a payment, so its signatures can never move funds. What the checks protect is
+    /// the voting weight: the registration is for the roll the user approved, on this network,
+    /// anchored at that roll's snapshot, and its whole value goes into ONE pool note that only
+    /// this wallet's vote key for the roll (derived from the seed here) can find and vote with.
+    /// A prover that sent the weight to another key, or made the pool note unreadable, is
+    /// refused. Returns the signatures and the weight registered.
+    pub fn sign_registration(&self, expected_network: &[u8; 32], roll_id: &[u8; 32], prepared: &PreparedRegistration) -> Result<BallotAuthorization, SignerError> {
+        use kaspa_shielded_core::vote_roll::{Roll, registration_sighash, vote_seed};
+        let roll = Roll::from_bytes(&prepared.roll).map_err(|_| SignerError::RegistrationRejected("the roll does not decode"))?;
+        if &roll.network != expected_network {
+            return Err(SignerError::WrongNetwork);
+        }
+        if roll.id() != *roll_id {
+            return Err(SignerError::RegistrationRejected("it is for another roll"));
+        }
+        if roll.register_domain() == *expected_network {
+            return Err(SignerError::WrongNetwork);
+        }
+        let bundle = &prepared.bundle;
+        if bundle.anchor != roll.snapshot_root || bundle.anchor_block != Some(roll.snapshot_block) {
+            return Err(SignerError::RegistrationRejected("it is not anchored at the roll's snapshot"));
+        }
+        if bundle.value_balance != 0 {
+            return Err(SignerError::RegistrationRejected("a registration moves nothing and pays no fee"));
+        }
+        let total = prepared.disclosure.iter().try_fold(0u64, |a, d| a.checked_add(d.spend_value)).ok_or(SignerError::RegistrationRejected("its amounts overflow"))?;
+        if total == 0 {
+            return Err(SignerError::RegistrationRejected("it registers nothing"));
+        }
+        // The pool note goes to the vote key this device derives, whole.
+        let vote = SoftwareSigner::new(vote_seed(&self.seed, &roll.id()))?;
+        let fvk = FullViewingKey::from_bytes(&self.full_viewing_key()).ok_or(SignerError::InvalidViewingKey)?;
+        check_prepared_payment(bundle, &prepared.disclosure, &fvk, &vote.address_bytes(), total, 0).map_err(SignerError::PaymentRejected)?;
+        // ...and the vote key can read it: a pool note with a garbled ciphertext is in the pool
+        // but can never vote.
+        let vote_fvk = FullViewingKey::from_bytes(&vote.full_viewing_key()).ok_or(SignerError::InvalidViewingKey)?;
+        let readable = kaspa_shielded_core::wallet::scan::scan_bundle(&vote_fvk.to_ivk(orchard::keys::Scope::External), bundle).iter().any(|r| r.note.value().inner() == total);
+        if !readable {
+            return Err(SignerError::RegistrationRejected("the pool note does not decrypt with this wallet's vote key"));
+        }
+
+        let message = registration_sighash(&roll, bundle);
+        let action_count = bundle.actions.len();
+        let mut seen = vec![false; action_count];
+        let mut signatures = Vec::with_capacity(prepared.spend_auth.len());
+        for request in &prepared.spend_auth {
+            if request.action_index >= action_count {
+                return Err(SignerError::MissingAction { action_index: request.action_index });
+            }
+            if core::mem::replace(&mut seen[request.action_index], true) {
+                return Err(SignerError::DuplicateAction { action_index: request.action_index });
+            }
+            let signature = sign_spend_auth_from_seed(*self.seed, request.alpha, message)
+                .ok_or(SignerError::InvalidSpendRandomizer { action_index: request.action_index })?;
+            signatures.push(DeviceSignature { action_index: request.action_index, signature });
+        }
+        Ok(BallotAuthorization { signatures, weight: total })
+    }
 }
 
 #[cfg(test)]
@@ -425,6 +501,48 @@ mod tests {
             Err(SignerError::PaymentRejected(PaymentCheckError::ValueImbalance)) => {}
             other => panic!("expected the payment check to run, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn a_registration_is_signed_only_for_the_roll_at_its_snapshot_moving_nothing() {
+        use kaspa_shielded_core::vote_roll::Roll;
+        let roll = Roll {
+            network: [1; 32],
+            snapshot_block: [3; 32],
+            snapshot_daa: 10,
+            snapshot_leaves: 100,
+            snapshot_root: [4; 32],
+            snapshot_nullifiers: 5,
+            snapshot_spent_hash: [6; 32],
+            register_open: 20,
+            register_close: 30,
+            lock_until: 10,
+            standing: true,
+            delegation: false,
+            title: "r".into(),
+        };
+        let bundle = |anchor: [u8; 32], block: Option<[u8; 32]>, value_balance: i64| ShieldedBundle {
+            actions: vec![],
+            flags: 0,
+            value_balance,
+            anchor,
+            proof: vec![],
+            binding_sig: [0; 64],
+            burn: None,
+            anchor_block: block,
+        };
+        let prepared = |b: ShieldedBundle| PreparedRegistration { roll: roll.to_bytes(), bundle: b, disclosure: vec![], spend_auth: vec![] };
+        let signer = SoftwareSigner::new([7; 32]).unwrap();
+        let good = prepared(bundle([4; 32], Some([3; 32]), 0));
+        // Another network, another roll, another anchor, a bundle that moves value: all refused
+        // before anything is signed.
+        assert!(matches!(signer.sign_registration(&[2; 32], &roll.id(), &good), Err(SignerError::WrongNetwork)));
+        assert!(matches!(signer.sign_registration(&[1; 32], &[9; 32], &good), Err(SignerError::RegistrationRejected(_))));
+        assert!(matches!(signer.sign_registration(&[1; 32], &roll.id(), &prepared(bundle([5; 32], Some([3; 32]), 0))), Err(SignerError::RegistrationRejected(_))));
+        assert!(matches!(signer.sign_registration(&[1; 32], &roll.id(), &prepared(bundle([4; 32], None, 0))), Err(SignerError::RegistrationRejected(_))));
+        assert!(matches!(signer.sign_registration(&[1; 32], &roll.id(), &prepared(bundle([4; 32], Some([3; 32]), 5))), Err(SignerError::RegistrationRejected(_))));
+        // Rightly anchored but registering nothing.
+        assert!(matches!(signer.sign_registration(&[1; 32], &roll.id(), &good), Err(SignerError::RegistrationRejected("it registers nothing"))));
     }
 
     fn poll() -> Poll {

@@ -342,6 +342,86 @@ pub fn warm_prover() {
     let _ = kaspa_shielded_core::wallet::build::proving_key();
 }
 
+/// A spending key from hex.
+fn key_from_hex(sk_hex: &str) -> Result<[u8; 32], String> {
+    let sk: [u8; 32] = hex::decode(sk_hex.trim()).ok().and_then(|v| v.try_into().ok()).ok_or("the spending key must be 32 bytes of hex")?;
+    WalletDb::from_seed(sk).ok_or("not a valid spending key")?;
+    Ok(sk)
+}
+
+/// A roll poll and a wallet's pool notes for it: the pool's records replayed with the wallet's
+/// vote key for the roll. The records must lead to the poll's pool root.
+fn pool_view_with(sk: &[u8; 32], poll_hex: &str, records_hex: &str) -> Result<(kaspa_shielded_core::vote::Poll, WalletDb), String> {
+    let bytes = hex::decode(poll_hex.trim()).map_err(|_| "the poll is not hex".to_string())?;
+    let poll = kaspa_shielded_core::vote::Poll::from_bytes(&bytes).map_err(|e| e.to_string())?;
+    if poll.network != genesis() {
+        return Err("this poll belongs to another network".into());
+    }
+    let roll = poll.setup.roll.ok_or("this poll is voted with coins, not from a roll's pool")?;
+    let records = hex::decode(records_hex.trim()).ok().and_then(|b| kaspa_shielded_core::vote_roll::records_from_bytes(&b)).ok_or("the pool records do not parse")?;
+    let mut db = WalletDb::from_seed(kaspa_shielded_core::vote_roll::vote_seed(sk, &roll)).ok_or("not a valid vote key")?;
+    for r in &records {
+        db.ingest_block_compact_with_meta(&[], std::slice::from_ref(r), None);
+    }
+    if db.size() != poll.snapshot_leaves || db.anchor() != poll.snapshot_root {
+        return Err("the pool records do not lead to the poll's pool root".into());
+    }
+    Ok((poll, db))
+}
+
+/// [`Engine::pool_weight`] without a synced wallet: a vote from a roll's pool needs the seed (for
+/// the vote key), the poll and the pool's records, and nothing of the wallet's chain state. A
+/// wallet that reads the chain through a wallet service builds its private votes with this, on
+/// the device, so the service never sees the vote key.
+#[wasm_bindgen]
+pub fn pool_weight_with_key(sk_hex: &str, poll_hex: &str, records_hex: &str, exclude_json: &str) -> Result<String, String> {
+    let sk = key_from_hex(sk_hex)?;
+    let (poll, view) = pool_view_with(&sk, poll_hex, records_hex)?;
+    let exclude: Vec<u64> = serde_json::from_str(exclude_json).map_err(|e| format!("bad positions: {e}"))?;
+    let all_weight: u128 = view.notes().iter().map(|n| n.value() as u128).sum();
+    let all_notes = view.notes().iter().filter(|n| n.value() > 0).count();
+    let mut notes: Vec<_> = view.notes().iter().filter(|n| n.value() > 0 && !exclude.contains(&n.position)).collect();
+    notes.sort_by(|a, b| b.value().cmp(&a.value()).then(a.position.cmp(&b.position)));
+    let groups: Vec<serde_json::Value> = notes
+        .chunks(kaspa_shielded_core::vote::MAX_BALLOT_NOTES)
+        .map(|g| serde_json::json!({ "positions": g.iter().map(|n| n.position).collect::<Vec<_>>(), "weight_sompi": g.iter().map(|n| n.value()).sum::<u64>().to_string() }))
+        .collect();
+    Ok(serde_json::json!({ "poll_id": hex::encode(poll.id()), "weight_sompi": all_weight.to_string(), "notes": all_notes, "groups": groups }).to_string())
+}
+
+/// [`Engine::prepare_pool_ballot`] without a synced wallet (see [`pool_weight_with_key`]).
+#[wasm_bindgen]
+pub fn pool_ballot_with_key(sk_hex: &str, poll_hex: &str, records_hex: &str, choice: u8, positions_json: &str) -> Result<String, String> {
+    use kaspa_shielded_core::vote::{Reveal, SEALED, ballot_id, build_ballot_with, derive_salt};
+    let sk = key_from_hex(sk_hex)?;
+    let (poll, view) = pool_view_with(&sk, poll_hex, records_hex)?;
+    let vote = kaspa_shielded_core::vote_roll::vote_seed(&sk, &poll.setup.roll.expect("a pool view is of a roll poll"));
+    let positions: Vec<u64> = serde_json::from_str(positions_json).map_err(|e| format!("bad positions: {e}"))?;
+    let mut inputs = Vec::with_capacity(positions.len());
+    for (i, p) in positions.iter().enumerate() {
+        if positions[..i].contains(p) {
+            return Err("a pool note is named twice".into());
+        }
+        let n = view.notes().iter().find(|n| n.position == *p).ok_or("this wallet holds no pool note at one of these positions")?;
+        inputs.push((n.note, view.witness_path(n.position).ok_or("a pool note has no path")?));
+    }
+    let weight: u64 = inputs.iter().map(|(n, _)| n.value().inner()).sum();
+    let tag: Vec<u8> = positions.iter().flat_map(|p| p.to_le_bytes()).collect();
+    let salt = poll.is_sealed().then(|| derive_salt(&sk, &poll.id(), &tag));
+    let body = build_ballot_with(vote, inputs, &poll, choice, salt.as_ref(), None).map_err(|e| e.to_string())?;
+    let reveal = salt.map(|salt| hex::encode(Reveal { ballot: ballot_id(&body), choice, salt }.to_bytes()));
+    Ok(serde_json::json!({
+        "poll_id": hex::encode(poll.id()),
+        "choice": choice,
+        "sealed": body[0] == SEALED,
+        "weight_sompi": weight.to_string(),
+        "notes": positions.len(),
+        "ballot_hex": hex::encode(body),
+        "reveal_hex": reveal,
+    })
+    .to_string())
+}
+
 #[wasm_bindgen]
 pub fn address_of_fvk(fvk_hex: &str) -> Result<String, JsValue> {
     address_of_fvk_str(fvk_hex).map_err(err)
@@ -1118,51 +1198,16 @@ impl Engine {
     /// to the poll's pool root, so a wrong set yields nothing. The pool notes are found with the
     /// vote key derived from the seed, so this needs the spending key.
     pub fn pool_weight(&self, sk_hex: &str, poll_hex: &str, records_hex: &str, exclude_json: &str) -> Result<String, String> {
-        let (poll, view) = self.pool_view(sk_hex, poll_hex, records_hex)?;
-        let exclude: Vec<u64> = serde_json::from_str(exclude_json).map_err(|e| format!("bad positions: {e}"))?;
-        let all_weight: u128 = view.notes().iter().map(|n| n.value() as u128).sum();
-        let all_notes = view.notes().iter().filter(|n| n.value() > 0).count();
-        let mut notes: Vec<_> = view.notes().iter().filter(|n| n.value() > 0 && !exclude.contains(&n.position)).collect();
-        notes.sort_by(|a, b| b.value().cmp(&a.value()).then(a.position.cmp(&b.position)));
-        let groups: Vec<serde_json::Value> = notes
-            .chunks(kaspa_shielded_core::vote::MAX_BALLOT_NOTES)
-            .map(|g| serde_json::json!({ "positions": g.iter().map(|n| n.position).collect::<Vec<_>>(), "weight_sompi": g.iter().map(|n| n.value()).sum::<u64>().to_string() }))
-            .collect();
-        Ok(serde_json::json!({ "poll_id": hex::encode(poll.id()), "weight_sompi": all_weight.to_string(), "notes": all_notes, "groups": groups }).to_string())
+        self.own_key(sk_hex)?;
+        pool_weight_with_key(sk_hex, poll_hex, records_hex, exclude_json)
     }
 
     /// Build a ballot from pool notes (positions from [`Engine::pool_weight`]), signed with the
     /// vote key. Same result shape as [`Engine::prepare_ballot`]. Post it through a relay: paying
     /// the carrier from this wallet would show one of its coins beside the vote.
     pub fn prepare_pool_ballot(&mut self, sk_hex: &str, poll_hex: &str, records_hex: &str, choice: u8, positions_json: &str) -> Result<String, String> {
-        use kaspa_shielded_core::vote::{Reveal, SEALED, ballot_id, build_ballot_with, derive_salt};
-        let (poll, view) = self.pool_view(sk_hex, poll_hex, records_hex)?;
-        let sk = self.own_key(sk_hex)?;
-        let vote = kaspa_shielded_core::vote_roll::vote_seed(&sk, &poll.setup.roll.expect("a pool view is of a roll poll"));
-        let positions: Vec<u64> = serde_json::from_str(positions_json).map_err(|e| format!("bad positions: {e}"))?;
-        let mut inputs = Vec::with_capacity(positions.len());
-        for (i, p) in positions.iter().enumerate() {
-            if positions[..i].contains(p) {
-                return Err("a pool note is named twice".into());
-            }
-            let n = view.notes().iter().find(|n| n.position == *p).ok_or("this wallet holds no pool note at one of these positions")?;
-            inputs.push((n.note, view.witness_path(n.position).ok_or("a pool note has no path")?));
-        }
-        let weight: u64 = inputs.iter().map(|(n, _)| n.value().inner()).sum();
-        let tag: Vec<u8> = positions.iter().flat_map(|p| p.to_le_bytes()).collect();
-        let salt = poll.is_sealed().then(|| derive_salt(&sk, &poll.id(), &tag));
-        let body = build_ballot_with(vote, inputs, &poll, choice, salt.as_ref(), None).map_err(|e| e.to_string())?;
-        let reveal = salt.map(|salt| hex::encode(Reveal { ballot: ballot_id(&body), choice, salt }.to_bytes()));
-        Ok(serde_json::json!({
-            "poll_id": hex::encode(poll.id()),
-            "choice": choice,
-            "sealed": body[0] == SEALED,
-            "weight_sompi": weight.to_string(),
-            "notes": positions.len(),
-            "ballot_hex": hex::encode(body),
-            "reveal_hex": reveal,
-        })
-        .to_string())
+        self.own_key(sk_hex)?;
+        pool_ballot_with_key(sk_hex, poll_hex, records_hex, choice, positions_json)
     }
 
     /// The payment that publishes reveals of this wallet's sealed ballots (`reveals_json`: hex of
@@ -1382,27 +1427,6 @@ impl Engine {
             inputs.push((n.note, path));
         }
         Ok(inputs)
-    }
-
-    /// A roll poll and this wallet's pool notes for it: the pool's records replayed with the
-    /// wallet's vote key for the roll. The records must lead to the poll's pool root.
-    fn pool_view(&self, sk_hex: &str, poll_hex: &str, records_hex: &str) -> Result<(kaspa_shielded_core::vote::Poll, WalletDb), String> {
-        let bytes = hex::decode(poll_hex.trim()).map_err(|_| "the poll is not hex".to_string())?;
-        let poll = kaspa_shielded_core::vote::Poll::from_bytes(&bytes).map_err(|e| e.to_string())?;
-        if poll.network != genesis() {
-            return Err("this poll belongs to another network".into());
-        }
-        let roll = poll.setup.roll.ok_or("this poll is voted with coins, not from a roll's pool")?;
-        let sk = self.own_key(sk_hex)?;
-        let records = hex::decode(records_hex.trim()).ok().and_then(|b| kaspa_shielded_core::vote_roll::records_from_bytes(&b)).ok_or("the pool records do not parse")?;
-        let mut db = WalletDb::from_seed(kaspa_shielded_core::vote_roll::vote_seed(&sk, &roll)).ok_or("not a valid vote key")?;
-        for r in &records {
-            db.ingest_block_compact_with_meta(&[], std::slice::from_ref(r), None);
-        }
-        if db.size() != poll.snapshot_leaves || db.anchor() != poll.snapshot_root {
-            return Err("the pool records do not lead to the poll's pool root".into());
-        }
-        Ok((poll, db))
     }
 
     /// Decode a poll definition and require it to be for this network.

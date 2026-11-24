@@ -601,3 +601,216 @@ pub(crate) async fn ballot(
         ballot_hex: hex(&body),
     }))
 }
+
+// ---------------------------------------------------------------------------------------------
+// Voter rolls: registrations.
+//
+// A registration is a proof that spends up to four of the wallet's coins at a roll's snapshot,
+// under the roll's own domain (no chain takes it as a payment), into one pool note for a vote
+// key. The daemon proves it from the viewing key, as it does a ballot; the device gives the
+// address of its vote key for the roll (derived from the seed, never sent here), checks that the
+// whole value goes to that address, and signs. The daemon learns which coins registered, which
+// the chain shows anyway to whoever knows the wallet's coins; it does not get the vote key, so
+// it cannot tell which pool note is the wallet's or how it votes. Votes from the pool are built
+// on the device.
+// ---------------------------------------------------------------------------------------------
+
+use kaspa_shielded_core::vote_roll::{MAX_REGISTRATION_NOTES, Roll, check_registration};
+
+#[derive(Deserialize)]
+pub(crate) struct RollReq {
+    /// The wallet's full viewing key (hex). Required by `/prepare`.
+    #[serde(default)]
+    fvk_hex: Option<String>,
+    /// The roll definition (`Roll::to_bytes`, hex).
+    roll_hex: String,
+    /// `/prepare`: tree positions of the coins to register (one group from `/weight`).
+    #[serde(default)]
+    positions: Vec<u64>,
+    /// `/weight`: positions to leave out (coins already registered on this roll).
+    #[serde(default)]
+    exclude: Vec<u64>,
+    /// `/prepare`: the raw address (43 bytes, hex) of the wallet's vote key for this roll.
+    #[serde(default)]
+    vote_address_hex: Option<String>,
+}
+
+struct RegistrationSession {
+    prepared: PreparedPayment,
+    roll: Roll,
+    weight: u64,
+    created: std::time::Instant,
+    wallet: String,
+}
+
+static REGISTRATION_SESSIONS: Mutex<Option<HashMap<String, RegistrationSession>>> = Mutex::const_new(None);
+
+fn parse_roll(state: &AppState, roll_hex: &str) -> Result<Roll, ApiError> {
+    let bytes = unhex(roll_hex).ok_or_else(|| err(StatusCode::BAD_REQUEST, "roll_hex is not hex"))?;
+    let roll = Roll::from_bytes(&bytes).map_err(|e| err(StatusCode::BAD_REQUEST, format!("invalid roll: {e}")))?;
+    if roll.network != state.genesis.as_bytes() {
+        return Err(err(StatusCode::BAD_REQUEST, "this roll belongs to another network"));
+    }
+    Ok(roll)
+}
+
+fn roll_snapshot(roll: &Roll) -> At {
+    At { block: roll.snapshot_block, daa: roll.snapshot_daa, leaves: roll.snapshot_leaves, root: roll.snapshot_root, later: false }
+}
+
+/// [`check_snapshot`] for a roll's snapshot.
+async fn check_roll_snapshot(state: &AppState, roll: &Roll) -> Result<(), ApiError> {
+    let Some(client) = state.request_client().await else { return Ok(()) };
+    let hash = RpcHash::from_bytes(roll.snapshot_block);
+    let Ok(Ok(ts)) = tokio::time::timeout(SYNC_RPC_TIMEOUT, client.get_shielded_tree_state(Some(hash))).await else { return Ok(()) };
+    if ts.block_hash != hash {
+        return Ok(());
+    }
+    let fs = FrontierState { size: ts.size, leaf: (ts.size > 0).then(|| ts.leaf.as_bytes()), ommers: ts.ommers.iter().map(|h| h.as_bytes()).collect() };
+    let root = GlobalTree::from_state(&fs).ok().map(|t| t.anchor().to_bytes());
+    if ts.daa_score != roll.snapshot_daa || ts.size != roll.snapshot_leaves || root != Some(roll.snapshot_root) {
+        return Err(err(StatusCode::CONFLICT, "the roll's snapshot does not match the chain; do not register on it"));
+    }
+    Ok(())
+}
+
+/// `POST /api/vote/roll/weight`: the coins a tracked wallet holds from a roll's snapshot, as
+/// groups of at most four tree positions (one registration each), without `exclude`.
+pub(crate) async fn roll_weight(State(state): State<Arc<AppState>>, headers: HeaderMap, Json(req): Json<RollReq>) -> Result<Json<serde_json::Value>, ApiError> {
+    if req.exclude.len() > MAX_EXCLUDED {
+        return Err(err(StatusCode::BAD_REQUEST, "too many excluded positions"));
+    }
+    let roll = parse_roll(&state, &req.roll_hex)?;
+    let w = tracked_wallet(&state, &headers).await?;
+    let sel = select(&state, &w, &roll_snapshot(&roll), &[]).await?;
+    let free: Vec<_> = sel.all.iter().filter(|n| !req.exclude.contains(&n.0)).collect();
+    let groups: Vec<serde_json::Value> = free
+        .chunks(MAX_REGISTRATION_NOTES)
+        .take(MAX_GROUPS_LISTED)
+        .map(|g| serde_json::json!({ "positions": g.iter().map(|n| n.0).collect::<Vec<_>>(), "weight_sompi": g.iter().map(|n| n.1).sum::<u64>().to_string() }))
+        .collect();
+    Ok(Json(serde_json::json!({ "roll_id": hex(&roll.id()), "weight_sompi": sel.all_weight.to_string(), "notes": sel.all.len(), "groups": groups })))
+}
+
+/// `POST /api/vote/roll/prepare`: prove one registration from the wallet's viewing key, paying
+/// the registered coins' whole value to the vote address the device names. Returns the unsigned
+/// bundle, the plaintext of its actions (for the device to check where the value goes) and the
+/// spends to sign.
+pub(crate) async fn roll_prepare(State(state): State<Arc<AppState>>, headers: HeaderMap, Json(req): Json<RollReq>) -> Result<Json<serde_json::Value>, ApiError> {
+    use rand::RngCore;
+    let fvk_bytes = req
+        .fvk_hex
+        .as_deref()
+        .and_then(unhex)
+        .and_then(|b| <[u8; FVK_LEN]>::try_from(b.as_slice()).ok())
+        .ok_or_else(|| err(StatusCode::BAD_REQUEST, "fvk_hex must be 96 bytes of hex"))?;
+    let fvk = fvk_from_bytes(&fvk_bytes).ok_or_else(|| err(StatusCode::BAD_REQUEST, "fvk_hex is not a valid full viewing key"))?;
+    let roll = parse_roll(&state, &req.roll_hex)?;
+    let vote_address = req
+        .vote_address_hex
+        .as_deref()
+        .and_then(unhex)
+        .and_then(|b| <[u8; 43]>::try_from(b.as_slice()).ok())
+        .ok_or_else(|| err(StatusCode::BAD_REQUEST, "vote_address_hex must be 43 bytes of hex"))?;
+    if req.positions.is_empty() || req.positions.len() > MAX_REGISTRATION_NOTES {
+        return Err(err(StatusCode::BAD_REQUEST, format!("a registration takes 1 to {MAX_REGISTRATION_NOTES} coins")));
+    }
+    let w = tracked_wallet(&state, &headers).await?;
+    if w.lock().await.db.fvk().to_bytes() != fvk_bytes {
+        return Err(err(StatusCode::FORBIDDEN, "fvk_hex is not the key of the wallet this token addresses"));
+    }
+    check_roll_snapshot(&state, &roll).await?;
+    let _preparing = preparing_guard(&state, &fvk_bytes)?;
+    let sel = select(&state, &w, &roll_snapshot(&roll), &req.positions).await?;
+    let (weight, notes) = (sel.weight, sel.inputs.len());
+    if weight == 0 {
+        return Err(err(StatusCode::CONFLICT, "these coins hold nothing to register"));
+    }
+
+    let _slot = proving_slot(&state).await?;
+    let t = std::time::Instant::now();
+    let (roll_for_proof, inputs) = (roll.clone(), sel.inputs);
+    let prepared = tokio::task::spawn_blocking(move || {
+        let _proving = ProvingGuard::new();
+        kaspa_shielded_core::vote_roll::prepare_registration(&fvk, inputs, &roll_for_proof, vote_address)
+    })
+    .await
+    .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, format!("proof task failed: {e}")))?
+    .map_err(|e| err(StatusCode::BAD_REQUEST, format!("the registration could not be built: {e:?}")))?;
+    log::info!("vote roll prepare: registration of {notes} coin(s) proved in {:.1?}", t.elapsed());
+
+    let spend_auth: Vec<SpendAuthReq> = prepared.spend_auth_requests.iter().map(|(i, alpha)| SpendAuthReq { index: *i, alpha: hex(alpha) }).collect();
+    let disclosure: Vec<ActionDisclosureJson> = prepared
+        .disclosure
+        .iter()
+        .map(|d| ActionDisclosureJson { spend_value: d.spend_value, out_value: d.out_value, out_recipient: hex(&d.out_recipient), out_rseed: hex(&d.out_rseed), rcv: hex(&d.rcv) })
+        .collect();
+    let bundle_hex = hex(&prepared.effects.to_bytes());
+    let mut sid = [0u8; 24];
+    rand::rngs::OsRng.fill_bytes(&mut sid);
+    let session = hex(&sid);
+    {
+        let now = std::time::Instant::now();
+        let mut guard = REGISTRATION_SESSIONS.lock().await;
+        let map = guard.get_or_insert_with(HashMap::new);
+        map.retain(|_, s| now.duration_since(s.created) < PREPARED_TTL);
+        let wallet = hex(&fvk_bytes);
+        let mut own: Vec<(std::time::Instant, String)> = map.iter().filter(|(_, s)| s.wallet == wallet).map(|(id, s)| (s.created, id.clone())).collect();
+        own.sort();
+        for (_, id) in own.iter().take((own.len() + 1).saturating_sub(MAX_BALLOT_SESSIONS_PER_WALLET)) {
+            map.remove(id);
+        }
+        if map.len() >= MAX_BALLOT_SESSIONS {
+            return Err(err(StatusCode::SERVICE_UNAVAILABLE, "too many registrations are waiting for their signatures; retry in a few minutes"));
+        }
+        map.insert(session.clone(), RegistrationSession { prepared, roll: roll.clone(), weight, created: now, wallet });
+    }
+    Ok(Json(serde_json::json!({
+        "session": session,
+        "roll_id": hex(&roll.id()),
+        "weight_sompi": weight.to_string(),
+        "notes": notes,
+        "bundle_hex": bundle_hex,
+        "disclosure": disclosure,
+        "spend_auth": spend_auth,
+    })))
+}
+
+/// `POST /api/vote/roll/finish`: apply the device's signatures and return the registration, to
+/// post to the ballot box (`/api/vote/carrier`, kind `registration`).
+pub(crate) async fn roll_finish(Json(req): Json<SubmitReq>) -> Result<Json<serde_json::Value>, ApiError> {
+    let mut sigs: Vec<(usize, [u8; SIG_LEN])> = Vec::with_capacity(req.sigs.len());
+    for s in &req.sigs {
+        let sig = unhex(&s.sig)
+            .and_then(|b| <[u8; SIG_LEN]>::try_from(b.as_slice()).ok())
+            .ok_or_else(|| err(StatusCode::BAD_REQUEST, "each sig must be 64 bytes of hex"))?;
+        sigs.push((s.index, sig));
+    }
+    let session = {
+        let now = std::time::Instant::now();
+        let mut guard = REGISTRATION_SESSIONS.lock().await;
+        let map = guard.get_or_insert_with(HashMap::new);
+        map.retain(|_, s| now.duration_since(s.created) < PREPARED_TTL);
+        let s = map.get(&req.session).ok_or_else(|| err(StatusCode::NOT_FOUND, "no such prepared registration (expired or already finished)"))?;
+        let mut wanted: Vec<usize> = s.prepared.spend_auth_requests.iter().map(|(i, _)| *i).collect();
+        let mut given: Vec<usize> = sigs.iter().map(|(i, _)| *i).collect();
+        wanted.sort_unstable();
+        given.sort_unstable();
+        if given != wanted {
+            return Err(err(StatusCode::BAD_REQUEST, format!("this registration needs exactly one signature for each of actions {wanted:?}, got {given:?}")));
+        }
+        map.remove(&req.session).expect("present: looked up under the same lock")
+    };
+    let RegistrationSession { prepared, roll, weight, .. } = session;
+    let body = tokio::task::spawn_blocking(move || {
+        let bundle = finalize_payment(prepared, sigs).map_err(|e| format!("{e:?}"))?;
+        let body = bundle.to_bytes();
+        // Never hand out a registration the count would refuse for its own content.
+        check_registration(&roll, &body).map_err(|e| format!("{e}"))?;
+        Ok::<_, String>((body, roll.id()))
+    })
+    .await
+    .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, format!("registration task failed: {e}")))?
+    .map_err(|e| err(StatusCode::BAD_REQUEST, format!("the registration could not be completed with these signatures: {e}")))?;
+    Ok(Json(serde_json::json!({ "roll_id": hex(&body.1), "weight_sompi": weight.to_string(), "registration_hex": hex(&body.0) })))
+}

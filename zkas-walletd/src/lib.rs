@@ -17706,6 +17706,9 @@ pub async fn serve(cfg: Config, mut shutdown: tokio::sync::oneshot::Receiver<()>
         .route("/api/vote/finish", post(vote::finish))
         .route("/api/vote/ballot", post(vote::ballot))
         .route("/api/vote/carrier", post(vote_carrier))
+        .route("/api/vote/roll/weight", post(vote::roll_weight))
+        .route("/api/vote/roll/prepare", post(vote::roll_prepare))
+        .route("/api/vote/roll/finish", post(vote::roll_finish))
         // Multi-party bundles: two or more parties settle atomically in ONE bundle.
         // Served only with --enable-multiparty; each handler re-checks.
         .route("/api/bundle/offer", get(bundle_offer))
