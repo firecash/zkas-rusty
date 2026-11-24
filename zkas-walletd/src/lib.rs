@@ -15436,6 +15436,205 @@ struct SubmitReq {
     sigs: Vec<SubmitSig>,
 }
 
+#[derive(Deserialize)]
+struct VoteCarrierReq {
+    /// 96-byte full viewing key (hex), as in `PrepareReq`.
+    fvk_hex: String,
+    /// What the carrier publishes to the ballot box: `ballot`, `reveals` or `registration`.
+    kind: String,
+    /// The id the message is for (hex): the poll's, or for a registration the roll's.
+    id_hex: String,
+    /// The message body (hex): the finished ballot, the reveals, or the registration.
+    body_hex: String,
+    /// Tree positions of coins that must not pay the fee: coins a vote of this wallet depends on
+    /// and coins that have yet to vote in this poll (a coin spent before it votes can no longer
+    /// vote here). Never overridden: a carrier that only such a coin could pay is refused.
+    avoid_positions: Option<Vec<u64>>,
+}
+
+/// Largest ballot-box message a carrier is prepared for.
+const MAX_CARRIER_BODY: usize = 64 * 1024;
+
+/// `POST /api/vote/carrier`: prepare the payment that publishes a ballot-box message (a finished
+/// ballot, sealed-ballot reveals, a roll registration) from a tracked non-custodial wallet, so a
+/// wallet that uses this service can post its own vote transactions instead of depending on a
+/// relay.
+///
+/// The carrier is an ordinary payment: one settled coin of the wallet in, a zero-value note per
+/// chunk of the message to the ballot box, the rest back to the wallet as change, and the relay
+/// fee. The answer has the shape of `/api/wallet/prepare`; the device checks it as a payment of
+/// 0 to `to` (the first chunk's address) with a fee ceiling, which passes only if every other
+/// output returns to the wallet or is worth nothing, signs, and hands the signatures to
+/// `/api/wallet/submit`. The daemon learns what is published, as it does for a ballot it proves.
+async fn vote_carrier(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<VoteCarrierReq>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    use kaspa_shielded_core::vote::{BoxKind, BoxMessage};
+    use rand::RngCore;
+
+    let fvk_bytes = unhex(&req.fvk_hex)
+        .and_then(|b| <[u8; FVK_LEN]>::try_from(b.as_slice()).ok())
+        .ok_or_else(|| err(StatusCode::BAD_REQUEST, "fvk_hex must be 96 bytes of hex"))?;
+    let kind = match req.kind.as_str() {
+        "ballot" => BoxKind::Ballot,
+        "reveals" => BoxKind::Reveal,
+        "registration" => BoxKind::Registration,
+        _ => return Err(err(StatusCode::BAD_REQUEST, "kind must be ballot, reveals or registration")),
+    };
+    let id = unhex(&req.id_hex).and_then(|b| <[u8; 32]>::try_from(b.as_slice()).ok()).ok_or_else(|| err(StatusCode::BAD_REQUEST, "id_hex must be 32 bytes of hex"))?;
+    let body = unhex(&req.body_hex).filter(|b| !b.is_empty() && b.len() <= MAX_CARRIER_BODY).ok_or_else(|| err(StatusCode::BAD_REQUEST, "body_hex is not a message this service carries"))?;
+    let msg = BoxMessage { kind, poll_prefix: id[..8].try_into().expect("8 bytes"), body };
+    let payees = msg.payees().map_err(|e| err(StatusCode::BAD_REQUEST, format!("the message cannot be carried: {e:?}")))?;
+    if payees.len() > max_payees_per_tx() {
+        return Err(err(StatusCode::BAD_REQUEST, "the message is too long for one transaction"));
+    }
+    let fee = min_relay_fee_for_actions(payees.len() + 1);
+    let avoid = req.avoid_positions.unwrap_or_default();
+    if avoid.len() > MAX_AVOID_POSITIONS {
+        return Err(err(StatusCode::BAD_REQUEST, "too many avoid_positions"));
+    }
+
+    // One preparation per wallet, as for a payment: a second would pick the same coin.
+    let _preparing = {
+        let mut set = state.preparing.lock().map_err(|_| err(StatusCode::INTERNAL_SERVER_ERROR, "prepare tracker poisoned"))?;
+        let guard_key = hex(&fvk_bytes);
+        if set.contains_key(&guard_key) {
+            return Err(err(StatusCode::TOO_MANY_REQUESTS, "another payment from this wallet is still being prepared; retry when it is done"));
+        }
+        set.insert(guard_key.clone(), (std::time::Instant::now(), false));
+        PreparingGuard { state: state.clone(), key: guard_key }
+    };
+
+    let net: [u8; 32] = state.genesis.as_bytes();
+    let not_tracked = || err(StatusCode::CONFLICT, "this key is not tracked by the daemon yet; register it (watch) and retry after it syncs");
+    let token = token_from(&headers, state.allow_default_token).map_err(|_| not_tracked())?;
+    let w = state.get_wallet(&token).await.ok_or_else(not_tracked)?;
+    ensure_canonical_checkpoint(&state, &w).await?;
+    if w.lock().await.db.fvk().to_bytes() != fvk_bytes {
+        return Err(not_tracked());
+    }
+    build_send_cache_off_lock(&state, &token, &w).await;
+
+    let (input, position, anchor_block) = {
+        let mut e = w.lock().await;
+        if e.reorged_strikes > 0 {
+            return Err(err(StatusCode::CONFLICT, "wallet checkpoint is being repaired after a reorg; retry shortly"));
+        }
+        if e.matured_leaves().is_none() {
+            return Err(err(StatusCode::CONFLICT, format!("wallet has not established a matured anchor yet (scanned DAA {}); wait for initial sync", e.scanned)));
+        }
+        let shared_covers = state.chain_tree_size.load(std::sync::atomic::Ordering::Relaxed);
+        let shared_base = state.chain_tree_base.load(std::sync::atomic::Ordering::Relaxed);
+        tokio::task::block_in_place(|| e.advance_spend_witnesses_bounded(shared_covers, shared_base));
+        let cutoff_blue = e.sink_blue.saturating_sub(DEFAULT_ANCHOR_DEPTH + ANCHOR_SLACK);
+        let matured = e
+            .boundaries
+            .iter()
+            .rev()
+            .find(|(bs, _)| *bs <= cutoff_blue)
+            .map(|&(_, lc)| lc)
+            .ok_or_else(|| err(StatusCode::CONFLICT, "no settled point in the chain to pay from yet; retry in a few minutes"))?;
+        let anchor_block = e.send_anchor_block(matured)?;
+        let now = std::time::Instant::now();
+        let (candidates, _stranded) = spend_candidates(&e, matured)?;
+        let covers = candidates.iter().any(|n| n.value() >= fee);
+        // The smallest settled coin that covers the fee, is not kept for a vote and is not held
+        // by another open session.
+        let pick = candidates
+            .iter()
+            .filter(|n| n.value() >= fee && !avoid.contains(&n.position) && e.soft_held.get(&n.position).is_none_or(|until| *until <= now))
+            .min_by_key(|n| n.value())
+            .map(|n| (n.note.clone(), n.position));
+        let Some((note, position)) = pick else {
+            return Err((
+                StatusCode::CONFLICT,
+                Json(serde_json::json!({
+                    "error": if covers {
+                        format!("posting this costs a {} ZKAS fee, and the only settled coins that cover it still have to vote or stay registered; receive a coin to pay from", fee as f64 / SOMPI_PER_ZKAS as f64)
+                    } else {
+                        format!("posting this costs a {} ZKAS fee and no settled coin of this wallet covers it (coins must be about ten minutes old to pay)", fee as f64 / SOMPI_PER_ZKAS as f64)
+                    },
+                    "reserved": covers,
+                })),
+            ));
+        };
+        let path = match tokio::task::block_in_place(|| state.batch_witness_paths(&e.db, &[position], matured)).into_iter().next().flatten() {
+            Some(p) => p,
+            None => tokio::task::block_in_place(|| e.db.witness_path_at(position, matured)).ok_or_else(|| no_witness_err(&e.db, position))?,
+        };
+        e.soft_held.retain(|_, until| *until > now);
+        e.soft_held.insert(position, now + PREPARED_TTL);
+        ((note, path), position, anchor_block)
+    };
+
+    let recoverable = load_wallet_meta(&state.wallet_dir, &token, state.wallet_secret.as_deref()).map(|(_, _, r)| r).unwrap_or(true) && !private_sends(&state.wallet_dir, &token);
+    let release = |state: Arc<AppState>, w: Wallet| async move {
+        let _ = &state;
+        w.lock().await.soft_held.remove(&position);
+    };
+    let permit = match tokio::time::timeout(PREPARE_QUEUE_WAIT, state.prepare_gate.acquire()).await {
+        Ok(Ok(p)) => p,
+        _ => {
+            release(state.clone(), w.clone()).await;
+            return Err(err(StatusCode::SERVICE_UNAVAILABLE, "The daemon is still preparing other payments — please try again in a moment."));
+        }
+    };
+    let fvk = w.lock().await.db.fvk().clone();
+    let ctx = payment_tx_context();
+    let to = payees[0].0;
+    let built = tokio::task::spawn_blocking(move || {
+        let _proving = ProvingGuard::new();
+        kaspa_shielded_core::wallet::build::prepare_payment_multi(&fvk, vec![input], &payees, fee, &net, &ctx, recoverable, anchor_block, &mut rand10::rng())
+    })
+    .await;
+    drop(permit);
+    let payment = match built {
+        Ok(Ok(p)) => p,
+        other => {
+            release(state.clone(), w.clone()).await;
+            return Err(err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                match other {
+                    Ok(Err(e)) => format!("failed to prepare the carrier: {e:?}"),
+                    _ => "proof task failed".to_string(),
+                },
+            ));
+        }
+    };
+
+    let spend_auth: Vec<SpendAuthReq> = payment.spend_auth_requests.iter().map(|(i, alpha)| SpendAuthReq { index: *i, alpha: hex(alpha) }).collect();
+    let disclosure: Vec<ActionDisclosureJson> = payment
+        .disclosure
+        .iter()
+        .map(|d| ActionDisclosureJson { spend_value: d.spend_value, out_value: d.out_value, out_recipient: hex(&d.out_recipient), out_rseed: hex(&d.out_rseed), rcv: hex(&d.rcv) })
+        .collect();
+    let bundle_hex = hex(&payment.effects.to_bytes());
+    let txid = payment_tx(payment.effects.to_bytes()).id().to_string();
+    let mut sid = [0u8; 24];
+    rand::rngs::OsRng.fill_bytes(&mut sid);
+    let session = hex(&sid);
+    {
+        let now = std::time::Instant::now();
+        let mut map = state.prepared.lock().await;
+        map.retain(|_, s| now.duration_since(s.created) < PREPARED_TTL);
+        map.insert(session.clone(), PreparedSession { payment, amount: 0, fee, created: now, token: Some(token), wallet: Some(w), positions: vec![position], request_key: None });
+    }
+    Ok(Json(serde_json::json!({
+        "session": session,
+        "bundle_hex": bundle_hex,
+        "disclosure": disclosure,
+        "spend_auth": spend_auth,
+        "fee_sompi_exact": fee.to_string(),
+        // What the device names as the recipient of its zero-value check.
+        "to": String::from(&Address::new(state.prefix, Version::ShieldedOrchard, &to)),
+        "positions": [position],
+        // The id the transaction will have once signed (signatures are not part of it).
+        "txid": txid,
+    })))
+}
+
 async fn wallet_submit(
     State(state): State<Arc<AppState>>,
     Json(req): Json<SubmitReq>,
@@ -17506,6 +17705,7 @@ pub async fn serve(cfg: Config, mut shutdown: tokio::sync::oneshot::Receiver<()>
         .route("/api/vote/prepare", post(vote::prepare))
         .route("/api/vote/finish", post(vote::finish))
         .route("/api/vote/ballot", post(vote::ballot))
+        .route("/api/vote/carrier", post(vote_carrier))
         // Multi-party bundles: two or more parties settle atomically in ONE bundle.
         // Served only with --enable-multiparty; each handler re-checks.
         .route("/api/bundle/offer", get(bundle_offer))

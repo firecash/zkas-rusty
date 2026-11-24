@@ -1760,6 +1760,109 @@ pub mod build {
         Ok(PreparedPayment { pczt, sighash, effects: effects_wire, value_balance, spend_auth_requests, disclosure })
     }
 
+    /// [`prepare_payment_shaped`] for several payees, in the ordinary shape: the watch-only
+    /// counterpart of [`build_wallet_payment_multi_anchored`]. A wallet service prepares a
+    /// ballot-box carrier with it (`vote::BoxMessage::payees`: zero-value notes whose memos carry
+    /// the message) for the device to check and sign like any payment: the device's check passes
+    /// outputs that return to the wallet or are worth nothing, and bounds the fee.
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare_payment_multi<R: RngCore + CryptoRng>(
+        fvk: &FullViewingKey,
+        inputs: Vec<(Note, MerklePath)>,
+        payees: &[([u8; 43], u64, [u8; 512])],
+        fee: u64,
+        network_domain: &[u8; 32],
+        tx_context: &[u8],
+        recoverable: bool,
+        anchor_block: Option<[u8; 32]>,
+        rng: &mut R,
+    ) -> Result<PreparedPayment, BuildError> {
+        use group::ff::PrimeField;
+        let ovk = recoverable.then(|| fvk.to_ovk(Scope::External));
+
+        let shape = SendShape::LEGACY;
+        let (first_note, first_path) = inputs.first().ok_or(BuildError::Empty)?;
+        if payees.is_empty() {
+            return Err(BuildError::Empty);
+        }
+        let mut paid: u64 = 0;
+        let mut recipients = Vec::with_capacity(payees.len());
+        for (addr, amount, memo) in payees {
+            let r = Option::<Address>::from(Address::from_raw_address_bytes(addr)).ok_or(BuildError::Empty)?;
+            paid = paid.checked_add(*amount).ok_or(BuildError::Empty)?;
+            recipients.push((r, *amount, *memo));
+        }
+        let n_payees = recipients.len();
+        let change_addr = shape.change_address(fvk);
+        let total_in: u64 = inputs.iter().map(|(n, _)| n.value().inner()).sum();
+        let change = total_in.checked_sub(paid).and_then(|v| v.checked_sub(fee)).ok_or(BuildError::Empty)?;
+        let anchor = first_path.root(ExtractedNoteCommitment::from(first_note.commitment()));
+
+        let mut builder = Builder::new(shape.bundle_type(), crate::verify::BUNDLE_VERSION, orchard::bundle::Flags::ENABLED, anchor).expect("orchard v2 ENABLED flags are always representable");
+        let n_spends = inputs.len();
+        for (note, merkle_path) in inputs {
+            builder.add_spend(fvk.clone(), note, merkle_path).map_err(|e| BuildError::Builder(format!("{e:?}")))?;
+        }
+        for (recipient, amount, memo) in recipients {
+            builder
+                .add_output(ovk.clone(), recipient, NoteValue::from_raw(amount), memo)
+                .map_err(|e| BuildError::Builder(format!("{e:?}")))?;
+        }
+        if change > 0 {
+            builder
+                .add_output(ovk.clone(), change_addr, NoteValue::from_raw(change), [0u8; 512])
+                .map_err(|e| BuildError::Builder(format!("{e:?}")))?;
+        }
+
+        let pk = proving_key();
+        let (mut pczt, _meta) = builder.build_for_pczt(&mut *rng).map_err(|e| BuildError::Builder(format!("{e:?}")))?;
+        if pczt.actions().len() > shape.padded_actions(n_spends, n_payees + 1) {
+            return Err(BuildError::Builder("the bundle has more actions than its spends and outputs need".into()));
+        }
+        pczt.create_proof(pk, &mut *rng).map_err(|e| BuildError::Proof(format!("{e:?}")))?;
+
+        let effects = pczt.extract_effects::<i64>().map_err(|e| BuildError::Proof(format!("{e:?}")))?.ok_or(BuildError::Empty)?;
+        let value_balance = *effects.value_balance();
+        let mut effects_wire = to_wire(&effects, |_| [0u8; 64], Vec::new(), [0u8; 64]);
+        if let Some(block) = anchor_block {
+            effects_wire.set_anchor_block(block);
+        }
+        let sighash = crate::verify::sighash(&effects_wire, network_domain, tx_context);
+
+        // Classify each action: throwaway dummy (server signs) vs real spend (device signs).
+        let mut dummies: Vec<(usize, SpendingKey)> = Vec::new();
+        let mut spend_auth_requests: Vec<(usize, [u8; 32])> = Vec::new();
+        for (i, action) in pczt.actions().iter().enumerate() {
+            let spend = action.spend();
+            if let Some(sk) = spend.dummy_sk() {
+                dummies.push((i, sk.clone()));
+            } else if let Some(alpha) = spend.alpha() {
+                spend_auth_requests.push((i, alpha.to_repr()));
+            }
+        }
+        for (i, sk) in dummies {
+            let ask = SpendAuthorizingKey::from(&sk);
+            pczt.actions_mut()[i].sign(sighash, &ask, &mut *rng).map_err(|e| BuildError::Proof(format!("{e:?}")))?;
+        }
+
+        // Disclose each action's plaintext so the device can verify the payment instead
+        // of blind-signing a hash it cannot interpret.
+        let mut disclosure = Vec::with_capacity(pczt.actions().len());
+        for action in pczt.actions().iter() {
+            let out = action.output();
+            let spend = action.spend();
+            disclosure.push(ActionDisclosure {
+                spend_value: spend.value().map(|v| v.inner()).unwrap_or(0),
+                out_value: out.value().ok_or(BuildError::Empty)?.inner(),
+                out_recipient: out.recipient().ok_or(BuildError::Empty)?.to_raw_address_bytes(),
+                out_rseed: *out.rseed().ok_or(BuildError::Empty)?.as_bytes(),
+                rcv: action.rcv().clone().ok_or(BuildError::Empty)?.to_bytes(),
+            });
+        }
+
+        Ok(PreparedPayment { pczt, sighash, effects: effects_wire, value_balance, spend_auth_requests, disclosure })
+    }
+
     /// DEVICE role (spend key only): produce the RedPallas spend-auth signature for one
     /// real spend, from its `alpha` randomizer and the payment sighash.
     pub fn sign_spend_auth(ask: &SpendAuthorizingKey, alpha: [u8; 32], sighash: [u8; 32]) -> Option<[u8; 64]> {
@@ -2287,6 +2390,52 @@ pub mod build {
                 check_prepared_payment(&good.effects, &good.disclosure, &keys.fvk, &other, 6_000, 1_000),
                 Err(PaymentCheckError::UnexpectedRecipient(_))
             ));
+        }
+
+        /// A ballot-box carrier prepared by a wallet service for a device to sign: several
+        /// zero-value notes whose memos carry a message, change back to the wallet. The device's
+        /// ordinary payment check passes it as "0 to the first chunk's address" with the fee it
+        /// bounds, and refuses the same shape once any chunk carries value or the change goes
+        /// elsewhere. The finished bundle verifies and the message reads back from its outputs.
+        #[test]
+        fn a_carrier_prepared_for_a_device_passes_the_payment_check_and_carries_its_message() {
+            use crate::vote::{BoxKind, BoxMessage};
+            let keys = ShieldedKeys::from_seed([21u8; 32]).unwrap();
+            let net = [0x77u8; 32];
+            let ctx = b"zkas-carrier";
+            let rho = Option::<Rho>::from(Rho::from_bytes(&canon(7))).unwrap();
+            let rseed = Option::<RandomSeed>::from(RandomSeed::from_bytes(canon(8), &rho)).unwrap();
+            let note = Option::<Note>::from(Note::from_parts(keys.address(), NoteValue::from_raw(50_000), rho, rseed, orchard::note::NoteVersion::V2)).unwrap();
+            let auth_path: [MerkleHashOrchard; 32] = core::array::from_fn(|i| <MerkleHashOrchard as Hashable>::empty_root(Level::from(i as u8)));
+            let merkle_path = MerklePath::from_parts(0, auth_path);
+
+            // Three chunks' worth of message.
+            let msg = BoxMessage { kind: BoxKind::Ballot, poll_prefix: [9; 8], body: (0..1_200u32).map(|i| (i % 251) as u8).collect() };
+            let payees = msg.payees().unwrap();
+            assert_eq!(payees.len(), 3);
+            let fee = 4_000;
+            let prepared = prepare_payment_multi(&keys.fvk, vec![(note.clone(), merkle_path.clone())], &payees, fee, &net, ctx, true, None, &mut rand::rng()).unwrap();
+            assert_eq!(prepared.value_balance, fee as i64);
+            let to = payees[0].0;
+            check_prepared_payment(&prepared.effects, &prepared.disclosure, &keys.fvk, &to, 0, fee).expect("a carrier is a payment of nothing plus a fee");
+            // A larger fee than the one checked for is refused.
+            assert!(matches!(check_prepared_payment(&prepared.effects, &prepared.disclosure, &keys.fvk, &to, 0, fee - 1), Err(PaymentCheckError::FeeMismatch { .. })));
+
+            // A hostile service that puts value on a chunk (to an address it can spend from) is refused.
+            let attacker = ShieldedKeys::from_seed([66u8; 32]).unwrap().address().to_raw_address_bytes();
+            let mut evil_payees = payees.clone();
+            evil_payees[1] = (attacker, 40_000, evil_payees[1].2);
+            let evil = prepare_payment_multi(&keys.fvk, vec![(note, merkle_path)], &evil_payees, fee, &net, ctx, true, None, &mut rand::rng()).unwrap();
+            assert!(matches!(check_prepared_payment(&evil.effects, &evil.disclosure, &keys.fvk, &to, 0, fee), Err(PaymentCheckError::UnexpectedRecipient(_))));
+
+            // Device signs; the bundle verifies; the message reads back from what the box received.
+            let ask = SpendAuthorizingKey::from(&keys.sk);
+            let sigs: Vec<(usize, [u8; 64])> = prepared.spend_auth_requests.iter().map(|(i, alpha)| (*i, sign_spend_auth(&ask, *alpha, prepared.sighash).unwrap())).collect();
+            let disclosure = prepared.disclosure.clone();
+            let wire = finalize_payment(prepared, sigs).unwrap();
+            crate::verify::verify_bundle(&wire, &sighash(&wire, &net, ctx)).expect("the signed carrier verifies");
+            assert_eq!(disclosure.iter().filter(|d| payees.iter().any(|p| p.0 == d.out_recipient) && d.out_value == 0).count(), 3);
+            assert_eq!(BoxMessage::read(&wire).expect("addressed to the box").expect("readable"), msg);
         }
 
         /// The reusable non-custodial API end to end, WITH change (so the bundle carries
