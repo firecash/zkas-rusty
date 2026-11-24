@@ -219,6 +219,10 @@ enum Cmd {
         /// Vote the smallest notes first (default: the largest).
         #[arg(long)]
         smallest_first: bool,
+        /// Let the carrier's fee be paid with a coin the vote depends on. For tests of the hold
+        /// rule only: in a poll that holds its coins this takes the ballot out.
+        #[arg(long, hide = true)]
+        fee_from_voted: bool,
     },
     /// Post ballots built elsewhere (files written by `cast --out`). Paid by the wallet on stdin.
     Post {
@@ -345,6 +349,10 @@ enum Cmd {
         /// Register the smallest coins first (default: the largest).
         #[arg(long)]
         smallest_first: bool,
+        /// Let the carrier's fee be paid with a registered coin. For tests of the lock only: it
+        /// drops the registration.
+        #[arg(long, hide = true)]
+        fee_from_registered: bool,
     },
     /// The roll's pool, built from the chain: registrations counted, dropped and refused, and the
     /// facts at the last chain block below `--below-daa` (or the tip).
@@ -751,16 +759,23 @@ async fn main() {
                 println!("partial: this node does not serve history from genesis, so older notes are missing");
             }
         }
-        Cmd::Cast { poll, choice, seed_stdin, ballots, min_note, out, reveals, roll, roll_spent_file, smallest_first } => {
+        Cmd::Cast { poll, choice, seed_stdin, ballots, min_note, out, reveals, roll, roll_spent_file, smallest_first, fee_from_voted } => {
             let poll = read_poll(&poll);
             let choice = choice_index(&poll, &choice);
             let seed = read_seed(seed_stdin);
             // Whose notes vote, and at which tree.
+            // Notes the carrier must not pay with: ones a vote depends on staying unspent.
+            let mut keep: std::collections::HashSet<[u8; 32]> = Default::default();
             let (signer, view, anchor) = match poll.setup.roll {
                 Some(rid) => {
                     let roll = read_roll(&roll.unwrap_or_else(|| fatal("a roll poll needs --roll")));
                     if roll.id() != rid {
                         fatal("--roll is not this poll's roll");
+                    }
+                    // Registered coins of a roll that still depends on them (a standing roll always
+                    // does; a fixed one until its pool forms).
+                    if roll.standing || ok(node.tip_daa().await) <= roll.freeze_daa() {
+                        keep.extend(ok(node.registered_nullifiers(&roll).await));
                     }
                     let spent = roll_spent(&node, &roll, &roll_spent_file).await;
                     let (_, pool) = ok(node.check_roll_poll(&poll, &roll, &spent).await);
@@ -795,6 +810,12 @@ async fn main() {
             let mut groups = ok(view.ballot_groups_ordered(min_note, &voted, smallest_first));
             let (all_notes, all_weight) = (view.db.notes().len(), view.weight());
             groups.truncate(ballots);
+            if poll.hold_end().is_some() {
+                // In a poll that holds its coins a carrier paid with a voted coin takes that
+                // ballot out: neither this cast's coins nor ones in ballots already posted pay.
+                keep.extend(view.group_nullifiers(min_note, &voted, smallest_first, groups.len()));
+                keep.extend(ok(node.posted_nullifiers(&poll).await));
+            }
             if groups.is_empty() {
                 fatal(if already > 0 { "every note this wallet can vote with has already voted" } else { "this wallet has nothing to vote with in this poll" });
             }
@@ -842,7 +863,12 @@ async fn main() {
                         eprintln!("warning: posting from this wallet links the vote to it for anyone who knows its coins; use --out and a relay to keep it unlinked");
                     }
                     let messages: Vec<BoxMessage> = built.into_iter().map(|(b, _)| BoxMessage::ballot(&id, b)).collect();
-                    for txid in ok(node.post(seed, &messages).await) {
+                    if fee_from_voted && keep.is_empty() {
+                        // A poll without a hold on a roll without a lock keeps nothing by itself:
+                        // the test then pays with one of this cast's own coins.
+                        keep.extend(view.group_nullifiers(min_note, &voted, smallest_first, messages.len()));
+                    }
+                    for txid in ok(node.post_with(seed, &messages, &keep, fee_from_voted).await) {
                         println!("posted in transaction {}", hex(&txid));
                     }
                 }
@@ -884,7 +910,9 @@ async fn main() {
             }
             let seed = read_seed(seed_stdin);
             let messages: Vec<BoxMessage> = all.chunks(Reveal::PER_MESSAGE).map(|c| BoxMessage::reveals(&poll.id(), c)).collect();
-            for txid in ok(node.post(seed, &messages).await) {
+            // A poll that still holds its coins: the reveal's fee is not paid with a voted coin.
+            let keep = if poll.hold_end().is_some_and(|end| tip <= end) { ok(node.posted_nullifiers(&poll).await) } else { Default::default() };
+            for txid in ok(node.post_keeping(seed, &messages, &keep).await) {
                 println!("revealed in transaction {}", hex(&txid));
             }
         }
@@ -1058,7 +1086,7 @@ async fn main() {
             let txids = ok(node.post(seed, &[roll.announce()]).await);
             println!("announced in transaction {}", hex(&txids[0]));
         }
-        Cmd::Register { roll, seed_stdin, registrations, min_note, notes, smallest_first } => {
+        Cmd::Register { roll, seed_stdin, registrations, min_note, notes, smallest_first, fee_from_registered } => {
             let roll = read_roll(&roll);
             if !(1..=4).contains(&notes) {
                 fatal("--notes is 1 to 4");
@@ -1076,11 +1104,20 @@ async fn main() {
             }
             // Coins already in a posted registration would void the new one: leave them out. The
             // view holds coins unspent at the snapshot; one spent since would be dropped anyway.
-            let mut groups = ok(view.ballot_groups_ordered(min_note, &Default::default(), smallest_first));
+            let registered = ok(node.registered_nullifiers(&roll).await);
+            let already = view.db.notes().iter().filter(|n| registered.contains(&n.nullifier())).count();
+            let mut groups = ok(view.ballot_groups_ordered(min_note, &registered, smallest_first));
             groups.truncate(registrations);
             if groups.is_empty() {
-                fatal("this wallet held nothing at the roll's snapshot");
+                fatal(if already > 0 { "every coin this wallet held at the roll's snapshot is already registered" } else { "this wallet held nothing at the roll's snapshot" });
             }
+            if already > 0 {
+                println!("{already} of this wallet's coins are already registered and are left out");
+            }
+            // The carriers are never paid with a registered coin, old or new: spending one inside
+            // the lock (or at any time, on a standing roll) drops its registration.
+            let mut keep = registered.clone();
+            keep.extend(view.group_nullifiers(min_note, &registered, smallest_first, groups.len()));
             let mut messages = Vec::new();
             for g in groups {
                 let total: u64 = g.iter().map(|(n, _)| n.value().inner()).sum();
@@ -1089,10 +1126,22 @@ async fn main() {
                 let bundle = build_registration(seed, g, &roll, &parts).unwrap_or_else(|e| fatal(format!("building the registration failed: {e:?}")));
                 messages.push(roll.registration_message(&bundle));
             }
-            if roll.has_lock() {
+            if roll.standing {
+                println!("standing roll: keep these coins unspent; a registration whose coins move stops voting in later polls");
+            } else if roll.has_lock() {
                 println!("lock: keep these coins unspent through daa {}, or the registration is dropped", roll.lock_until);
             }
-            for txid in ok(node.post(seed, &messages).await) {
+            // Replaying the wallet and proving took minutes: check the window again before paying.
+            // A carrier mined after the close is refused by every count, and its fee is gone.
+            let tip = ok(node.tip_daa().await);
+            let margin = node.params().bps() * 120;
+            if tip.saturating_add(margin) > roll.register_close {
+                fatal(format!(
+                    "registration closes at daa {} and the chain is at {tip}: too close to post safely (a carrier mined after the close does not count). Nothing was posted.",
+                    roll.register_close
+                ));
+            }
+            for txid in ok(node.post_with(seed, &messages, &keep, fee_from_registered).await) {
                 println!("posted in transaction {}", hex(&txid));
             }
         }

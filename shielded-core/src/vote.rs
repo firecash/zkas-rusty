@@ -523,6 +523,12 @@ fn intent_hash(kind: &[u8], blank_bytes: &[u8]) -> [u8; 32] {
 /// `target_daa` and its snapshot is that block. Only the earliest counts: a creator who posted
 /// intents for one definition at several targets could otherwise pick, afterwards, the target whose
 /// snapshot suits them. Wallets can list only pre-announced polls.
+///
+/// What an intent does NOT stop: a creator announcing several definitions that differ in a detail
+/// (a word of the title), each with its own target, and following through on one. Every candidate
+/// snapshot was still public before it existed, and the unused announcements stay on chain for
+/// anyone to see; a lister that shows polls from their intent on turns the trick into visible
+/// clutter. No rule on chain data alone can tell one creator's variants from different polls.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Intent {
     /// [`Poll::intent_hash`] or [`crate::vote_roll::Roll::intent_hash`].
@@ -1131,10 +1137,15 @@ pub fn check_sealed_ballot(poll: &Poll, body: &[u8], choice: u8, salt: &[u8; SAL
     Ok(checked)
 }
 
+/// Most ballots a tally keeps early reveals for (reveals mined before the ballot they open).
+const MAX_EARLY_REVEALS: usize = 100_000;
+
 /// One ballot the tally holds: everything about it that the count needs.
 #[derive(Clone, Debug)]
 struct Entry {
     id: [u8; 32],
+    /// DAA score of the chain block that accepted the ballot's carrier.
+    accepted_daa: u64,
     weight: u64,
     nullifiers: Vec<[u8; 32]>,
     /// `None` while a sealed ballot waits for its reveal.
@@ -1235,26 +1246,37 @@ impl Tally {
 
     /// The count as it stands, and each ballot's standing in acceptance order.
     ///
-    /// The rules, applied to every ballot held, in acceptance order:
-    /// 1. A ballot whose coins moved inside the hold is out, whenever the move came, and its coins
-    ///    are free: its other coins may count in a later ballot.
-    /// 2. Among the rest, a ballot that shares a coin with an earlier one is out (first wins), or
-    ///    puts that earlier ballot out (when the poll allows voting again). Sealed ballots take
-    ///    part like open ones: they were verified when posted.
+    /// Every ballot's standing is decided AS OF ITS OWN ACCEPTANCE, in acceptance order; what
+    /// happens later can only take a ballot out, never bring another one in:
+    /// 1. A ballot that shares a coin with an earlier ballot that was standing when it was
+    ///    accepted is out (first wins), or puts that earlier ballot out (when the poll allows
+    ///    voting again). Sealed ballots take part like open ones: they were verified when posted.
+    /// 2. A ballot whose coins move inside the hold is out from the move on. Its coins are free
+    ///    for ballots accepted AFTER the move only. (Were they free for earlier ballots too, a
+    ///    voter could post ballots for two choices on one coin, each with its own dust coin, and
+    ///    pick between them after the close by moving one dust coin.)
     /// 3. A sealed ballot that stands counts once revealed; until then its weight is shown apart.
     pub fn standings(&self) -> (Count, Vec<([u8; 32], Standing)>) {
         let n = self.entries.len();
         let hold = self.poll.hold_end();
-        let moved = |e: &Entry| hold.is_some_and(|end| e.nullifiers.iter().any(|nf| self.moved.get(nf).is_some_and(|&d| d <= end)));
+        // When a ballot's first coin moved inside the hold, if one did.
+        let moved_at = |e: &Entry| -> Option<u64> { hold.and_then(|end| e.nullifiers.iter().filter_map(|nf| self.moved.get(nf).copied().filter(|&d| d <= end)).min()) };
+        let moves: Vec<Option<u64>> = self.entries.iter().map(moved_at).collect();
         let mut standing: Vec<Standing> = Vec::with_capacity(n);
+        // The ballot that holds each coin: the last one that stood on it. It may have moved since;
+        // it then still holds the coin against ballots accepted up to its move.
         let mut owner: HashMap<[u8; 32], usize> = HashMap::new();
         for (i, e) in self.entries.iter().enumerate() {
-            if moved(e) {
+            // A ballot whose coin had already moved when it was accepted never stood.
+            if moves[i].is_some_and(|m| m < e.accepted_daa) {
                 standing.push(Standing::Out(BallotError::Moved));
                 continue;
             }
+            // Earlier ballots on these coins that were standing when this one was accepted (a
+            // move in the very block that accepted this ballot counts as not yet made).
             let earlier: Vec<usize> = {
-                let mut v: Vec<usize> = e.nullifiers.iter().filter_map(|nf| owner.get(nf).copied()).collect();
+                let mut v: Vec<usize> =
+                    e.nullifiers.iter().filter_map(|nf| owner.get(nf).copied()).filter(|&k| moves[k].is_none_or(|m| m >= e.accepted_daa)).collect();
                 v.sort_unstable();
                 v.dedup();
                 v
@@ -1267,18 +1289,20 @@ impl Tally {
                 for j in earlier {
                     standing[j] = Standing::Out(BallotError::Replaced);
                     for nf in &self.entries[j].nullifiers {
-                        owner.remove(nf);
+                        if owner.get(nf) == Some(&j) {
+                            owner.remove(nf);
+                        }
                     }
                 }
             }
             for nf in &e.nullifiers {
                 owner.insert(*nf, i);
             }
-            // A sealed ballot was verified when posted and holds its coins like any other; it
-            // counts once revealed.
-            standing.push(match e.choice {
-                Some(choice) => Standing::Counted { choice, weight: e.weight },
-                None => Standing::Sealed { weight: e.weight },
+            standing.push(match (moves[i], e.choice) {
+                (Some(_), _) => Standing::Out(BallotError::Moved),
+                (None, Some(choice)) => Standing::Counted { choice, weight: e.weight },
+                // Verified when posted; it holds its coins like any other and counts once revealed.
+                (None, None) => Standing::Sealed { weight: e.weight },
             });
         }
         let mut count = Count { totals: vec![0; self.poll.choices.len()], out: self.refused, ..Count::default() };
@@ -1408,7 +1432,14 @@ impl Tally {
             return Offered::Rejected(BallotError::AlreadyVoted);
         }
         let sealed = checked.choice == SEALED;
-        let entry = Entry { id, weight: checked.weight, nullifiers: checked.nullifiers, choice: (!sealed).then_some(checked.choice), commitment: checked.commitment };
+        let entry = Entry {
+            id,
+            accepted_daa,
+            weight: checked.weight,
+            nullifiers: checked.nullifiers,
+            choice: (!sealed).then_some(checked.choice),
+            commitment: checked.commitment,
+        };
         self.held.extend(entry.nullifiers.iter().copied());
         self.by_id.insert(id, self.entries.len());
         self.entries.push(entry);
@@ -1441,10 +1472,13 @@ impl Tally {
             last = if self.by_id.contains_key(&reveal.ballot) {
                 self.open(reveal.ballot, reveal.choice, &reveal.salt)
             } else {
-                // A reveal that came before its ballot waits for it (a few per ballot at most).
-                let pending = self.early_reveals.entry(reveal.ballot).or_default();
-                if pending.len() < 8 {
-                    pending.push((reveal.choice, reveal.salt));
+                // A reveal that came before its ballot waits for it: a few per ballot at most, and
+                // a bounded number in all (each costs its poster a share of a carrier fee).
+                if self.early_reveals.len() < MAX_EARLY_REVEALS || self.early_reveals.contains_key(&reveal.ballot) {
+                    let pending = self.early_reveals.entry(reveal.ballot).or_default();
+                    if pending.len() < 8 {
+                        pending.push((reveal.choice, reveal.salt));
+                    }
                 }
                 Offered::Rejected(BallotError::UnknownBallot)
             };

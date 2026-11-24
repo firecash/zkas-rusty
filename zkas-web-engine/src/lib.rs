@@ -388,6 +388,10 @@ pub struct Engine {
     mempool: Preview,
     /// The matured anchor (see [`Engine::set_anchor`]): leaf count, block, tree root.
     anchor: Option<(u64, [u8; 32], [u8; 32])>,
+    /// Coins a vote depends on staying unspent ([`Engine::set_reserved`]): leaf position and the
+    /// DAA score through which it is reserved (`u64::MAX`: until released). Not persisted; the
+    /// page sets it again when the engine starts.
+    reserved: Vec<(u64, u64)>,
 }
 
 /// Blocks decoded and trial-decrypted per batch (walletd's page size).
@@ -442,7 +446,7 @@ impl Engine {
         let fs = b.frontier()?;
         let mut db = WalletDb::from_fvk(&fvk).ok_or("not a valid full viewing key")?;
         db.apply_frontier(&fs).ok_or("the boundary frontier does not build a tree")?;
-        Ok(Engine { db, low: h32_hex(&b.block)?, scanned: b.daa, birthday, hash_every_leaf: false, unsettled: Preview::default(), unsettled_nfs: Default::default(), mempool: Preview::default(), anchor: None })
+        Ok(Engine { db, low: h32_hex(&b.block)?, scanned: b.daa, birthday, hash_every_leaf: false, unsettled: Preview::default(), unsettled_nfs: Default::default(), mempool: Preview::default(), anchor: None, reserved: Vec::new() })
     }
 
     pub fn restore_from(fvk_hex: &str, bytes: &[u8]) -> Result<Engine, String> {
@@ -457,7 +461,7 @@ impl Engine {
         let len = r.u64()? as usize;
         let body = r.take(len)?;
         let db = WalletDb::from_checkpoint_fvk(&fvk, body).ok_or("checkpoint does not restore for this key")?;
-        Ok(Engine { db, low, scanned, birthday, hash_every_leaf: false, unsettled: Preview::default(), unsettled_nfs: Default::default(), mempool: Preview::default(), anchor: None })
+        Ok(Engine { db, low, scanned, birthday, hash_every_leaf: false, unsettled: Preview::default(), unsettled_nfs: Default::default(), mempool: Preview::default(), anchor: None, reserved: Vec::new() })
     }
 
     /// A wallet adopted from a wallet service's scan receipt (`GET /api/wallet/scan-receipt`)
@@ -482,7 +486,7 @@ impl Engine {
         if db.size() != fs.size || db.anchor() != node_anchor {
             return Err("this receipt's commitment tree does not match the chain at the block it resumes from".into());
         }
-        Ok(Engine { db, low: h32_hex(&b.block)?, scanned: meta.scanned_daa, birthday, hash_every_leaf: false, unsettled: Preview::default(), unsettled_nfs: Default::default(), mempool: Preview::default(), anchor: None })
+        Ok(Engine { db, low: h32_hex(&b.block)?, scanned: meta.scanned_daa, birthday, hash_every_leaf: false, unsettled: Preview::default(), unsettled_nfs: Default::default(), mempool: Preview::default(), anchor: None, reserved: Vec::new() })
     }
 
     /// See [`Engine::hash_every_leaf`].
@@ -750,6 +754,23 @@ impl Engine {
         }
     }
 
+    /// Tell the engine which coins a vote depends on: a ballot in a poll that holds its coins, or
+    /// a registration on a voter roll, stops counting when one of its coins is spent.
+    /// `reserved_json` = `[{position, until_daa}]` (`until_daa` null: until the page releases it).
+    /// Payments, merges and the fees of vote transactions then leave these coins alone;
+    /// a payment that cannot be made without them fails with an error that starts with
+    /// [`RESERVED_ERROR`], and is made anyway when its options say `spend_reserved`.
+    pub fn set_reserved(&mut self, reserved_json: &str) -> Result<(), String> {
+        #[derive(Deserialize)]
+        struct R {
+            position: u64,
+            until_daa: Option<u64>,
+        }
+        let list: Vec<R> = serde_json::from_str(reserved_json).map_err(|e| format!("bad reservations: {e}"))?;
+        self.reserved = list.into_iter().map(|r| (r.position, r.until_daa.unwrap_or(u64::MAX))).collect();
+        Ok(())
+    }
+
     /// Build and prove a payment of `amount` sompi to `to` (a `zkas:` address) from this
     /// wallet's matured notes, rooted at the matured anchor. `sk_hex` is the wallet's 32-byte
     /// spending key; it is used for this call only. Returns the bundle to submit, the leaf
@@ -779,6 +800,9 @@ impl Engine {
             #[serde(default)]
             consolidate: bool,
             recoverable: Option<bool>,
+            /// Spend coins a vote depends on ([`Engine::set_reserved`]) if the payment needs them.
+            #[serde(default)]
+            spend_reserved: bool,
         }
         let opts: Opts = serde_json::from_str(opts_json).map_err(|e| format!("bad options: {e}"))?;
         let recoverable = opts.recoverable.unwrap_or(true);
@@ -828,7 +852,13 @@ impl Engine {
             }
         }
         let paying: u64 = payees.iter().try_fold(0u64, |a, p| a.checked_add(p.1)).ok_or("the amounts overflow")?;
-        let mut cands: Vec<_> = self.db.notes().iter().filter(|n| n.position < s).collect();
+        let all: Vec<_> = self.db.notes().iter().filter(|n| n.position < s).collect();
+        // Coins a vote depends on are left alone. A payment that cannot be made without them says
+        // so (the page asks the user, then repeats it with `spend_reserved`); it never takes them
+        // silently, and never takes them while the free coins can pay.
+        let held = all.iter().filter(|n| self.is_reserved(n.position)).count();
+        let mut cands: Vec<_> = if opts.spend_reserved || held == 0 { all.clone() } else { all.iter().copied().filter(|n| !self.is_reserved(n.position)).collect() };
+        let without_reserved = cands.len() < all.len();
         let fast = threads_available() > 1;
         let (take, fee) = if opts.consolidate {
             // Merge the smallest coins first (they are what makes payments need many spends),
@@ -838,6 +868,9 @@ impl Engine {
             let cap = if fast { max_spends_per_tx() } else { 10 };
             let take = cands.len().min(cap);
             if take < 2 {
+                if without_reserved && all.len() >= 2 {
+                    return Err(format!("{RESERVED_ERROR} the only coins to merge are ones your votes depend on. Merging them would drop those votes."));
+                }
                 return Err("there is nothing to merge: this wallet has fewer than two settled coins".into());
             }
             let fee = DEFAULT_FEE_SOMPI.max(min_relay_fee_for_actions(take));
@@ -846,7 +879,22 @@ impl Engine {
             let target = single_note_target(paying, DEFAULT_FEE_SOMPI);
             cands.sort_by_key(|n| spend_order_key(n.value(), target));
             let values: Vec<u64> = cands.iter().map(|n| n.value()).collect();
-            let (take, fee) = select_spend_count(&values, paying, DEFAULT_FEE_SOMPI, max_spends_per_tx()).map_err(|e| format!("{e:?}"))?;
+            let picked = select_spend_count(&values, paying, DEFAULT_FEE_SOMPI, max_spends_per_tx());
+            if without_reserved {
+                // Would the coins set aside make this payment possible? Then it is the user's call.
+                let free_ok = picked.as_ref().is_ok_and(|(take, fee)| *take > 0 && cands[..*take].iter().map(|n| n.value()).sum::<u64>() >= paying.saturating_add(*fee));
+                if !free_ok {
+                    let mut every = all.clone();
+                    every.sort_by_key(|n| spend_order_key(n.value(), target));
+                    let v: Vec<u64> = every.iter().map(|n| n.value()).collect();
+                    let with_ok = select_spend_count(&v, paying, DEFAULT_FEE_SOMPI, max_spends_per_tx())
+                        .is_ok_and(|(take, fee)| take > 0 && every[..take].iter().map(|n| n.value()).sum::<u64>() >= paying.saturating_add(fee));
+                    if with_ok {
+                        return Err(format!("{RESERVED_ERROR} this payment needs coins your votes depend on. Spending them would drop those votes."));
+                    }
+                }
+            }
+            let (take, fee) = picked.map_err(|e| format!("{e:?}"))?;
             // Several payees: the bundle carries max(spends, payees + change) actions.
             (take, fee.max(min_relay_fee_for_actions(take.max(payees.len() + 1))))
         };
@@ -1156,10 +1204,12 @@ impl Engine {
         // Never pay for a ballot that cannot count (a sealed one is checked against its commitment).
         check_ballot(&poll, &body).map_err(|e| e.to_string())?;
         let msg = BoxMessage::ballot(&poll.id(), body);
-        // A coin still to vote must not pay: it would leave, and its weight with it. A roll
-        // poll is voted from the pool, so no coin of the wallet carries a vote.
+        // A coin still to vote must not pay: it would leave, and its weight with it. In a poll that
+        // holds its coins a coin that HAS voted must not pay either: spending it takes its ballot
+        // out. A roll poll is voted from the pool, so no coin of the wallet carries a vote.
         let roll = poll.setup.roll.is_some();
-        self.carrier(sk_hex, &msg, |n| roll || n.position >= poll.snapshot_leaves || voted.contains(&n.position), "posting a ballot")
+        let hold = poll.hold_end().is_some();
+        self.carrier(sk_hex, &msg, |n| roll || n.position >= poll.snapshot_leaves || (!hold && voted.contains(&n.position)), "posting a ballot")
     }
 
     /// Are all of these leaf positions still unspent notes of this wallet (none spent or parked
@@ -1223,7 +1273,15 @@ fn standard_parts(value: u64, n: usize) -> Vec<u64> {
     parts
 }
 
+/// How the error of a payment that needs reserved coins starts ([`Engine::set_reserved`]).
+pub const RESERVED_ERROR: &str = "RESERVED:";
+
 impl Engine {
+    /// Whether a vote depends on the coin at `position` staying unspent now.
+    fn is_reserved(&self, position: u64) -> bool {
+        self.reserved.iter().any(|(p, until)| *p == position && self.scanned <= *until)
+    }
+
     /// Build the payment that publishes `msg` to the ballot box, paid with the smallest settled
     /// coin that covers the fee and that `may_pay` allows.
     fn carrier(&mut self, sk_hex: &str, msg: &kaspa_shielded_core::vote::BoxMessage, may_pay: impl Fn(&kaspa_shielded_core::walletdb::OwnedNote) -> bool, what: &str) -> Result<String, String> {
@@ -1237,7 +1295,8 @@ impl Engine {
             .notes()
             .iter()
             .filter(|n| n.position < s && n.value() >= fee)
-            .filter(|n| may_pay(n))
+            // Never a coin another vote depends on ([`Engine::set_reserved`]).
+            .filter(|n| may_pay(n) && !self.is_reserved(n.position))
             .min_by_key(|n| n.value())
             .ok_or_else(|| {
                 let any = self.db.notes().iter().any(|n| n.position < s && n.value() >= fee);
@@ -1717,6 +1776,82 @@ mod send_tests {
         assert!(e.vote_weight(&poll_hex, "[]", "[\"zz\"]").is_err());
     }
 
+    /// Coins a vote depends on (a ballot in a poll that holds its coins, a roll registration) are
+    /// left alone by payments, merges and vote fees; a payment that needs them says so and takes
+    /// them only when told to.
+    #[test]
+    fn reserved_coins_are_not_spent_unless_the_user_says_so() {
+        use kaspa_shielded_core::vote::{Hold, Poll, Setup};
+        let sk = [31u8; 32];
+        let (mut e, _) = funded(sk);
+        let to = zkas(&address_bytes_from_seed([97u8; 32]).unwrap());
+        let pay = |e: &mut Engine, amount: u64, opts: &str| -> Result<Vec<u64>, String> {
+            let payees = serde_json::json!([{ "to": to, "amount_sompi": amount.to_string() }]).to_string();
+            let r: serde_json::Value = serde_json::from_str(&e.prepare_payment(&hex::encode(sk), &payees, opts)?).unwrap();
+            Ok(r["positions"].as_array().unwrap().iter().map(|p| p.as_u64().unwrap()).collect())
+        };
+        // Four of the six 5-ZKAS coins are reserved: positions 0 to 3, two of them only to DAA 900
+        // (the engine is at 1,000, so those two are free again).
+        e.set_reserved(r#"[{"position":0,"until_daa":null},{"position":1,"until_daa":5000},{"position":2,"until_daa":900},{"position":3,"until_daa":900}]"#).unwrap();
+        assert!(e.is_reserved(0) && e.is_reserved(1) && !e.is_reserved(2) && !e.is_reserved(4));
+        // 12 ZKAS: three coins, none of them reserved.
+        let used = pay(&mut e, 1_200_000_000, "{}").unwrap();
+        assert!(used.iter().all(|p| *p >= 2), "paid from free coins: {used:?}");
+        // 22 ZKAS needs more than the four free coins hold: refused with the marker, nothing built.
+        let err = pay(&mut e, 2_200_000_000, "{}").unwrap_err();
+        assert!(err.starts_with(RESERVED_ERROR), "{err}");
+        // The user says spend them: it goes through and takes a reserved coin.
+        let used = pay(&mut e, 2_200_000_000, r#"{"spend_reserved":true}"#).unwrap();
+        assert!(used.iter().any(|p| *p < 2));
+        // More than the whole wallet holds is the ordinary error, not the reserved one.
+        let err = pay(&mut e, 9_900_000_000, "{}").unwrap_err();
+        assert!(!err.starts_with(RESERVED_ERROR) && err.contains("not enough"), "{err}");
+        // A merge leaves reserved coins out.
+        let r: serde_json::Value = serde_json::from_str(&e.prepare_payment(&hex::encode(sk), "[]", r#"{"consolidate":true}"#).unwrap()).unwrap();
+        assert_eq!(r["merged"], 4);
+        assert!(r["positions"].as_array().unwrap().iter().all(|p| p.as_u64().unwrap() >= 2));
+        e.set_reserved(r#"[{"position":0,"until_daa":null},{"position":1,"until_daa":null},{"position":2,"until_daa":null},{"position":3,"until_daa":null},{"position":4,"until_daa":null}]"#).unwrap();
+        let err = e.prepare_payment(&hex::encode(sk), "[]", r#"{"consolidate":true}"#).unwrap_err();
+        assert!(err.starts_with(RESERVED_ERROR), "{err}");
+        assert!(e.set_reserved("nonsense").is_err());
+
+        // A poll that holds its coins: the fee of a self-posted ballot never comes from a coin that
+        // voted (spending it would take the ballot out), nor from a coin another vote depends on.
+        e.set_reserved("[]").unwrap();
+        let poll = Poll {
+            network: genesis(),
+            snapshot_block: [0x51; 32],
+            snapshot_daa: 900,
+            snapshot_leaves: e.db.size(),
+            snapshot_root: e.db.anchor(),
+            snapshot_nullifiers: 0,
+            snapshot_spent_hash: kaspa_shielded_core::vote::spent_set_hash([]),
+            open_daa: 950,
+            close_daa: 2_000,
+            min_weight: 1,
+            text_hash: [0; 32],
+            title: "hold".into(),
+            choices: vec!["yes".into(), "no".into()],
+            setup: Setup { hold: Hold::UntilClose, ..Setup::default() },
+        };
+        let poll_hex = hex::encode(poll.to_bytes());
+        let b: serde_json::Value = serde_json::from_str(&e.prepare_ballot(&hex::encode(sk), &poll_hex, 0, "[0,1]").unwrap()).unwrap();
+        let ballot = b["ballot_hex"].as_str().unwrap();
+        // Every coin of this wallet is a snapshot coin: in a hold poll none may pay, voted or not.
+        let err = e.prepare_carrier(&hex::encode(sk), &poll_hex, ballot, "[0,1]").unwrap_err();
+        assert!(err.contains("receive a coin to pay from"), "{err}");
+        // The same ballot in a poll without a hold may be paid by a coin that voted.
+        let mut free = poll.clone();
+        free.setup = Setup::default();
+        let free_hex = hex::encode(free.to_bytes());
+        let b: serde_json::Value = serde_json::from_str(&e.prepare_ballot(&hex::encode(sk), &free_hex, 0, "[0,1]").unwrap()).unwrap();
+        let r: serde_json::Value = serde_json::from_str(&e.prepare_carrier(&hex::encode(sk), &free_hex, b["ballot_hex"].as_str().unwrap(), "[0,1]").unwrap()).unwrap();
+        assert!([0u64, 1].contains(&r["positions"][0].as_u64().unwrap()));
+        // Unless another vote depends on those coins.
+        e.set_reserved(r#"[{"position":0,"until_daa":null},{"position":1,"until_daa":null}]"#).unwrap();
+        assert!(e.prepare_carrier(&hex::encode(sk), &free_hex, b["ballot_hex"].as_str().unwrap(), "[0,1]").is_err());
+    }
+
     /// One big coin paying a small amount: the change comes back as separate coins (each
     /// settles on its own, so the next payment does not wait for all of it), in a bundle the
     /// consensus verifier accepts, with the same fee.
@@ -1783,7 +1918,7 @@ mod wasm_prover_fixture {
         for b in 0..4u8 {
             db.ingest_block(&[(derive_coinbase_note_desc(mine, &[b, 3, 3]), 500_000_000)], &[]);
         }
-        let e = Engine { db, low: [1; 32], scanned: 1000, birthday: 0, hash_every_leaf: false, unsettled: Preview::default(), unsettled_nfs: Default::default(), mempool: Preview::default(), anchor: None };
+        let e = Engine { db, low: [1; 32], scanned: 1000, birthday: 0, hash_every_leaf: false, unsettled: Preview::default(), unsettled_nfs: Default::default(), mempool: Preview::default(), anchor: None, reserved: Vec::new() };
         let fs = e.db.tip_frontier_state().unwrap();
         let boundary = Boundary { block: hex::encode([78u8; 32]), daa: 1000, size: fs.size, leaf: hex::encode(fs.leaf.unwrap()), ommers: fs.ommers.iter().map(hex::encode).collect() };
         std::fs::write(format!("{dir}/checkpoint.bin"), e.checkpoint()).unwrap();

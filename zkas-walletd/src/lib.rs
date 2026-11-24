@@ -14510,6 +14510,43 @@ struct PrepareReq {
     /// daemon already broadcast is answered `409 {already_sent: SendResp}` instead of building
     /// a second payment (see `sent_requests`).
     request_id: Option<String>,
+    /// Tree positions of coins a vote of this wallet depends on (a ballot in a poll that holds
+    /// its coins stops counting when one of them is spent). The payment is built without them;
+    /// if it cannot be, the answer is `409 {reserved: true}` and nothing is built. The device
+    /// keeps this list (it knows which ballots are its own); the daemon keeps nothing.
+    avoid_positions: Option<Vec<u64>>,
+    /// Build the payment even if it needs the coins at `avoid_positions`: the user was asked.
+    spend_avoided: Option<bool>,
+}
+
+/// Most positions a prepare takes in `avoid_positions`.
+const MAX_AVOID_POSITIONS: usize = 4_096;
+
+/// The candidates without the coins at `avoid`, when the rest can pay `need_with_fee` (or the
+/// caller takes a partial payment and something is left). `Err` when the payment is possible
+/// only with the avoided coins: the caller is told, never given them silently. When even all
+/// of them cannot pay, the free ones are returned and the ordinary shortfall error follows.
+fn without_avoided<'a>(candidates: Vec<&'a OwnedNote>, avoid: &[u64], need_with_fee: u64, allow_partial: bool) -> Result<Vec<&'a OwnedNote>, ()> {
+    if avoid.is_empty() || !candidates.iter().any(|n| avoid.contains(&n.position)) {
+        return Ok(candidates);
+    }
+    let total = |v: &[&OwnedNote]| v.iter().map(|n| n.value()).fold(0u64, |a, x| a.saturating_add(x));
+    let free: Vec<&OwnedNote> = candidates.iter().copied().filter(|n| !avoid.contains(&n.position)).collect();
+    if total(&free) >= need_with_fee || (allow_partial && !free.is_empty()) || total(&candidates) < need_with_fee {
+        Ok(free)
+    } else {
+        Err(())
+    }
+}
+
+fn reserved_err() -> (StatusCode, Json<serde_json::Value>) {
+    (
+        StatusCode::CONFLICT,
+        Json(serde_json::json!({
+            "error": "this payment needs coins your votes depend on; spending them would drop those votes",
+            "reserved": true,
+        })),
+    )
 }
 
 #[derive(Serialize)]
@@ -14728,6 +14765,10 @@ async fn wallet_prepare(
     // class of bug as the missing `mark_spent`. Callers that don't ask still get the
     // explicit "send in smaller chunks" error.
     let allow_partial = req.allow_partial.unwrap_or(false);
+    let avoid: Vec<u64> = if req.spend_avoided.unwrap_or(false) { Vec::new() } else { req.avoid_positions.clone().unwrap_or_default() };
+    if avoid.len() > MAX_AVOID_POSITIONS {
+        return Err(err(StatusCode::BAD_REQUEST, "too many avoid_positions"));
+    }
     let uniform_req = req.uniform.unwrap_or(false);
     let mut uniform_info: Option<serde_json::Value> = None;
     let mut amount = requested;
@@ -14832,7 +14873,9 @@ let client = state.request_client().await.ok_or_else(|| err(StatusCode::SERVICE_
                         Err(uniform::PickErr::Fail(x)) => return Err(x),
                     };
                     anchor_block = Some(choice.block);
-                    let (mut cands, _stranded) = spend_candidates(&e, choice.leaves)?;
+                    let (cands, _stranded) = spend_candidates(&e, choice.leaves)?;
+                    let mut cands =
+                        without_avoided(cands, &avoid, amount.saturating_add(zkas_wallet_engine::UNIFORM_FEE_V1), allow_partial).map_err(|()| reserved_err())?;
                     cands.retain(|n| n.value() > 0);
                     have_total = Some(sum_note_values(cands.iter().map(|n| n.value()))?);
                     let target = zkas_wallet_engine::uniform::uniform_single_note_target(amount);
@@ -14889,6 +14932,8 @@ let client = state.request_client().await.ok_or_else(|| err(StatusCode::SERVICE_
                     // What the wallet holds, before another open session's notes are set aside:
                     // a self-payment's fee budget is read from it below.
                     let holds_total = sum_note_values(candidates.iter().map(|n| n.value()))?;
+                    let candidates =
+                        without_avoided(candidates, &avoid, amount.saturating_add(chunk_fee(base_fee, max_per_tx)), allow_partial).map_err(|()| reserved_err())?;
                     let mut candidates = prefer_unheld(candidates, &e.soft_held, std::time::Instant::now(), amount.saturating_add(chunk_fee(base_fee, max_per_tx)), allow_partial);
                     sort_candidates_for_spend(&mut candidates, amount, base_fee);
                     have_total = Some(sum_note_values(candidates.iter().map(|n| n.value()))?);
@@ -17922,6 +17967,32 @@ mod soft_hold_tests {
         let mut h1 = HashMap::new();
         h1.insert(one[0].position, now + Duration::from_secs(60));
         assert_eq!(prefer_unheld(one.iter().collect(), &h1, now, 50, true).len(), 1);
+    }
+
+    /// Coins a vote depends on (`avoid_positions`): left out while the rest can pay, never taken
+    /// silently, and no obstacle to the ordinary shortfall answer.
+    #[test]
+    fn coins_a_vote_depends_on_are_never_taken_silently() {
+        use super::without_avoided;
+        let all = notes(&[100, 200, 300, 400]);
+        let refs: Vec<_> = all.iter().collect();
+        let avoid = vec![all[2].position, all[3].position];
+        let vals = |v: &Vec<&kaspa_shielded_core::walletdb::OwnedNote>| v.iter().map(|n| n.value()).collect::<Vec<_>>();
+        // No list, or a list naming none of this wallet's coins: nothing changes.
+        assert_eq!(without_avoided(refs.clone(), &[], 250, false).unwrap().len(), 4);
+        assert_eq!(without_avoided(refs.clone(), &[9_999], 250, false).unwrap().len(), 4);
+        // The free coins (100 + 200) cover 250: the avoided ones are left out.
+        assert_eq!(vals(&without_avoided(refs.clone(), &avoid, 250, false).unwrap()), vec![100, 200]);
+        // 500 is payable only with them: refused, for the user to decide.
+        assert!(without_avoided(refs.clone(), &avoid, 500, false).is_err());
+        // A partial payment takes what the free coins give.
+        assert_eq!(vals(&without_avoided(refs.clone(), &avoid, 500, true).unwrap()), vec![100, 200]);
+        // More than the whole wallet holds: the free coins, and the ordinary shortfall follows.
+        assert_eq!(vals(&without_avoided(refs.clone(), &avoid, 5_000, false).unwrap()), vec![100, 200]);
+        // Every coin avoided and the amount payable: refused, also for a partial payment.
+        let every: Vec<u64> = all.iter().map(|n| n.position).collect();
+        assert!(without_avoided(refs.clone(), &every, 250, false).is_err());
+        assert!(without_avoided(refs.clone(), &every, 250, true).is_err());
     }
 }
 

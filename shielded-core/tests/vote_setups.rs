@@ -150,6 +150,50 @@ fn holds_and_voting_again() {
     assert_eq!(t.offer(&msg(&held, again), 6, spent), Offered::Counted { choice: 1, weight: 10_000 });
     assert_eq!(t.totals(), vec![0, 10_000], "the coin that stayed counts again in a later ballot");
 
+    // A hold that runs past the close must not let a voter switch after the close. The voter posts
+    // two ballots on the big coin a1... here: X = {a0, a1} for yes, then Y = {a0} for no, both before
+    // the move. X stands, Y is out. When a1 moves (after both were accepted), X is out, and Y must
+    // NOT come back: it lost to X when it was accepted. Only a ballot posted after the move may
+    // vote a0 again.
+    let lockin = poll(&c, Setup { hold: Hold::UntilDaa(500), ..Setup::default() }, 100);
+    let x = build_ballot(A, inputs(&snap, &[10_000, 50_000]), &lockin, 0).unwrap();
+    let y = build_ballot(A, inputs(&snap, &[10_000]), &lockin, 1).unwrap();
+    let z = build_ballot(A, inputs(&snap, &[10_000]), &lockin, 0).unwrap();
+    let mut t = Tally::new(lockin.clone());
+    assert_eq!(t.offer(&msg(&lockin, x), 3, spent), Offered::Counted { choice: 0, weight: 60_000 });
+    t.offer(&msg(&lockin, y), 4, spent);
+    assert_eq!(t.totals(), vec![60_000, 0]);
+    for nf in b1_spends(&c) {
+        t.note_spent(nf, 5);
+    }
+    assert_eq!(t.totals(), vec![0, 0], "the move takes X out and does not bring Y back");
+    let (_, s) = t.standings();
+    assert_eq!((s[0].1, s[1].1), (Standing::Out(BallotError::Moved), Standing::Out(BallotError::AlreadyVoted)));
+    assert_eq!(t.offer(&msg(&lockin, z), 6, spent), Offered::Counted { choice: 0, weight: 10_000 });
+    assert_eq!(t.totals(), vec![10_000, 0], "a ballot posted after the move votes the coin that stayed");
+    // The same with voting again allowed: Y replaced X when it was accepted, so the later move of
+    // X's coin changes nothing.
+    let lockin = poll(&c, Setup { hold: Hold::UntilDaa(500), revote: true, ..Setup::default() }, 100);
+    let x = build_ballot(A, inputs(&snap, &[10_000, 50_000]), &lockin, 0).unwrap();
+    let y = build_ballot(A, inputs(&snap, &[10_000]), &lockin, 1).unwrap();
+    let mut t = Tally::new(lockin.clone());
+    t.offer(&msg(&lockin, x), 3, spent);
+    t.offer(&msg(&lockin, y), 4, spent);
+    for nf in b1_spends(&c) {
+        t.note_spent(nf, 5);
+    }
+    assert_eq!(t.totals(), vec![0, 10_000]);
+    // Feeding the spends before the ballots gives the same count: only DAA scores decide.
+    let mut t2 = Tally::new(lockin.clone());
+    for nf in b1_spends(&c) {
+        t2.note_spent(nf, 5);
+    }
+    let x = build_ballot(A, inputs(&snap, &[10_000, 50_000]), &lockin, 0).unwrap();
+    let y = build_ballot(A, inputs(&snap, &[10_000]), &lockin, 1).unwrap();
+    t2.offer(&msg(&lockin, x), 3, spent);
+    t2.offer(&msg(&lockin, y), 4, spent);
+    assert_eq!(t2.totals(), vec![0, 10_000]);
+
     // A hold that ended before the move: the ballot keeps counting.
     let short = poll(&c, Setup { hold: Hold::UntilDaa(4), ..Setup::default() }, 100);
     let ballot = build_ballot(A, inputs(&snap, &[10_000, 50_000]), &short, 0).unwrap();

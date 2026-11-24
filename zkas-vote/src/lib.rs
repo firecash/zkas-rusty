@@ -264,6 +264,12 @@ pub struct PayingWallet {
     /// hold yet: a note of this wallet among them is already spent (by an earlier run, or by
     /// another program using the same seed).
     recent_spent: HashSet<[u8; 32]>,
+    /// Notes (by nullifier) that must not pay: a vote depends on them staying unspent (a ballot
+    /// in a poll that holds its coins, a registration on a roll). See [`Node::post_keeping`].
+    keep: HashSet<[u8; 32]>,
+    /// Tests of the hold and lock rules only: pay with a note IN `keep` (the opposite of what a
+    /// wallet should do), so the vote that depends on it is seen to stop counting.
+    pay_from_keep: bool,
 }
 
 impl PayingWallet {
@@ -310,6 +316,18 @@ impl SnapshotView {
     /// ([`Node::posted_nullifiers`]).
     pub fn ballot_groups(&self, min_note: u64, voted: &HashSet<[u8; 32]>) -> Result<Vec<Vec<(Note, MerklePath)>>, String> {
         self.ballot_groups_ordered(min_note, voted, false)
+    }
+
+    /// The nullifiers of the notes in the first `groups` groups [`Self::ballot_groups_ordered`]
+    /// gives for the same arguments: the coins a ballot (or registration) built from them depends
+    /// on.
+    pub fn group_nullifiers(&self, min_note: u64, voted: &HashSet<[u8; 32]>, smallest_first: bool, groups: usize) -> Vec<[u8; 32]> {
+        let mut notes: Vec<_> = self.db.notes().iter().filter(|n| n.value() >= min_note.max(1) && !voted.contains(&n.nullifier())).collect();
+        notes.sort_by(|a, b| b.value().cmp(&a.value()).then(a.position.cmp(&b.position)));
+        if smallest_first {
+            notes.reverse();
+        }
+        notes.iter().take(groups.saturating_mul(MAX_BALLOT_NOTES)).map(|n| n.nullifier()).collect()
     }
 
     /// [`Self::ballot_groups`], smallest notes first when `smallest_first`.
@@ -1000,7 +1018,7 @@ impl Node {
     pub async fn paying_wallet(&self, seed: [u8; 32]) -> Result<PayingWallet, String> {
         let db = WalletDb::from_seed(seed).ok_or("the seed is not a valid spending key")?;
         let (db, cursor, _) = self.start_db(db).await?;
-        let mut wallet = PayingWallet { seed, db, cursor, held: Vec::new(), recent_spent: HashSet::new() };
+        let mut wallet = PayingWallet { seed, db, cursor, held: Vec::new(), recent_spent: HashSet::new(), keep: HashSet::new(), pay_from_keep: false };
         self.advance_wallet(&mut wallet).await?;
         Ok(wallet)
     }
@@ -1028,8 +1046,18 @@ impl Node {
             .iter()
             .filter(|n| n.value() >= fee && !wallet.held.iter().any(|(p, _)| *p == n.position))
             .filter(|n| !in_mempool.contains(&n.nullifier()) && !wallet.recent_spent.contains(&n.nullifier()))
+            .filter(|n| wallet.keep.contains(&n.nullifier()) == wallet.pay_from_keep)
             .min_by_key(|n| n.value())
-            .ok_or_else(|| format!("the paying wallet has no free matured note of at least {fee} sompi"))?;
+            .ok_or_else(|| {
+                if wallet.db.notes().iter().any(|n| n.value() >= fee && wallet.keep.contains(&n.nullifier())) {
+                    format!(
+                        "the only matured notes that could pay the {fee} sompi fee are ones a vote depends on (spending one would drop that vote); \
+                         keep a small note out of the vote to pay fees, or hand the ballot to a relay"
+                    )
+                } else {
+                    format!("the paying wallet has no free matured note of at least {fee} sompi")
+                }
+            })?;
         let position = note.position;
         let path = wallet.db.witness_path(position).ok_or("the paying note has no witness")?;
         // The rule applies by the DAA score of the block that will include the payment.
@@ -1058,7 +1086,22 @@ impl Node {
     /// carrier spends its own matured note, so the wallet needs one note that covers the fee per
     /// message. Returns the transaction ids in order; stops at the first failure.
     pub async fn post(&self, seed: [u8; 32], messages: &[BoxMessage]) -> Result<Vec<[u8; 32]>, String> {
+        self.post_keeping(seed, messages, &HashSet::new()).await
+    }
+
+    /// [`Self::post`], never paying with a note whose nullifier is in `keep`: notes a vote depends
+    /// on staying unspent. A carrier that spent one would take that vote out (in a poll that
+    /// holds its coins) or drop that registration (on a roll).
+    pub async fn post_keeping(&self, seed: [u8; 32], messages: &[BoxMessage], keep: &HashSet<[u8; 32]>) -> Result<Vec<[u8; 32]>, String> {
+        self.post_with(seed, messages, keep, false).await
+    }
+
+    /// [`Self::post_keeping`]; with `pay_from_keep`, the reverse: every carrier is paid with a
+    /// note in `keep`. Only for tests that show a vote stops counting when its coin is spent.
+    pub async fn post_with(&self, seed: [u8; 32], messages: &[BoxMessage], keep: &HashSet<[u8; 32]>, pay_from_keep: bool) -> Result<Vec<[u8; 32]>, String> {
         let mut wallet = self.paying_wallet(seed).await?;
+        wallet.keep = keep.clone();
+        wallet.pay_from_keep = pay_from_keep;
         let mut txids = Vec::with_capacity(messages.len());
         for m in messages {
             let id = self.post_one(&mut wallet, m).await.map_err(|e| format!("{e} ({} of {} posted)", txids.len(), messages.len()))?;
@@ -1196,7 +1239,11 @@ impl Node {
             if roll.standing || b.daa_score <= freeze {
                 spends.extend(block_spends(b).map(|n| (n, b.daa_score)));
             }
-            let addressed = b.daa_score >= roll.register_open
+            // Only registrations (in their window) and, where the roll allows them, transfers after
+            // the freeze can change the pool. Nothing else is read, so a pool can be rebuilt later
+            // from the carriers of those spans alone.
+            let relevant = (roll.register_open..=roll.register_close).contains(&b.daa_score) || (roll.delegation && b.daa_score > freeze);
+            let addressed = relevant
                 && b.accepted_actions.iter().any(|a| {
                     a.chunks(CompactActionRecord::SERIALIZED_LEN)
                         .map(CompactActionRecord::from_bytes)
@@ -1277,6 +1324,37 @@ impl Node {
         }
         let facts = run.pool.facts(at.block, at.daa).ok_or("that block is before the roll's freeze")?;
         Ok((facts, run.pool))
+    }
+
+    /// Every nullifier that appears in a registration already posted on `roll`: accepted in its
+    /// window, or waiting in the mempool. Nothing is verified, so this is a superset of the
+    /// registered coins: what a wallet leaves out of its next registration, and never pays with.
+    pub async fn registered_nullifiers(&self, roll: &Roll) -> Result<HashSet<[u8; 32]>, String> {
+        let id = roll.id();
+        let mut out = HashSet::new();
+        let mut take = |msg: &BoxMessage| {
+            if msg.kind == BoxKind::Registration
+                && msg.poll_prefix == id[..8]
+                && let Ok(bundle) = kaspa_shielded_core::vote_roll::parse_registration(roll, &msg.body)
+            {
+                out.extend(bundle.actions.iter().map(|a| a.nullifier));
+            }
+        };
+        let start = RpcHash::from_bytes(self.snapshot_below(roll.register_open).await?.block);
+        let found = self.box_blocks(start, roll.register_open, roll.register_close, roll.register_close, 0, false).await?;
+        for b in &found.hits {
+            for (_, msg) in self.box_messages(b).await? {
+                if let Ok(msg) = msg {
+                    take(&msg);
+                }
+            }
+        }
+        for bundle in self.mempool_bundles().await? {
+            if let Some(Ok(msg)) = BoxMessage::read(&bundle) {
+                take(&msg);
+            }
+        }
+        Ok(out)
     }
 
     /// Rolls announced on chain since a DAA score.
