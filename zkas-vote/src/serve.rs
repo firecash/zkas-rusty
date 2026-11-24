@@ -129,6 +129,28 @@ struct Listed {
     /// The value held in shielded notes at the snapshot (a roll poll: at the roll's snapshot):
     /// what turnout is measured against. `None` when the node no longer answers for that block.
     supply: Option<u64>,
+    /// The proposal text, when a file beside the definition holds the text the poll's hash names.
+    text: Option<Arc<Vec<u8>>>,
+}
+
+/// Largest proposal text served.
+const MAX_TEXT: u64 = 256 * 1024;
+
+/// The proposal text of a listed poll: `<name>.txt` beside `<name>.poll`, served only if it is
+/// the text whose hash the poll carries (a voter's device checks that again).
+fn load_text(path: &std::path::Path, poll: &Poll) -> Option<Arc<Vec<u8>>> {
+    let file = path.with_extension("txt");
+    let meta = std::fs::metadata(&file).ok()?;
+    if meta.len() > MAX_TEXT {
+        log::warn!("{}: not served: larger than {MAX_TEXT} bytes", file.display());
+        return None;
+    }
+    let bytes = std::fs::read(&file).ok()?;
+    if kaspa_shielded_core::vote::text_hash(&bytes) != poll.text_hash {
+        log::warn!("{}: not served: it is not the text this poll's hash names", file.display());
+        return None;
+    }
+    Some(Arc::new(bytes))
 }
 
 impl Listed {
@@ -147,6 +169,7 @@ impl Listed {
             reveals: BTreeMap::new(),
             published: HashMap::new(),
             supply: None,
+            text: None,
             pool_records: None,
         }
     }
@@ -269,6 +292,7 @@ fn listed_json(l: &Listed, tip_daa: u64, relay: bool, current: bool, with_ballot
     let o = v.as_object_mut().expect("an object");
     o.insert("tip_daa".into(), json!(tip_daa));
     o.insert("ready".into(), json!(l.spent.is_some()));
+    o.insert("has_text".into(), json!(l.text.is_some()));
     o.insert("open".into(), json!(l.poll.is_open_at(tip_daa)));
     o.insert("closed".into(), json!(l.run.closed));
     o.insert("final".into(), json!(l.is_final));
@@ -469,6 +493,15 @@ async fn pool_records(State(app): State<Arc<App>>, Path(id): Path<String>) -> Re
     let map = app.polls.read().await;
     let l = map.get(&id.to_ascii_lowercase()).ok_or_else(|| api_err(StatusCode::NOT_FOUND, "no such poll"))?;
     l.pool_records.as_ref().map(|r| r.to_vec()).ok_or_else(|| api_err(StatusCode::NOT_FOUND, "not a roll poll, or its pool is not built yet"))
+}
+
+/// A poll's full proposal text (UTF-8), when the operator put it beside the definition and it is
+/// the text the poll's hash names.
+async fn poll_text(State(app): State<Arc<App>>, Path(id): Path<String>) -> Result<([(axum::http::HeaderName, &'static str); 1], Vec<u8>), ApiError> {
+    let map = app.polls.read().await;
+    let l = map.get(&id.to_ascii_lowercase()).ok_or_else(|| api_err(StatusCode::NOT_FOUND, "no such poll"))?;
+    let text = l.text.as_ref().ok_or_else(|| api_err(StatusCode::NOT_FOUND, "this service holds no text for the poll"))?;
+    Ok(([(axum::http::header::CONTENT_TYPE, "text/plain; charset=utf-8")], text.to_vec()))
 }
 
 /// The answer for a ballot that is on its way or already on chain.
@@ -704,7 +737,9 @@ async fn load_polls(app: &App) {
             }
             log::info!("listing roll poll {id}: {}", poll.title);
             let roll_snapshot = app.rolls.read().await.get(&roll).map(|r| r.snapshot_block);
+            let text = load_text(&path, &poll);
             let mut listed = Listed::new(poll);
+            listed.text = text;
             if let Some(block) = roll_snapshot {
                 listed.supply = app.node.supply_at(block).await;
             }
@@ -731,8 +766,10 @@ async fn load_polls(app: &App) {
         }
         log::info!("listing poll {id}: {}", poll.title);
         let supply = app.node.supply_at(poll.snapshot_block).await;
+        let text = load_text(&path, &poll);
         let mut listed = Listed::new(poll);
         listed.supply = supply;
+        listed.text = text;
         listed.reveals = load_reveals(&app.cfg.polls_dir, &id);
         app.polls.write().await.insert(id, listed);
     }
@@ -961,6 +998,7 @@ pub async fn serve(node: Node, cfg: ServeConfig) -> Result<(), String> {
         .route("/polls/:id/ballot", post(relay_ballot))
         .route("/polls/:id/reveal", post(escrow_reveal))
         .route("/polls/:id/pool", get(pool_records))
+        .route("/polls/:id/text", get(poll_text))
         .route("/rolls", get(rolls))
         // A four-note ballot is 31 KB of hex; nothing larger is a ballot.
         .layer(axum::extract::DefaultBodyLimit::max(64 * 1024))
