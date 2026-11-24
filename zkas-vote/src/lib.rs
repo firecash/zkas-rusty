@@ -1357,6 +1357,17 @@ impl Node {
         Ok(out)
     }
 
+    /// The value held in shielded notes after a chain block (every block commits the totals it is
+    /// derived from): the whole supply a poll at that snapshot could count, so turnout is an exact
+    /// share. `None` when this node no longer answers for that block.
+    pub async fn supply_at(&self, block: [u8; 32]) -> Option<u64> {
+        let hash = RpcHash::from_bytes(block);
+        match tokio::time::timeout(CALL_TIMEOUT, self.client.get_shielded_supply(Some(hash))).await {
+            Ok(Ok(s)) if s.block_hash == hash => Some(s.pool_value),
+            _ => None,
+        }
+    }
+
     /// Rolls announced on chain since a DAA score.
     pub async fn announced_rolls(&self, from_daa: u64) -> Result<Vec<(Roll, [u8; 32], u64)>, String> {
         let start = RpcHash::from_bytes(self.snapshot_below(from_daa.max(1)).await?.block);

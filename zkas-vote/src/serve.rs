@@ -124,6 +124,9 @@ struct Listed {
     published: std::collections::HashSet<[u8; 32]>,
     /// Roll polls: the pool's records, served to voters.
     pool_records: Option<Arc<Vec<u8>>>,
+    /// The value held in shielded notes at the snapshot (a roll poll: at the roll's snapshot):
+    /// what turnout is measured against. `None` when the node no longer answers for that block.
+    supply: Option<u64>,
 }
 
 impl Listed {
@@ -141,6 +144,7 @@ impl Listed {
             current_at: None,
             reveals: BTreeMap::new(),
             published: std::collections::HashSet::new(),
+            supply: None,
             pool_records: None,
         }
     }
@@ -264,6 +268,9 @@ fn listed_json(l: &Listed, tip_daa: u64, relay: bool, current: bool, with_ballot
     o.insert("ballots_sealed".into(), json!(count.sealed));
     o.insert("ballots_rejected".into(), json!(count.out));
     o.insert("unreadable_carriers".into(), json!(l.run.unreadable));
+    if let Some(supply) = l.supply {
+        o.insert("supply_sompi".into(), json!(supply.to_string()));
+    }
     // Ballots this service's node could not judge (anchored at a block it keeps no tree for):
     // another node may count them, so a count that differs says so here.
     let unchecked = l.run.ballots.iter().filter(|b| b.outcome == Offered::Rejected(kaspa_shielded_core::vote::BallotError::AnchorUnchecked)).count();
@@ -670,7 +677,11 @@ async fn load_polls(app: &App) {
                 continue;
             }
             log::info!("listing roll poll {id}: {}", poll.title);
+            let roll_snapshot = app.rolls.read().await.get(&roll).map(|r| r.snapshot_block);
             let mut listed = Listed::new(poll);
+            if let Some(block) = roll_snapshot {
+                listed.supply = app.node.supply_at(block).await;
+            }
             listed.reveals = load_reveals(&app.cfg.polls_dir, &id);
             app.polls.write().await.insert(id, listed);
             continue;
@@ -693,7 +704,9 @@ async fn load_polls(app: &App) {
             Ok(true) => {}
         }
         log::info!("listing poll {id}: {}", poll.title);
+        let supply = app.node.supply_at(poll.snapshot_block).await;
         let mut listed = Listed::new(poll);
+        listed.supply = supply;
         listed.reveals = load_reveals(&app.cfg.polls_dir, &id);
         app.polls.write().await.insert(id, listed);
     }

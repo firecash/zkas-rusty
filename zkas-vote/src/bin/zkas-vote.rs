@@ -939,12 +939,14 @@ async fn main() {
                 None => node,
             };
             let poll = read_poll(&poll);
+            let mut supply = node.supply_at(poll.snapshot_block).await;
             let spent = match poll.setup.roll {
                 Some(rid) => {
                     let roll = read_roll(&roll.unwrap_or_else(|| fatal("a roll poll needs --roll")));
                     if roll.id() != rid {
                         fatal("--roll is not this poll's roll");
                     }
+                    supply = node.supply_at(roll.snapshot_block).await;
                     if !ok(node.check_roll(&roll).await) {
                         eprintln!("note: this node no longer keeps the roll's snapshot tree, so the roll's stated snapshot was not checked here");
                     }
@@ -981,6 +983,12 @@ async fn main() {
             }
             if poll.is_sealed() {
                 println!("  sealed, not revealed: {} ZKAS in {} ballot(s)", zkas(report.count.sealed_weight), report.count.sealed);
+            }
+            // Turnout against everything that existed at the snapshot (for a roll poll: at the
+            // roll's snapshot, since the pool hides how much was registered).
+            if let Some(supply) = supply.filter(|s| *s > 0) {
+                let voted = total.saturating_add(report.count.sealed_weight);
+                println!("  turnout: {:.4}% of the {} ZKAS that existed at the snapshot", voted as f64 * 100.0 / supply as f64, zkas(supply));
             }
             println!("ballots counted: {}; not counted: {}; unreadable carriers: {}", report.count.counted, report.count.out, report.unreadable);
             let unchecked = report.ballots.iter().filter(|b| b.outcome == Offered::Rejected(kaspa_shielded_core::vote::BallotError::AnchorUnchecked)).count();
