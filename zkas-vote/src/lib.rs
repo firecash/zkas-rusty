@@ -352,6 +352,69 @@ pub struct Node {
     params: Params,
     /// Where carrier bodies are kept once read ([`Node::with_archive`]).
     archive: Option<std::path::PathBuf>,
+    /// Where replayed wallet states are kept ([`Node::with_wallet_cache`]).
+    wallet_cache: Option<std::path::PathBuf>,
+}
+
+/// First bytes of a wallet cache file.
+const CACHE_MAGIC: &[u8; 8] = b"ZKVCACH1";
+
+/// The name a wallet's cache files carry: a hash of its viewing key, so the name gives away
+/// neither the seed nor the address.
+fn cache_id(db: &WalletDb) -> String {
+    let h = blake2b_simd::Params::new().hash_length(12).personal(b"zkas_vote_cache_").hash(&db.fvk().to_bytes());
+    hex(h.as_bytes())
+}
+
+/// A wallet state read back from a cache file: the chain block it was replayed to.
+struct Cached {
+    cursor: RpcHash,
+    daa: u64,
+    partial: bool,
+    db: WalletDb,
+}
+
+/// Write a wallet state replayed to `cursor`. The file holds the wallet's notes and tree (no
+/// key), so it is private to its owner: mode 0600, written whole or not at all.
+fn cache_write(path: &std::path::Path, cursor: RpcHash, daa: u64, partial: bool, db: &WalletDb) {
+    let mut out = CACHE_MAGIC.to_vec();
+    out.extend_from_slice(&cursor.as_bytes());
+    out.extend_from_slice(&daa.to_le_bytes());
+    out.push(partial as u8);
+    out.extend_from_slice(&db.to_checkpoint());
+    // A hash of all of it: a file damaged on disk is replayed, never read as a wallet.
+    let sum = blake2b_simd::Params::new().hash_length(32).personal(b"zkas_vote_cache_").hash(&out);
+    out.extend_from_slice(sum.as_bytes());
+    let tmp = path.with_extension("tmp");
+    let written = (|| {
+        std::fs::write(&tmp, &out)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
+        }
+        std::fs::rename(&tmp, path)
+    })();
+    if let Err(e) = written {
+        log::warn!("cannot write the wallet cache {}: {e}", path.display());
+    }
+}
+
+fn cache_read(path: &std::path::Path, seed: [u8; 32]) -> Option<Cached> {
+    let bytes = std::fs::read(path).ok()?;
+    let (body, sum) = bytes.split_at_checked(bytes.len().checked_sub(32)?)?;
+    if blake2b_simd::Params::new().hash_length(32).personal(b"zkas_vote_cache_").hash(body).as_bytes() != sum {
+        return None;
+    }
+    let rest = body.strip_prefix(CACHE_MAGIC.as_slice())?;
+    if rest.len() < 41 {
+        return None;
+    }
+    let cursor = RpcHash::from_bytes(rest[..32].try_into().ok()?);
+    let daa = u64::from_le_bytes(rest[32..40].try_into().ok()?);
+    let partial = rest[40] != 0;
+    let db = WalletDb::from_checkpoint(seed, &rest[41..])?;
+    Some(Cached { cursor, daa, partial, db })
 }
 
 impl Node {
@@ -372,7 +435,7 @@ impl Node {
         )
         .await?;
         let dag = deadline("get_block_dag_info", client.get_block_dag_info()).await?;
-        Ok(Node { client, params: Params::from(dag.network), archive: None })
+        Ok(Node { client, params: Params::from(dag.network), archive: None, wallet_cache: None })
     }
 
     /// Keep every carrier body this node reads in `dir`, and read it from there first.
@@ -386,6 +449,53 @@ impl Node {
         std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create the carrier archive {}: {e}", dir.display()))?;
         self.archive = Some(dir);
         Ok(self)
+    }
+
+    /// Keep replayed wallet states in `dir` and start later replays from them.
+    ///
+    /// Without it every command replays its wallet from the start of the chain (minutes on a
+    /// long chain; long enough to miss a registration window). A cached state is used only if the
+    /// block it was replayed to is still on this node's selected chain and, where the node keeps
+    /// that block's tree, only if the trees agree; anything else is discarded and replayed. The
+    /// files hold the wallet's notes (no key): keep the directory private.
+    pub fn with_wallet_cache(mut self, dir: std::path::PathBuf) -> Result<Self, String> {
+        std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create the wallet cache {}: {e}", dir.display()))?;
+        self.wallet_cache = Some(dir);
+        Ok(self)
+    }
+
+    /// Whether a cached wallet state is still a state of this chain: its block is on the selected
+    /// chain, and its tree is the one the node has for that block when the node can say.
+    async fn cache_holds(&self, c: &Cached) -> bool {
+        match tokio::time::timeout(CALL_TIMEOUT, self.client.get_shielded_blocks(c.cursor, 1)).await {
+            Ok(Ok(page)) if !page.reorged => {}
+            _ => return false,
+        }
+        match self.snapshot_at(c.cursor.as_bytes()).await {
+            Ok(Some(s)) => s.daa == c.daa && s.leaves == c.db.size() && s.root == c.db.anchor(),
+            // The node keeps no tree for that block: the chain check above is all there is.
+            Ok(None) => true,
+            Err(_) => false,
+        }
+    }
+
+    /// Where a replay of `seed` starts: the cached state, if it was replayed to a block before
+    /// `upto_daa`, else as far back as the node serves ([`Self::start_db`]).
+    async fn replay_start(&self, seed: [u8; 32], upto_daa: u64) -> Result<(WalletDb, RpcHash, bool), String> {
+        let fresh = WalletDb::from_seed(seed).ok_or("the seed is not a valid spending key")?;
+        if let Some(dir) = &self.wallet_cache {
+            let path = dir.join(format!("{}.paying", cache_id(&fresh)));
+            if let Some(c) = cache_read(&path, seed)
+                // Strictly before: a replay walks the blocks after its start.
+                && c.daa < upto_daa
+            {
+                if self.cache_holds(&c).await {
+                    return Ok((c.db, c.cursor, c.partial));
+                }
+                log::warn!("the wallet cache {} is not a state of this chain any more; replaying", path.display());
+            }
+        }
+        self.start_db(fresh).await
     }
 
     pub fn params(&self) -> &Params {
@@ -930,8 +1040,24 @@ impl Node {
     /// each with a witness to the block's root. The replay must arrive at the block's leaf count
     /// and root. `partial` as for [`Self::snapshot_view`].
     pub async fn view_at(&self, seed: [u8; 32], at: &Snapshot) -> Result<(SnapshotView, bool), String> {
-        let db = WalletDb::from_seed(seed).ok_or("the seed is not a valid spending key")?;
-        let (mut db, start, partial) = self.start_db(db).await?;
+        // A view of exactly this block kept by an earlier command: used if its tree is the
+        // block's (the root commits to every leaf).
+        let view_path = match &self.wallet_cache {
+            Some(dir) => {
+                let fresh = WalletDb::from_seed(seed).ok_or("the seed is not a valid spending key")?;
+                Some(dir.join(format!("{}-{}.view", cache_id(&fresh), hex(&at.block[..8]))))
+            }
+            None => None,
+        };
+        if let Some(path) = &view_path
+            && let Some(c) = cache_read(path, seed)
+            && c.cursor.as_bytes() == at.block
+            && c.db.size() == at.leaves
+            && c.db.anchor() == at.root
+        {
+            return Ok((SnapshotView { db: c.db }, c.partial));
+        }
+        let (mut db, start, partial) = self.replay_start(seed, at.daa).await?;
         let target = RpcHash::from_bytes(at.block);
         let mut failed = None;
         let mut found = start == target;
@@ -954,6 +1080,9 @@ impl Node {
         }
         if !found || db.size() != at.leaves || db.anchor() != at.root {
             return Err("the replay did not arrive at the snapshot (is the snapshot block older than this node's history?)".into());
+        }
+        if let Some(path) = &view_path {
+            cache_write(path, target, at.daa, partial, &db);
         }
         Ok((SnapshotView { db }, partial))
     }
@@ -1016,10 +1145,25 @@ impl Node {
 
     /// A wallet to pay carriers with, replayed to the newest anchorable block.
     pub async fn paying_wallet(&self, seed: [u8; 32]) -> Result<PayingWallet, String> {
-        let db = WalletDb::from_seed(seed).ok_or("the seed is not a valid spending key")?;
-        let (db, cursor, _) = self.start_db(db).await?;
+        // A cached state was itself replayed to an anchorable block, and the chain only grows:
+        // it never lies past the block this replay stops at.
+        let (db, cursor, partial) = self.replay_start(seed, u64::MAX).await?;
+        let started_at = cursor;
         let mut wallet = PayingWallet { seed, db, cursor, held: Vec::new(), recent_spent: HashSet::new(), keep: HashSet::new(), pay_from_keep: false };
         self.advance_wallet(&mut wallet).await?;
+        if let Some(dir) = &self.wallet_cache
+            && wallet.cursor != started_at
+        {
+            // The block it stopped at is the consensus anchor depth below the tip: deep enough
+            // that the next command almost always finds it still on the chain.
+            let daa = match self.snapshot_at(wallet.cursor.as_bytes()).await {
+                Ok(Some(s)) => Some(s.daa),
+                _ => None,
+            };
+            if let Some(daa) = daa {
+                cache_write(&dir.join(format!("{}.paying", cache_id(&wallet.db))), wallet.cursor, daa, partial, &wallet.db);
+            }
+        }
         Ok(wallet)
     }
 

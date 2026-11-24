@@ -38,6 +38,11 @@ struct Cli {
     /// Node gRPC endpoint (host:port).
     #[arg(short = 's', long, default_value = "127.0.0.1:16810", global = true)]
     rpc_server: String,
+    /// Keep replayed wallet states in this directory and start later commands from them (without
+    /// it every command replays its wallet from the start of the chain). The files hold the
+    /// wallet's notes, no key: keep the directory private.
+    #[arg(long, global = true)]
+    wallet_cache: Option<String>,
     #[command(subcommand)]
     cmd: Cmd,
 }
@@ -641,6 +646,10 @@ async fn main() {
     let cli = Cli::parse();
     kaspa_core::log::try_init_logger(if matches!(cli.cmd, Cmd::Serve { .. }) { "info" } else { "warn" });
     let node = ok(Node::connect(&cli.rpc_server).await);
+    let node = match cli.wallet_cache {
+        Some(dir) => ok(node.with_wallet_cache(dir.into())),
+        None => node,
+    };
     match cli.cmd {
         Cmd::Snapshot { below_daa } => {
             let s = ok(node.snapshot_below(below_daa).await);

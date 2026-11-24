@@ -35,6 +35,8 @@ tower-http = { version = "0.5.2", features = ["cors"] }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 
+# Names of wallet cache files.
+blake2b_simd = { workspace = true }
 clap.workspace = true
 log.workspace = true
 # Salts of sealed ballots.
