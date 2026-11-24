@@ -118,10 +118,12 @@ struct Listed {
     posted: HashMap<[u8; 32], Posted>,
     /// When the shown count last caught up with the chain with nothing wrong.
     current_at: Option<std::time::Instant>,
-    /// Sealed polls: the reveals this escrow holds, by ballot id, and which of them it has
-    /// published (after the close; one handed in later is published on a later pass).
+    /// Sealed polls: the reveals this escrow holds, by ballot id, and when it last published each
+    /// (after the close). What needs publishing is read from the count: a ballot not opened on
+    /// chain yet, never published or published longer ago than a carrier takes to be mined. So a
+    /// restart publishes nothing twice and a carrier that was dropped is replaced.
     reveals: BTreeMap<[u8; 32], Reveal>,
-    published: std::collections::HashSet<[u8; 32]>,
+    published: HashMap<[u8; 32], std::time::Instant>,
     /// Roll polls: the pool's records, served to voters.
     pool_records: Option<Arc<Vec<u8>>>,
     /// The value held in shielded notes at the snapshot (a roll poll: at the roll's snapshot):
@@ -143,7 +145,7 @@ impl Listed {
             posted: HashMap::new(),
             current_at: None,
             reveals: BTreeMap::new(),
-            published: std::collections::HashSet::new(),
+            published: HashMap::new(),
             supply: None,
             pool_records: None,
         }
@@ -161,6 +163,11 @@ impl Listed {
             taken.extend(r.tally.taken());
         }
         nullifiers.iter().any(|n| taken.contains(n))
+    }
+
+    /// Whether a sealed ballot's reveal is on chain, as far as the count has read.
+    fn is_open(&self, ballot: &[u8; 32]) -> bool {
+        self.run.tally.is_open(ballot)
     }
 
     /// The commitment of a sealed ballot the count holds.
@@ -286,7 +293,7 @@ fn listed_json(l: &Listed, tip_daa: u64, relay: bool, current: bool, with_ballot
     o.insert("relay".into(), json!(relay && current && l.spent.is_some() && l.poll.is_open_at(tip_daa)));
     if l.poll.is_sealed() {
         o.insert("reveals_held".into(), json!(l.reveals.len()));
-        o.insert("reveals_published".into(), json!(!l.reveals.is_empty() && l.published.len() == l.reveals.len()));
+        o.insert("reveals_published".into(), json!(!l.reveals.is_empty() && l.reveals.keys().all(|b| l.is_open(b) || l.published.contains_key(b))));
     }
     if let Some(p) = &l.problem {
         o.insert("problem".into(), json!(p));
@@ -780,7 +787,16 @@ async fn publish_reveals(app: &App, id: &str) {
         if tip <= l.poll.close_daa.saturating_add(SETTLE) || tip.saturating_add(SETTLE) > until {
             return;
         }
-        let todo: Vec<Reveal> = l.reveals.values().filter(|r| !l.published.contains(&r.ballot)).copied().collect();
+        // Only once the count is current: it says which ballots are open already.
+        if !l.current(app.cfg.tick) {
+            return;
+        }
+        let todo: Vec<Reveal> = l
+            .reveals
+            .values()
+            .filter(|r| !l.is_open(&r.ballot) && l.published.get(&r.ballot).is_none_or(|at| at.elapsed() >= RELAY_RESERVE))
+            .copied()
+            .collect();
         if todo.is_empty() {
             return;
         }
@@ -798,7 +814,8 @@ async fn publish_reveals(app: &App, id: &str) {
                 published += batch.len();
                 log::info!("poll {}: published {} reveal(s) in {}", &id[..16], batch.len(), hex(&txid));
                 if let Some(l) = app.polls.write().await.get_mut(id) {
-                    l.published.extend(batch.iter().map(|r| r.ballot));
+                    let now = std::time::Instant::now();
+                    l.published.extend(batch.iter().map(|r| (r.ballot, now)));
                 }
             }
             Err(e) => {

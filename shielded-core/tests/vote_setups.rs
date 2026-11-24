@@ -301,6 +301,7 @@ fn sealed_ballots_count_only_once_revealed() {
     // What a reveal escrow checks a reveal against: the commitment the ballot carries.
     assert_eq!(t.commitment_of(&ballot_id(&ballot_a)), Some(kaspa_shielded_core::vote::seal(&id, 1, &salt_a)));
     assert_eq!(t.commitment_of(&[0; 32]), None);
+    assert!(!t.is_open(&ballot_id(&ballot_a)));
     assert_eq!(t.offer(&msg(&sealed, other_choice), 6, spent), Offered::Rejected(BallotError::AlreadyVoted));
     // B's reveal is mined before B's ballot: it waits for it.
     let reveal_b = Reveal { ballot: ballot_id(&ballot_b), choice: 0, salt: salt_b };
@@ -316,6 +317,7 @@ fn sealed_ballots_count_only_once_revealed() {
     assert_eq!(try_open(&mut t, &ballot_a, 0, salt_a, 101), Offered::Rejected(BallotError::Invalid));
     assert_eq!(try_open(&mut t, &ballot_a, 1, [0; 32], 101), Offered::Rejected(BallotError::Invalid));
     assert_eq!(try_open(&mut t, &ballot_a, 1, salt_a, 102), Offered::Revealed { choice: 1, weight: 60_000 });
+    assert!(t.is_open(&ballot_id(&ballot_a)));
     assert_eq!(try_open(&mut t, &ballot_a, 1, salt_a, 103), Offered::Ignored, "a second reveal changes nothing");
     assert_eq!(t.totals(), vec![20_000, 60_000]);
     let (fin, _) = t.final_standings();

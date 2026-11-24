@@ -1366,6 +1366,12 @@ impl Tally {
         self.by_id.get(ballot).and_then(|i| self.entries[*i].commitment)
     }
 
+    /// Whether a sealed ballot this tally holds has been opened by a reveal on chain. A reveal
+    /// escrow publishes only what is not open yet.
+    pub fn is_open(&self, ballot: &[u8; 32]) -> bool {
+        self.by_id.get(ballot).is_some_and(|i| self.entries[*i].choice.is_some())
+    }
+
     /// Whether a message is addressed to this poll (by the 8-byte prefix it carries).
     pub fn wants(&self, msg: &BoxMessage) -> bool {
         matches!(msg.kind, BoxKind::Ballot | BoxKind::Reveal) && msg.poll_prefix == self.id[..8]
