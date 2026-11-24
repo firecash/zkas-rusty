@@ -81,6 +81,16 @@ pub struct ServeConfig {
     /// List only polls (and their rolls) announced by an intent in this many days of blocks
     /// before the snapshot (`Node::preannounced`).
     pub require_intent_days: Option<u64>,
+    /// Also list the polls and rolls announced on chain (`announce`, `roll-announce`) at or
+    /// after this DAA score: nobody has to ask the operator. Each goes through the same checks
+    /// as a file in the directory (it is written there as `chain-<id>.poll`).
+    pub announced_since: Option<u64>,
+    /// A poll taken from the chain shows in the list (and gets the relay) once ballots of at
+    /// least this weight, in sompi, stand in it: holders second it by voting, which they can do
+    /// with the definition alone (`GET /polls/<id>` answers for it meanwhile). 0 lists it at once.
+    pub announced_min_weight: u64,
+    /// Most polls and rolls taken from the chain.
+    pub announced_max: usize,
 }
 
 /// A ballot this relay posted, so the same ballot handed in again gets the same answer.
@@ -131,6 +141,8 @@ struct Listed {
     supply: Option<u64>,
     /// The proposal text, when a file beside the definition holds the text the poll's hash names.
     text: Option<Arc<Vec<u8>>>,
+    /// Taken from the chain, not placed by the operator: listed once it is seconded.
+    from_chain: bool,
 }
 
 /// Largest proposal text served.
@@ -170,6 +182,7 @@ impl Listed {
             published: HashMap::new(),
             supply: None,
             text: None,
+            from_chain: false,
             pool_records: None,
         }
     }
@@ -191,6 +204,16 @@ impl Listed {
     /// Whether a sealed ballot's reveal is on chain, as far as the count has read.
     fn is_open(&self, ballot: &[u8; 32]) -> bool {
         self.run.tally.is_open(ballot)
+    }
+
+    /// Whether the poll is in the public list: always for one the operator placed; one taken from
+    /// the chain once ballots of at least `min_weight` stand in it.
+    fn shown(&self, min_weight: u64) -> bool {
+        if !self.from_chain || min_weight == 0 {
+            return true;
+        }
+        let (count, _) = self.run.tally.standings();
+        count.totals.iter().sum::<u64>().saturating_add(count.sealed_weight) >= min_weight
     }
 
     /// The commitment of a sealed ballot the count holds.
@@ -229,6 +252,8 @@ struct App {
     relay: Option<Mutex<PayingWallet>>,
     tip_daa: std::sync::atomic::AtomicU64,
     verify_gate: Semaphore,
+    /// How far the chain has been read for announced polls and rolls.
+    announced_to: std::sync::atomic::AtomicU64,
 }
 
 type ApiError = (StatusCode, Json<Value>);
@@ -389,7 +414,8 @@ async fn health(State(app): State<Arc<App>>) -> Json<Value> {
 async fn polls(State(app): State<Arc<App>>) -> Json<Value> {
     let tip = app.tip_daa.load(std::sync::atomic::Ordering::Relaxed);
     let map = app.polls.read().await;
-    Json(json!(map.values().map(|l| listed_json(l, tip, app.relay.is_some(), l.current(app.cfg.tick), false)).collect::<Vec<_>>()))
+    let min = app.cfg.announced_min_weight;
+    Json(json!(map.values().filter(|l| l.shown(min)).map(|l| listed_json(l, tip, app.relay.is_some(), l.current(app.cfg.tick), false)).collect::<Vec<_>>()))
 }
 
 async fn poll(State(app): State<Arc<App>>, Path(id): Path<String>) -> Result<Json<Value>, ApiError> {
@@ -536,6 +562,11 @@ async fn relay_ballot(State(app): State<Arc<App>>, Path(id): Path<String>, Json(
         if !l.current(app.cfg.tick) {
             return Err(not_posted(StatusCode::SERVICE_UNAVAILABLE, "the count of this poll is catching up with the chain; retry in a few minutes"));
         }
+        // A poll taken from the chain gets the relay once it is seconded: until then anyone
+        // could make this wallet pay for ballots in polls nobody asked for.
+        if !l.shown(app.cfg.announced_min_weight) {
+            return Err(refusal(StatusCode::FORBIDDEN, "no_relay", "this poll is not listed here yet; post your ballot with any wallet"));
+        }
         (l.poll.clone(), spent)
     };
     let tip = app.node.tip_daa().await.map_err(|e| not_posted(StatusCode::BAD_GATEWAY, e))?;
@@ -677,6 +708,46 @@ async fn relay_ballot(State(app): State<Arc<App>>, Path(id): Path<String>, Json(
     }
 }
 
+/// Copy the polls and rolls announced on chain into the directory (`chain-<id>.poll`,
+/// `chain-<id>.roll`), where [`load_polls`] checks and lists them like any other file. Reads on
+/// from where the last pass stopped.
+async fn sync_announced(app: &App) {
+    let Some(since) = app.cfg.announced_since else { return };
+    let tip = app.tip_daa.load(std::sync::atomic::Ordering::Relaxed);
+    let from = app.announced_to.load(std::sync::atomic::Ordering::Relaxed).max(since);
+    let dir = &app.cfg.polls_dir;
+    let taken = || std::fs::read_dir(dir).map(|d| d.flatten().filter(|e| e.file_name().to_string_lossy().starts_with("chain-")).count()).unwrap_or(0);
+    let write = |name: String, bytes: Vec<u8>| {
+        let path = dir.join(&name);
+        if path.exists() {
+            return;
+        }
+        if taken() >= app.cfg.announced_max {
+            log::warn!("{name}: not taken from the chain: {} announced definitions are held already (--announced-max)", app.cfg.announced_max);
+            return;
+        }
+        match std::fs::write(&path, hex(&bytes)) {
+            Ok(()) => log::info!("{name}: announced on chain, taken into the directory"),
+            Err(e) => log::warn!("cannot write {}: {e}", path.display()),
+        }
+    };
+    let (rolls, polls) = match (app.node.announced_rolls(from).await, app.node.announced_polls(from).await) {
+        (Ok(r), Ok(p)) => (r, p),
+        (Err(e), _) | (_, Err(e)) => {
+            log::warn!("announced polls not read: {e}");
+            return;
+        }
+    };
+    for (roll, _, _) in rolls {
+        write(format!("chain-{}.roll", hex(&roll.id())), roll.to_bytes());
+    }
+    for a in polls {
+        write(format!("chain-{}.poll", hex(&a.poll.id())), a.poll.to_bytes());
+    }
+    // Read again from a little below the tip next time: a block near it can still change.
+    app.announced_to.store(tip.saturating_sub(SETTLE.saturating_mul(2)).max(since), std::sync::atomic::Ordering::Relaxed);
+}
+
 /// List any new `*.poll` file. A file that does not decode, is for another network or does not
 /// match the chain is logged and skipped; so is one this node cannot check, unless the operator
 /// lists unchecked polls.
@@ -706,6 +777,7 @@ async fn load_polls(app: &App) {
         if app.polls.read().await.contains_key(&id) {
             continue;
         }
+        let from_chain = path.file_name().is_some_and(|n| n.to_string_lossy().starts_with("chain-"));
         if let Some(days) = app.cfg.require_intent_days {
             // A roll poll's snapshot is its roll's: the roll is the one announced in advance.
             let target = match poll.setup.roll {
@@ -740,6 +812,7 @@ async fn load_polls(app: &App) {
             let text = load_text(&path, &poll);
             let mut listed = Listed::new(poll);
             listed.text = text;
+            listed.from_chain = from_chain;
             if let Some(block) = roll_snapshot {
                 listed.supply = app.node.supply_at(block).await;
             }
@@ -770,6 +843,7 @@ async fn load_polls(app: &App) {
         let mut listed = Listed::new(poll);
         listed.supply = supply;
         listed.text = text;
+        listed.from_chain = from_chain;
         listed.reveals = load_reveals(&app.cfg.polls_dir, &id);
         app.polls.write().await.insert(id, listed);
     }
@@ -875,6 +949,7 @@ async fn pass(app: &App) {
     {
         log::warn!("relay wallet: {e}");
     }
+    sync_announced(app).await;
     load_polls(app).await;
     let ids: Vec<String> = app.polls.read().await.keys().cloned().collect();
     for id in ids {
@@ -983,6 +1058,7 @@ pub async fn serve(node: Node, cfg: ServeConfig) -> Result<(), String> {
         relay,
         tip_daa: 0.into(),
         verify_gate: Semaphore::new(VERIFY_SLOTS),
+        announced_to: 0.into(),
     });
     let background = app.clone();
     tokio::spawn(async move {

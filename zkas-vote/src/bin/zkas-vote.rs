@@ -277,6 +277,19 @@ enum Cmd {
         /// without one could have had its snapshot picked after the fact.
         #[arg(long)]
         require_intent_days: Option<u64>,
+        /// Also list the polls and rolls announced on chain (`announce`, `roll-announce`) at or
+        /// after this DAA score, so that nobody has to ask the operator to list a poll. Each is
+        /// checked like a file in the directory. Use with `--require-intent-days` and
+        /// `--announced-min-weight` to keep made-up polls out of the list.
+        #[arg(long)]
+        list_announced_since_daa: Option<u64>,
+        /// A poll taken from the chain is shown (and relayed for) once ballots of at least this
+        /// weight, in sompi, stand in it: holders second it by voting with its definition.
+        #[arg(long, default_value_t = 0)]
+        announced_min_weight: u64,
+        /// Most polls and rolls taken from the chain.
+        #[arg(long, default_value_t = 200)]
+        announced_max: usize,
     },
     /// Count the poll. Needs the block bodies of the poll's window, and the snapshot's spent
     /// set: from `--spent-file`, else rebuilt from a node that serves history from genesis.
@@ -925,7 +938,19 @@ async fn main() {
                 println!("revealed in transaction {}", hex(&txid));
             }
         }
-        Cmd::Serve { listen, polls_dir, tick_secs, relay_seed_file, relay_min_weight, relay_max_per_poll, list_unchecked, require_intent_days } => {
+        Cmd::Serve {
+            listen,
+            polls_dir,
+            tick_secs,
+            relay_seed_file,
+            relay_min_weight,
+            relay_max_per_poll,
+            list_unchecked,
+            require_intent_days,
+            list_announced_since_daa,
+            announced_min_weight,
+            announced_max,
+        } => {
             let relay_seed = relay_seed_file.map(|path| {
                 let text = std::fs::read_to_string(&path).unwrap_or_else(|e| fatal(format!("cannot read {path}: {e}")));
                 unhex(&text).and_then(|v| <[u8; 32]>::try_from(v).ok()).unwrap_or_else(|| fatal(format!("{path} must hold 64 hex characters")))
@@ -939,6 +964,9 @@ async fn main() {
                 relay_max_per_poll,
                 list_unchecked,
                 require_intent_days,
+                announced_since: list_announced_since_daa,
+                announced_min_weight,
+                announced_max,
             };
             ok(zkas_vote::serve::serve(node, cfg).await);
         }
