@@ -85,12 +85,18 @@ pub struct ServeConfig {
     /// after this DAA score: nobody has to ask the operator. Each goes through the same checks
     /// as a file in the directory (it is written there as `chain-<id>.poll`).
     pub announced_since: Option<u64>,
-    /// A poll taken from the chain shows in the list once ballots of at least this weight, in
-    /// sompi, stand in it: holders second it by voting, which they can do with its id alone
-    /// (`GET /polls/<id>` answers and the relay posts for it meanwhile). 0 lists it at once.
+    /// A poll taken from the chain shows in the list, and gets the relay, once ballots of at
+    /// least this weight, in sompi, stand in it: holders second it by voting, which they can do
+    /// with its id alone (`GET /polls/<id>` answers for it meanwhile; a wallet posts its own
+    /// ballot). 0 lists it at once.
     pub announced_min_weight: u64,
     /// Most polls and rolls taken from the chain.
     pub announced_max: usize,
+    /// An announcement is taken only if its carrier paid at least this fee, in sompi. Taking a
+    /// poll costs this service a count and, for a snapshot it has not seen, a replay of the spent
+    /// set; without a price anyone could fill `announced_max` and stall the service for the cost
+    /// of minimum-fee transactions.
+    pub announced_min_fee: u64,
 }
 
 /// A ballot this relay posted, so the same ballot handed in again gets the same answer.
@@ -143,6 +149,8 @@ struct Listed {
     text: Option<Arc<Vec<u8>>>,
     /// Taken from the chain, not placed by the operator: listed once it is seconded.
     from_chain: bool,
+    /// Its spent set is being prepared in the background.
+    preparing: bool,
 }
 
 /// Largest proposal text served.
@@ -151,7 +159,9 @@ const MAX_TEXT: u64 = 256 * 1024;
 /// The proposal text of a listed poll: `<name>.txt` beside `<name>.poll`, served only if it is
 /// the text whose hash the poll carries (a voter's device checks that again).
 fn load_text(path: &std::path::Path, poll: &Poll) -> Option<Arc<Vec<u8>>> {
-    let file = path.with_extension("txt");
+    // The operator's file, else the text this service took from the chain ([`attach_texts`]).
+    let named = path.with_extension("txt");
+    let file = if named.exists() { named } else { path.with_file_name(format!("{}.text", hex(&poll.id()))) };
     let meta = std::fs::metadata(&file).ok()?;
     if meta.len() > MAX_TEXT {
         log::warn!("{}: not served: larger than {MAX_TEXT} bytes", file.display());
@@ -183,6 +193,7 @@ impl Listed {
             supply: None,
             text: None,
             from_chain: false,
+            preparing: false,
             pool_records: None,
         }
     }
@@ -254,7 +265,19 @@ struct App {
     verify_gate: Semaphore,
     /// How far the chain has been read for announced polls and rolls.
     announced_to: std::sync::atomic::AtomicU64,
+    /// Files taken from the chain and then refused for good (wrong facts, no intent): not taken
+    /// again, and not counted against `announced_max`.
+    rejected: std::sync::Mutex<std::collections::HashSet<String>>,
+    /// Proposal texts seen on chain that no listed poll has claimed yet (bounded).
+    texts: std::sync::Mutex<Vec<([u8; 8], Vec<u8>)>>,
+    /// One spent set is prepared at a time, off the counting pass.
+    spent_gate: Arc<Semaphore>,
+    /// What [`warn_file`] said lately.
+    said: std::sync::Mutex<HashMap<String, std::time::Instant>>,
 }
+
+/// Most unclaimed proposal texts kept.
+const MAX_PENDING_TEXTS: usize = 64;
 
 type ApiError = (StatusCode, Json<Value>);
 
@@ -469,6 +492,18 @@ async fn escrow_reveal(State(app): State<Arc<App>>, Path(id): Path<String>, Json
     Ok(Json(json!({ "held": l.reveals.len() })))
 }
 
+/// How many ballots this relay has paid for in a poll, kept across restarts (`<id>.relayed`):
+/// the per-poll budget is what bounds the relay wallet's spend, and a restart must not refill it.
+fn save_relayed(dir: &std::path::Path, id: &str, count: u64) {
+    if let Err(e) = std::fs::write(dir.join(format!("{id}.relayed")), count.to_string()) {
+        log::warn!("cannot keep the relay count of poll {id}: {e}");
+    }
+}
+
+fn load_relayed(dir: &std::path::Path, id: &str) -> u64 {
+    std::fs::read_to_string(dir.join(format!("{id}.relayed"))).ok().and_then(|t| t.trim().parse().ok()).unwrap_or(0)
+}
+
 fn save_reveals(dir: &std::path::Path, id: &str, reveals: &BTreeMap<[u8; 32], Reveal>) {
     let path = dir.join(format!("{id}.reveals"));
     let tmp = path.with_extension("reveals.tmp");
@@ -540,7 +575,6 @@ fn posted_json(txid: &[u8; 32], weight: u64, choice: u8, already: bool) -> Json<
 /// a ballot it already posted is answered with that carrier at no cost.
 async fn relay_ballot(State(app): State<Arc<App>>, Path(id): Path<String>, Json(req): Json<RelayReq>) -> Result<Json<Value>, ApiError> {
     let id = id.to_ascii_lowercase();
-    let wallet = app.relay.as_ref().ok_or_else(|| refusal(StatusCode::NOT_FOUND, "no_relay", "this service does not relay ballots; post yours with any wallet"))?;
     let body = unhex(&req.ballot_hex).ok_or_else(|| api_err(StatusCode::BAD_REQUEST, "ballot_hex is not hex"))?;
     let bid = ballot_id(&body);
 
@@ -548,7 +582,9 @@ async fn relay_ballot(State(app): State<Arc<App>>, Path(id): Path<String>, Json(
         let map = app.polls.read().await;
         let l = map.get(&id).ok_or_else(|| api_err(StatusCode::NOT_FOUND, "no such poll"))?;
         // The same ballot again (a wallet whose answer was lost tries again): the carrier that
-        // already brought it, whoever posted it. Answered even after the poll has closed.
+        // already brought it, whoever posted it. Answered even after the poll has closed, and by
+        // a service that relays nothing: a wallet that posted its own ballot and lost the answer
+        // learns here whether it is on chain.
         if let Some(txid) = l.already_posted(&bid) {
             // A sealed ballot's choice is never in an answer: the ballot's bytes are public once
             // mined, so anyone could hand them in and read it here.
@@ -558,14 +594,19 @@ async fn relay_ballot(State(app): State<Arc<App>>, Path(id): Path<String>, Json(
             };
             return Ok(posted_json(&txid, weight, choice, true));
         }
+        if app.relay.is_none() {
+            return Err(refusal(StatusCode::NOT_FOUND, "no_relay", "this service does not relay ballots; post yours with any wallet"));
+        }
         let spent = l.spent.clone().ok_or_else(|| not_posted(StatusCode::SERVICE_UNAVAILABLE, "this poll's snapshot is still being prepared; retry later"))?;
         if !l.current(app.cfg.tick) {
             return Err(not_posted(StatusCode::SERVICE_UNAVAILABLE, "the count of this poll is catching up with the chain; retry in a few minutes"));
         }
-        // A poll taken from the chain is relayed for before it shows in the list: that is how
-        // holders second it. It costs this wallet nothing an announcer does not pay too: each
-        // made-up poll costs its announcer a fee, and each ballot in it needs coins of at least
-        // the relay's minimum weight that have not voted in it.
+        // A poll taken from the chain gets the relay once it is seconded. Before that, one
+        // announcement fee would buy as many relayed ballots as its author has coins of the
+        // relay's minimum weight; the wallets that second a poll post their own ballots.
+        if !l.shown(app.cfg.announced_min_weight) {
+            return Err(refusal(StatusCode::FORBIDDEN, "no_relay", "this poll is not listed here yet; post your ballot with your own wallet"));
+        }
         (l.poll.clone(), spent)
     };
     let tip = app.node.tip_daa().await.map_err(|e| not_posted(StatusCode::BAD_GATEWAY, e))?;
@@ -635,6 +676,7 @@ async fn relay_ballot(State(app): State<Arc<App>>, Path(id): Path<String>, Json(
     // What an answer may say about the choice: nothing, for a sealed ballot (see above).
     let shown_choice = if poll.is_sealed() { SEALED } else { checked.choice };
     // One relay at a time: the wallet lock also orders the checks below against each other.
+    let wallet = app.relay.as_ref().ok_or_else(|| refusal(StatusCode::NOT_FOUND, "no_relay", "this service does not relay ballots; post yours with any wallet"))?;
     let mut wallet = wallet.lock().await;
     // A ballot this relay posted longer ago than the reservation and the count has not seen: its
     // carrier is either still waiting in the mempool (answer with it) or was dropped (post again).
@@ -683,6 +725,7 @@ async fn relay_ballot(State(app): State<Arc<App>>, Path(id): Path<String>, Json(
             log::info!("relayed a ballot of {} sompi for poll {} in {}", checked.weight, &id[..16], hex(&txid));
             if let Some(l) = map.get_mut(&id) {
                 l.posted.insert(bid, Posted { txid, weight: checked.weight, choice: shown_choice, at: std::time::Instant::now() });
+                save_relayed(&app.cfg.polls_dir, &id, l.relayed_count);
                 if let Some(r) = reveal {
                     l.reveals.insert(bid, r);
                     save_reveals(&app.cfg.polls_dir, &id, &l.reveals);
@@ -730,21 +773,93 @@ async fn sync_announced(app: &App) {
             Err(e) => log::warn!("cannot write {}: {e}", path.display()),
         }
     };
-    let (rolls, polls) = match (app.node.announced_rolls(from).await, app.node.announced_polls(from).await) {
-        (Ok(r), Ok(p)) => (r, p),
-        (Err(e), _) | (_, Err(e)) => {
+    let (rolls, polls, texts) = match (app.node.announced_rolls_with_fee(from).await, app.node.announced_polls(from).await, app.node.announced_texts(from).await) {
+        (Ok(r), Ok(p), Ok(t)) => (r, p, t),
+        (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => {
             log::warn!("announced polls not read: {e}");
             return;
         }
     };
-    for (roll, _, _) in rolls {
-        write(format!("chain-{}.roll", hex(&roll.id())), roll.to_bytes());
+    let min_fee = app.cfg.announced_min_fee;
+    let refused = |name: &str| app.rejected.lock().is_ok_and(|r| r.contains(name));
+    for (roll, _, _, fee) in rolls {
+        let name = format!("chain-{}.roll", hex(&roll.id()));
+        if fee >= min_fee && !refused(&name) {
+            write(name, roll.to_bytes());
+        }
     }
     for a in polls {
-        write(format!("chain-{}.poll", hex(&a.poll.id())), a.poll.to_bytes());
+        let name = format!("chain-{}.poll", hex(&a.poll.id()));
+        if a.fee >= min_fee && !refused(&name) {
+            write(name, a.poll.to_bytes());
+        }
+    }
+    if let Ok(mut pending) = app.texts.lock() {
+        for t in texts {
+            if !pending.contains(&t) {
+                if pending.len() >= MAX_PENDING_TEXTS {
+                    pending.remove(0);
+                }
+                pending.push(t);
+            }
+        }
     }
     // Read again from a little below the tip next time: a block near it can still change.
     app.announced_to.store(tip.saturating_sub(SETTLE.saturating_mul(2)).max(since), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Give listed polls the proposal texts seen on chain: a text is kept only by the poll whose id
+/// it names and whose hash it has, and is then written beside the definitions as `<id>.text`.
+async fn attach_texts(app: &App) {
+    let pending: Vec<([u8; 8], Vec<u8>)> = match app.texts.lock() {
+        Ok(p) if !p.is_empty() => p.clone(),
+        _ => return,
+    };
+    let mut claimed = Vec::new();
+    {
+        let mut map = app.polls.write().await;
+        for l in map.values_mut().filter(|l| l.text.is_none() && l.poll.text_hash != [0; 32]) {
+            let id = l.poll.id();
+            if let Some((prefix, text)) = pending.iter().find(|(p, t)| *p == id[..8] && kaspa_shielded_core::vote::text_hash(t) == l.poll.text_hash) {
+                let path = app.cfg.polls_dir.join(format!("{}.text", hex(&id)));
+                if let Err(e) = std::fs::write(&path, text) {
+                    log::warn!("cannot keep {}: {e}", path.display());
+                }
+                log::info!("poll {}: proposal text taken from the chain ({} bytes)", &hex(&id)[..16], text.len());
+                l.text = Some(Arc::new(text.clone()));
+                claimed.push((*prefix, text.clone()));
+            }
+        }
+    }
+    if let Ok(mut p) = app.texts.lock() {
+        p.retain(|t| !claimed.contains(t));
+    }
+}
+
+/// Say why a file in the directory is not listed: once, then again only every ten minutes. The
+/// directory is read on every pass, and a file that stays wrong would otherwise fill the log.
+fn warn_file(app: &App, path: &std::path::Path, why: String) {
+    const AGAIN: Duration = Duration::from_secs(600);
+    let key = format!("{}: {why}", path.display());
+    let Ok(mut said) = app.said.lock() else { return };
+    let now = std::time::Instant::now();
+    said.retain(|_, at| now.duration_since(*at) < AGAIN);
+    if let std::collections::hash_map::Entry::Vacant(first) = said.entry(key) {
+        log::warn!("{}", first.key());
+        first.insert(now);
+    }
+}
+
+/// A file taken from the chain that can never be listed: removed, and not taken again.
+fn reject_chain_file(app: &App, path: &std::path::Path) {
+    let Some(name) = path.file_name().map(|n| n.to_string_lossy().into_owned()) else { return };
+    if !name.starts_with("chain-") {
+        return;
+    }
+    let _ = std::fs::remove_file(path);
+    if let Ok(mut r) = app.rejected.lock() {
+        r.insert(name);
+    }
 }
 
 /// List any new `*.poll` file. A file that does not decode, is for another network or does not
@@ -758,7 +873,7 @@ async fn load_polls(app: &App) {
                 Some(Ok(roll)) => {
                     app.rolls.write().await.entry(roll.id()).or_insert(roll);
                 }
-                _ => log::warn!("{}: not a roll definition", path.display()),
+                _ => warn_file(app, &path, "not a roll definition".into()),
             }
         }
     }
@@ -769,7 +884,8 @@ async fn load_polls(app: &App) {
             continue;
         }
         let Some(poll) = std::fs::read_to_string(&path).ok().and_then(|t| unhex(&t)).and_then(|b| Poll::from_bytes(&b).ok()) else {
-            log::warn!("{}: not a poll definition", path.display());
+            warn_file(app, &path, "not a poll definition".into());
+            reject_chain_file(app, &path);
             continue;
         };
         let id = hex(&poll.id());
@@ -791,11 +907,12 @@ async fn load_polls(app: &App) {
             match announced {
                 Ok(Some(_)) => {}
                 Ok(None) => {
-                    log::warn!("{}: not listed: no intent announced it before its snapshot (--require-intent-days)", path.display());
+                    warn_file(app, &path, "not listed: no intent announced it before its snapshot (--require-intent-days)".into());
+                    reject_chain_file(app, &path);
                     continue;
                 }
                 Err(e) => {
-                    log::warn!("{}: not listed yet: {e}", path.display());
+                    warn_file(app, &path, format!("not listed yet: {e}"));
                     continue;
                 }
             }
@@ -803,7 +920,7 @@ async fn load_polls(app: &App) {
         if let Some(roll) = poll.setup.roll {
             // Checked when its pool is built (`spent_set`): the pool must have the stated facts.
             if !app.rolls.read().await.contains_key(&roll) {
-                log::warn!("{}: not listed: its roll {} is not in the directory", path.display(), hex(&roll));
+                warn_file(app, &path, format!("not listed: its roll {} is not in the directory", hex(&roll)));
                 continue;
             }
             log::info!("listing roll poll {id}: {}", poll.title);
@@ -816,20 +933,24 @@ async fn load_polls(app: &App) {
                 listed.supply = app.node.supply_at(block).await;
             }
             listed.reveals = load_reveals(&app.cfg.polls_dir, &id);
+            listed.relayed_count = load_relayed(&app.cfg.polls_dir, &id);
             app.polls.write().await.insert(id, listed);
             continue;
         }
         match app.node.check_poll(&poll).await {
             Err(e) => {
-                log::warn!("{}: {e}", path.display());
+                warn_file(app, &path, e);
+                reject_chain_file(app, &path);
                 continue;
             }
             Ok(false) if !app.cfg.list_unchecked => {
                 // Retried every pass: a node that is still syncing may be able to check it later.
-                log::warn!(
-                    "{}: not listed: this node keeps no tree for the snapshot block, so the poll's root cannot be checked here \
-                     (a false root would count forged ballots); check it on an archival node and pass --list-unchecked",
-                    path.display()
+                warn_file(
+                    app,
+                    &path,
+                    "not listed: this node keeps no tree for the snapshot block, so the poll's root cannot be checked here \
+                     (a false root would count forged ballots); check it on an archival node and pass --list-unchecked"
+                        .into(),
                 );
                 continue;
             }
@@ -844,6 +965,7 @@ async fn load_polls(app: &App) {
         listed.text = text;
         listed.from_chain = from_chain;
         listed.reveals = load_reveals(&app.cfg.polls_dir, &id);
+        listed.relayed_count = load_relayed(&app.cfg.polls_dir, &id);
         app.polls.write().await.insert(id, listed);
     }
 }
@@ -868,7 +990,13 @@ where
 /// Also returns a roll poll's pool records.
 async fn spent_set(app: &App, poll: &Poll) -> Result<(SpentSet, Option<Vec<u8>>), String> {
     let Some(roll_id) = poll.setup.roll else {
-        let path = app.cfg.polls_dir.join(format!("{}.spent", hex(&poll.id())));
+        // The operator's file for this poll (`create --spent-out`), else one file per snapshot:
+        // polls taken at the same snapshot share it, so only the first costs a replay.
+        let own = app.cfg.polls_dir.join(format!("{}.spent", hex(&poll.id())));
+        if let Some(s) = std::fs::read(&own).ok().and_then(|b| SpentSet::from_file_bytes_for(&b, poll.snapshot_nullifiers, &poll.snapshot_spent_hash)) {
+            return Ok((s, None));
+        }
+        let path = app.cfg.polls_dir.join(format!("snapshot-{}.spent", hex(&poll.snapshot_spent_hash)));
         log::info!("preparing the spent set at the snapshot of poll {}...", hex(&poll.id()));
         let s = cached_spent(path, poll.snapshot_nullifiers, poll.snapshot_spent_hash, app.node.spent_at_snapshot(poll, |at, to| log::info!("  daa {at} of {to}"))).await?;
         return Ok((s, None));
@@ -937,7 +1065,7 @@ async fn publish_reveals(app: &App, id: &str) {
 }
 
 /// One pass: list new polls, prepare snapshots, count further.
-async fn pass(app: &App) {
+async fn pass(app: &Arc<App>) {
     if let Ok(tip) = app.node.tip_daa().await {
         app.tip_daa.store(tip, std::sync::atomic::Ordering::Relaxed);
     }
@@ -950,6 +1078,7 @@ async fn pass(app: &App) {
     }
     sync_announced(app).await;
     load_polls(app).await;
+    attach_texts(app).await;
     let ids: Vec<String> = app.polls.read().await.keys().cloned().collect();
     for id in ids {
         // Work on copies, so readers are never held up by a chain walk.
@@ -962,22 +1091,32 @@ async fn pass(app: &App) {
             continue;
         }
         publish_reveals(app, &id).await;
-        let spent = match spent {
-            Some(s) => s,
-            None => match spent_set(app, &poll).await {
-                Ok((s, records)) => {
-                    if let Some(l) = app.polls.write().await.get_mut(&id) {
-                        l.pool_records = records.map(Arc::new);
+        let Some(spent) = spent else {
+            // Prepared off this pass, one at a time: a snapshot's spent set can take a replay of
+            // the chain, and the other polls' counts (and the relay, which needs a current
+            // count) must not wait for it.
+            let mut map = app.polls.write().await;
+            let Some(l) = map.get_mut(&id) else { continue };
+            if !l.preparing {
+                l.preparing = true;
+                let (app, id, poll) = (app.clone(), id.clone(), poll.clone());
+                tokio::spawn(async move {
+                    let _one = app.spent_gate.clone().acquire_owned().await;
+                    let made = spent_set(&app, &poll).await;
+                    let mut map = app.polls.write().await;
+                    let Some(l) = map.get_mut(&id) else { return };
+                    l.preparing = false;
+                    match made {
+                        Ok((s, records)) => {
+                            l.pool_records = records.map(Arc::new);
+                            l.spent = Some(Arc::new(s));
+                            l.problem = None;
+                        }
+                        Err(e) => l.problem = Some(e),
                     }
-                    Arc::new(s)
-                }
-                Err(e) => {
-                    if let Some(l) = app.polls.write().await.get_mut(&id) {
-                        l.problem = Some(e);
-                    }
-                    continue;
-                }
-            },
+                });
+            }
+            continue;
         };
         let mut problem = None;
         match recount.take() {
@@ -1021,7 +1160,6 @@ async fn pass(app: &App) {
         }
         let mut map = app.polls.write().await;
         let Some(l) = map.get_mut(&id) else { continue };
-        l.spent = Some(spent);
         l.run = run;
         l.recount = recount;
         l.is_final = is_final;
@@ -1058,6 +1196,10 @@ pub async fn serve(node: Node, cfg: ServeConfig) -> Result<(), String> {
         tip_daa: 0.into(),
         verify_gate: Semaphore::new(VERIFY_SLOTS),
         announced_to: 0.into(),
+        rejected: Default::default(),
+        texts: Default::default(),
+        spent_gate: Arc::new(Semaphore::new(1)),
+        said: Default::default(),
     });
     let background = app.clone();
     tokio::spawn(async move {

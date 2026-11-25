@@ -15611,7 +15611,6 @@ async fn vote_carrier(
         .map(|d| ActionDisclosureJson { spend_value: d.spend_value, out_value: d.out_value, out_recipient: hex(&d.out_recipient), out_rseed: hex(&d.out_rseed), rcv: hex(&d.rcv) })
         .collect();
     let bundle_hex = hex(&payment.effects.to_bytes());
-    let txid = payment_tx(payment.effects.to_bytes()).id().to_string();
     let mut sid = [0u8; 24];
     rand::rngs::OsRng.fill_bytes(&mut sid);
     let session = hex(&sid);
@@ -15629,9 +15628,9 @@ async fn vote_carrier(
         "fee_sompi_exact": fee.to_string(),
         // What the device names as the recipient of its zero-value check.
         "to": String::from(&Address::new(state.prefix, Version::ShieldedOrchard, &to)),
+        // The coin that pays. (The transaction's id is known only once it is signed: it covers
+        // the signatures. `/api/wallet/submit` answers with it.)
         "positions": [position],
-        // The id the transaction will have once signed (signatures are not part of it).
-        "txid": txid,
     })))
 }
 

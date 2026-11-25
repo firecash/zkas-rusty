@@ -270,6 +270,9 @@ pub struct PayingWallet {
     /// Tests of the hold and lock rules only: pay with a note IN `keep` (the opposite of what a
     /// wallet should do), so the vote that depends on it is seen to stop counting.
     pay_from_keep: bool,
+    /// Sompi paid on top of the relay minimum by every carrier of this wallet. An announcement
+    /// pays it so that services which list announced polls take it ([`Node::post_paying`]).
+    extra_fee: u64,
 }
 
 impl PayingWallet {
@@ -291,6 +294,8 @@ pub struct Announcement {
     pub poll: Poll,
     pub txid: [u8; 32],
     pub accepted_daa: u64,
+    /// The fee its carrier paid, in sompi: what announcing it cost its author.
+    pub fee: u64,
 }
 
 /// A ballot body, and for a sealed poll the salt that reveals it.
@@ -724,6 +729,11 @@ impl Node {
     /// The compact records the block already came with say which transactions address the box;
     /// only those are fetched in full.
     pub async fn box_messages(&self, block: &RpcShieldedChainBlock) -> Result<Vec<([u8; 32], Result<BoxMessage, CarrierError>)>, String> {
+        Ok(self.box_carriers(block).await?.into_iter().map(|(txid, _, msg)| (txid, msg)).collect())
+    }
+
+    /// [`Self::box_messages`] with the fee each carrier paid (its bundle's public value balance).
+    pub async fn box_carriers(&self, block: &RpcShieldedChainBlock) -> Result<Vec<([u8; 32], u64, Result<BoxMessage, CarrierError>)>, String> {
         let mut out = Vec::new();
         for (i, actions) in block.accepted_actions.iter().enumerate() {
             let records: Option<Vec<CompactActionRecord>> =
@@ -735,7 +745,7 @@ impl Node {
             let txid = block.accepted_txids.get(i).ok_or("the node did not name the accepted transactions (update the node)")?;
             let bundle = self.carrier_bundle(block.hash, txid, &records).await?;
             if let Some(msg) = BoxMessage::read(&bundle) {
-                out.push((txid.as_bytes(), msg));
+                out.push((txid.as_bytes(), u64::try_from(bundle.value_balance).unwrap_or(0), msg));
             }
         }
         Ok(out)
@@ -911,11 +921,38 @@ impl Node {
             .collect())
     }
 
+    /// Transactions that are in a block but not yet in the selected chain's
+    /// accepted list: a transaction leaves the mempool when a block includes it, and shows among
+    /// the accepted actions only when the next chain block accepts that block. In between it is
+    /// in neither place, and a wallet that looked only there would spend its note a second time
+    /// (the second payment is then dropped without a word), or post a second ballot of coins
+    /// whose first is one block from being accepted. Read from the blocks the virtual block
+    /// builds on.
+    async fn unaccepted_bundles(&self) -> Result<Vec<ShieldedBundle>, String> {
+        let dag = deadline("get_block_dag_info", self.client.get_block_dag_info()).await?;
+        let mut hashes = dag.virtual_parent_hashes.clone();
+        hashes.extend(dag.tip_hashes.iter().copied().filter(|h| !dag.virtual_parent_hashes.contains(h)));
+        let mut out = Vec::new();
+        for hash in hashes {
+            let block = deadline(&format!("get_block({hash})"), self.client.get_block(hash, true)).await?;
+            out.extend(block.transactions.iter().filter(|t| t.version == TX_VERSION_SHIELDED).filter_map(|t| ShieldedBundle::from_bytes(&t.payload).ok()));
+        }
+        Ok(out)
+    }
+
+    /// Shielded transactions on their way to the accepted chain: waiting in the mempool, or in a
+    /// block not accepted yet ([`Self::unaccepted_bundles`]).
+    async fn pending_bundles(&self) -> Result<Vec<ShieldedBundle>, String> {
+        let mut all = self.mempool_bundles().await?;
+        all.extend(self.unaccepted_bundles().await?);
+        Ok(all)
+    }
+
     /// Whether a carrier of exactly this ballot is waiting in this node's mempool.
     pub async fn ballot_in_mempool(&self, poll: &Poll, body: &[u8]) -> Result<bool, String> {
         let id = poll.id();
         Ok(self
-            .mempool_bundles()
+            .pending_bundles()
             .await?
             .iter()
             .any(|b| matches!(BoxMessage::read(b), Some(Ok(m)) if m.kind == BoxKind::Ballot && m.poll_prefix == id[..8] && m.body == body)))
@@ -948,7 +985,7 @@ impl Node {
                 }
             }
         }
-        for bundle in self.mempool_bundles().await? {
+        for bundle in self.pending_bundles().await? {
             if let Some(Ok(msg)) = BoxMessage::read(&bundle) {
                 take(&msg);
             }
@@ -962,14 +999,32 @@ impl Node {
         let found = self.box_blocks(start, from_daa, NEVER, NEVER, 0, false).await?;
         let mut out = Vec::new();
         for b in &found.hits {
-            for (txid, msg) in self.box_messages(b).await? {
+            for (txid, fee, msg) in self.box_carriers(b).await? {
                 let Ok(msg) = msg else { continue };
                 if msg.kind != BoxKind::Poll {
                     continue;
                 }
                 let Ok(poll) = Poll::from_bytes(&msg.body) else { continue };
                 if poll.network == self.network_domain() && msg.poll_prefix == poll.id()[..8] {
-                    out.push(Announcement { poll, txid, accepted_daa: b.daa_score });
+                    out.push(Announcement { poll, txid, accepted_daa: b.daa_score, fee });
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Proposal texts published on chain in `from_daa..=tip`: (the 8-byte prefix of the poll id
+    /// each names, the text). A reader keeps one only for a poll whose hash it matches.
+    pub async fn announced_texts(&self, from_daa: u64) -> Result<Vec<([u8; 8], Vec<u8>)>, String> {
+        let start = RpcHash::from_bytes(self.snapshot_below(from_daa.max(1)).await?.block);
+        let found = self.box_blocks(start, from_daa, NEVER, NEVER, 0, false).await?;
+        let mut out = Vec::new();
+        for b in &found.hits {
+            for (_, msg) in self.box_messages(b).await? {
+                if let Ok(msg) = msg
+                    && msg.kind == BoxKind::Text
+                {
+                    out.push((msg.poll_prefix, msg.body));
                 }
             }
         }
@@ -1149,7 +1204,7 @@ impl Node {
         // it never lies past the block this replay stops at.
         let (db, cursor, partial) = self.replay_start(seed, u64::MAX).await?;
         let started_at = cursor;
-        let mut wallet = PayingWallet { seed, db, cursor, held: Vec::new(), recent_spent: HashSet::new(), keep: HashSet::new(), pay_from_keep: false };
+        let mut wallet = PayingWallet { seed, db, cursor, held: Vec::new(), recent_spent: HashSet::new(), keep: HashSet::new(), pay_from_keep: false, extra_fee: 0 };
         self.advance_wallet(&mut wallet).await?;
         if let Some(dir) = &self.wallet_cache
             && wallet.cursor != started_at
@@ -1177,10 +1232,11 @@ impl Node {
     /// voter: a ballot is complete on its own, so anyone can post it.
     pub async fn post_one(&self, wallet: &mut PayingWallet, message: &BoxMessage) -> Result<[u8; 32], String> {
         let payees = message.payees().map_err(|e| e.to_string())?;
-        let fee = min_relay_fee_for_actions(payees.len() + 1);
+        let fee = min_relay_fee_for_actions(payees.len() + 1).saturating_add(wallet.extra_fee);
         let tip = self.tip_daa().await?;
-        // A note whose spend is waiting in the mempool (from another run of this wallet) is taken.
-        let in_mempool: HashSet<[u8; 32]> = self.mempool_bundles().await?.iter().flat_map(|b| b.actions.iter().map(|a| a.nullifier)).collect();
+        // A note whose spend is waiting in the mempool (from another run of this wallet) is taken,
+        // and so is one whose spend sits in a block the chain has not accepted yet.
+        let in_mempool: HashSet<[u8; 32]> = self.pending_bundles().await?.iter().flat_map(|b| b.actions.iter().map(|a| a.nullifier)).collect();
         // Forget a held note the chain has since spent (it is gone from the wallet), and free
         // one whose carrier was never mined.
         wallet.held.retain(|(p, at)| at.elapsed() < HOLD && wallet.db.notes().iter().any(|n| n.position == *p));
@@ -1238,6 +1294,21 @@ impl Node {
     /// holds its coins) or drop that registration (on a roll).
     pub async fn post_keeping(&self, seed: [u8; 32], messages: &[BoxMessage], keep: &HashSet<[u8; 32]>) -> Result<Vec<[u8; 32]>, String> {
         self.post_with(seed, messages, keep, false).await
+    }
+
+    /// [`Self::post`] with every carrier paying a fee of at least `fee_at_least` sompi (never less
+    /// than the relay minimum). A service that lists polls announced on chain takes only
+    /// announcements that paid its price; the fee goes to miners.
+    pub async fn post_paying(&self, seed: [u8; 32], messages: &[BoxMessage], fee_at_least: u64) -> Result<Vec<[u8; 32]>, String> {
+        let mut wallet = self.paying_wallet(seed).await?;
+        let mut txids = Vec::with_capacity(messages.len());
+        for m in messages {
+            let floor = min_relay_fee_for_actions(m.payees().map_err(|e| e.to_string())?.len() + 1);
+            wallet.extra_fee = fee_at_least.saturating_sub(floor);
+            let id = self.post_one(&mut wallet, m).await.map_err(|e| format!("{e} ({} of {} posted)", txids.len(), messages.len()))?;
+            txids.push(id);
+        }
+        Ok(txids)
     }
 
     /// [`Self::post_keeping`]; with `pay_from_keep`, the reverse: every carrier is paid with a
@@ -1493,7 +1564,7 @@ impl Node {
                 }
             }
         }
-        for bundle in self.mempool_bundles().await? {
+        for bundle in self.pending_bundles().await? {
             if let Some(Ok(msg)) = BoxMessage::read(&bundle) {
                 take(&msg);
             }
@@ -1514,11 +1585,16 @@ impl Node {
 
     /// Rolls announced on chain since a DAA score.
     pub async fn announced_rolls(&self, from_daa: u64) -> Result<Vec<(Roll, [u8; 32], u64)>, String> {
+        Ok(self.announced_rolls_with_fee(from_daa).await?.into_iter().map(|(r, t, d, _)| (r, t, d)).collect())
+    }
+
+    /// [`Self::announced_rolls`] with the fee each announcement's carrier paid.
+    pub async fn announced_rolls_with_fee(&self, from_daa: u64) -> Result<Vec<(Roll, [u8; 32], u64, u64)>, String> {
         let start = RpcHash::from_bytes(self.snapshot_below(from_daa.max(1)).await?.block);
         let found = self.box_blocks(start, from_daa, NEVER, NEVER, 0, false).await?;
         let mut out = Vec::new();
         for b in &found.hits {
-            for (txid, msg) in self.box_messages(b).await? {
+            for (txid, fee, msg) in self.box_carriers(b).await? {
                 let Ok(msg) = msg else { continue };
                 if msg.kind != BoxKind::Roll {
                     continue;
@@ -1527,7 +1603,7 @@ impl Node {
                     && roll.network == self.network_domain()
                     && msg.poll_prefix == roll.id()[..8]
                 {
-                    out.push((roll, txid, b.daa_score));
+                    out.push((roll, txid, b.daa_score, fee));
                 }
             }
         }

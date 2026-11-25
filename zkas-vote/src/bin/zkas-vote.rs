@@ -180,6 +180,15 @@ enum Cmd {
         poll: String,
         #[arg(long)]
         seed_stdin: bool,
+        /// Pay at least this fee, in sompi, on the announcement (never less than the relay
+        /// minimum). Services that list polls announced on chain take only announcements that
+        /// paid their price (`serve --announced-min-fee`); the fee goes to miners.
+        #[arg(long, default_value_t = 0)]
+        fee_sompi: u64,
+        /// Also publish the poll's full proposal text (the file whose hash the poll carries, at
+        /// most about 18 KB), so that readers who found the poll on chain can read it.
+        #[arg(long)]
+        text: Option<String>,
     },
     /// List the polls announced on chain since a DAA score.
     Polls {
@@ -291,6 +300,11 @@ enum Cmd {
         /// Most polls and rolls taken from the chain.
         #[arg(long, default_value_t = 200)]
         announced_max: usize,
+        /// Take an announcement only if its carrier paid a fee of at least this, in sompi
+        /// (default 1 ZKAS). Each poll taken costs this service a count, and for a new snapshot a
+        /// replay of the spent set: the price is what keeps made-up polls from using that up.
+        #[arg(long, default_value_t = 100_000_000)]
+        announced_min_fee: u64,
     },
     /// Count the poll. Needs the block bodies of the poll's window, and the snapshot's spent
     /// set: from `--spent-file`, else rebuilt from a node that serves history from genesis.
@@ -347,6 +361,9 @@ enum Cmd {
         roll: String,
         #[arg(long)]
         seed_stdin: bool,
+        /// As for `announce`.
+        #[arg(long, default_value_t = 0)]
+        fee_sompi: u64,
     },
     /// Register the coins the wallet on stdin held at the roll's snapshot: up to 4 coins per
     /// registration, each paid whole into the pool to the wallet's vote key for this roll.
@@ -754,14 +771,25 @@ async fn main() {
                 std::process::exit(1);
             }
         }
-        Cmd::Announce { poll, seed_stdin } => {
+        Cmd::Announce { poll, seed_stdin, fee_sompi, text } => {
             let poll = read_poll(&poll);
             if poll.setup.roll.is_none() && !ok(node.check_poll(&poll).await) {
                 fatal("this node no longer keeps the snapshot block's tree, so the poll cannot be checked here; announce from an archival node");
             }
+            // Checked before anything is paid for.
+            let text = text.map(|path| {
+                let bytes = std::fs::read(&path).unwrap_or_else(|e| fatal(format!("cannot read {path}: {e}")));
+                BoxMessage::text(&poll, &bytes).unwrap_or_else(|| {
+                    fatal(format!("{path} is not this poll's text (its hash differs), is empty, or is longer than {} bytes", kaspa_shielded_core::vote::MAX_TEXT_LEN))
+                })
+            });
             let seed = read_seed(seed_stdin);
-            let txids = ok(node.post(seed, &[BoxMessage::announce(&poll)]).await);
+            let txids = ok(node.post_paying(seed, &[BoxMessage::announce(&poll)], fee_sompi).await);
             println!("announced in transaction {}", hex(&txids[0]));
+            if let Some(text) = text {
+                let txids = ok(node.post(seed, &[text]).await);
+                println!("text published in transaction {}", hex(&txids[0]));
+            }
         }
         Cmd::Polls { since_daa } => {
             for a in ok(node.announced_polls(since_daa).await) {
@@ -951,6 +979,7 @@ async fn main() {
             list_announced_since_daa,
             announced_min_weight,
             announced_max,
+            announced_min_fee,
         } => {
             let relay_seed = relay_seed_file.map(|path| {
                 let text = std::fs::read_to_string(&path).unwrap_or_else(|e| fatal(format!("cannot read {path}: {e}")));
@@ -968,6 +997,7 @@ async fn main() {
                 announced_since: list_announced_since_daa,
                 announced_min_weight,
                 announced_max,
+                announced_min_fee,
             };
             ok(zkas_vote::serve::serve(node, cfg).await);
         }
@@ -1123,13 +1153,13 @@ async fn main() {
                 std::process::exit(1);
             }
         }
-        Cmd::RollAnnounce { roll, seed_stdin } => {
+        Cmd::RollAnnounce { roll, seed_stdin, fee_sompi } => {
             let roll = read_roll(&roll);
             if !ok(node.check_roll(&roll).await) {
                 fatal("this node no longer keeps the roll's snapshot tree, so the roll cannot be checked here; announce from an archival node");
             }
             let seed = read_seed(seed_stdin);
-            let txids = ok(node.post(seed, &[roll.announce()]).await);
+            let txids = ok(node.post_paying(seed, &[roll.announce()], fee_sompi).await);
             println!("announced in transaction {}", hex(&txids[0]));
         }
         Cmd::Register { roll, seed_stdin, registrations, min_note, notes, smallest_first, fee_from_registered } => {

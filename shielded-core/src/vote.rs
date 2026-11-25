@@ -691,10 +691,14 @@ pub enum BoxKind {
     Registration,
     /// A transfer inside a roll's pool (a delegation, a split).
     Transfer,
+    /// A poll's full proposal text: the bytes whose [`text_hash`] the poll carries. Anyone may
+    /// publish it; a reader keeps it only if it hashes to that value.
+    Text,
 }
 
 impl BoxKind {
-    const ALL: [BoxKind; 7] = [BoxKind::Ballot, BoxKind::Poll, BoxKind::Intent, BoxKind::Reveal, BoxKind::Roll, BoxKind::Registration, BoxKind::Transfer];
+    const ALL: [BoxKind; 8] =
+        [BoxKind::Ballot, BoxKind::Poll, BoxKind::Intent, BoxKind::Reveal, BoxKind::Roll, BoxKind::Registration, BoxKind::Transfer, BoxKind::Text];
 
     fn magic(self) -> &'static [u8; 4] {
         match self {
@@ -705,6 +709,7 @@ impl BoxKind {
             BoxKind::Roll => b"ZKR0",
             BoxKind::Registration => b"ZKR1",
             BoxKind::Transfer => b"ZKT1",
+            BoxKind::Text => b"ZKX1",
         }
     }
     fn from_magic(m: &[u8]) -> Option<Self> {
@@ -721,6 +726,9 @@ pub struct BoxMessage {
     pub poll_prefix: [u8; 8],
     pub body: Vec<u8>,
 }
+
+/// Longest proposal text one carrier publishes ([`BoxMessage::text`]).
+pub const MAX_TEXT_LEN: usize = MAX_CHUNKS * CHUNK_PAYLOAD_LEN;
 
 /// One output of a carrier transaction: the box address, the value, the memo (one chunk).
 pub type CarrierPayee = ([u8; 43], u64, [u8; MEMO_LEN]);
@@ -842,6 +850,13 @@ impl BoxMessage {
     pub fn announce(poll: &Poll) -> Self {
         let id = poll.id();
         BoxMessage { kind: BoxKind::Poll, poll_prefix: id[..8].try_into().expect("8 bytes"), body: poll.to_bytes() }
+    }
+
+    /// The message that publishes a poll's proposal text (at most [`MAX_TEXT_LEN`] bytes: one
+    /// carrier). `None` when it is longer, or is not the text the poll's hash names.
+    pub fn text(poll: &Poll, text: &[u8]) -> Option<Self> {
+        (text.len() <= MAX_TEXT_LEN && !text.is_empty() && text_hash(text) == poll.text_hash)
+            .then(|| BoxMessage { kind: BoxKind::Text, poll_prefix: poll.id()[..8].try_into().expect("8 bytes"), body: text.to_vec() })
     }
 
     /// The message that carries a ballot body ([`ballot_body`]) for the poll with this id.
@@ -1706,6 +1721,25 @@ mod build {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_proposal_text_is_carried_only_for_the_poll_whose_hash_it_has() {
+        let text = b"Proposal: raise the widget count from 3 to 5.".to_vec();
+        let p = Poll { text_hash: text_hash(&text), ..poll() };
+        let msg = BoxMessage::text(&p, &text).expect("the poll's own text");
+        assert_eq!((msg.kind, msg.poll_prefix, &msg.body), (BoxKind::Text, p.id()[..8].try_into().unwrap(), &text));
+        // It travels like any message, and no count takes it for a ballot.
+        let back = BoxMessage::assemble(msg.chunks().unwrap().iter().map(|c| (chunk_diversifier(c), c.as_slice()))).unwrap().unwrap();
+        assert_eq!(back, msg);
+        assert!(!Tally::new(p.clone()).wants(&back));
+        // Another text, an empty one, one too long for a carrier: no message.
+        assert!(BoxMessage::text(&p, b"something else").is_none());
+        assert!(BoxMessage::text(&Poll { text_hash: text_hash(b""), ..poll() }, b"").is_none());
+        let long = vec![7u8; MAX_TEXT_LEN + 1];
+        assert!(BoxMessage::text(&Poll { text_hash: text_hash(&long), ..poll() }, &long).is_none());
+        let full = vec![7u8; MAX_TEXT_LEN];
+        assert_eq!(BoxMessage::text(&Poll { text_hash: text_hash(&full), ..poll() }, &full).unwrap().chunks().unwrap().len(), MAX_CHUNKS);
+    }
 
     fn poll() -> Poll {
         Poll {
