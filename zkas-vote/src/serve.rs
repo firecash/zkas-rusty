@@ -32,6 +32,7 @@
 //!   GET  /rolls/:id/pool        a delegation roll's pool records as of now (binary)
 //!   POST /rolls/:id/transfer    {"transfer_hex": "..."} -> {"txid": "..."}                      (relay)
 //!   GET  /snapshot              the snapshot offered to make polls at (`--offer-snapshots-every-daa`)
+//!   GET  /rolls/:id/snapshot    the same for a poll voted from a roll's pool: the pool's facts
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
@@ -66,6 +67,11 @@ const VERIFY_WAIT: Duration = Duration::from_secs(10);
 /// is longer). A count that is behind (just started, recounting, node failing) does not know
 /// which notes have voted, and the relay would pay for ballots the tally then rejects.
 const COUNT_FRESH: Duration = Duration::from_secs(120);
+/// A poll voted from a roll's pool, taken from the chain and not listed yet: the relay posts
+/// ballots of at least the listing weight divided by this, so at most this many stand before the
+/// poll is listed.
+const SECONDING_BALLOTS: u64 = 8;
+
 /// Most reveals the escrow holds per poll.
 const MAX_REVEALS: usize = 100_000;
 
@@ -302,6 +308,8 @@ struct App {
     /// built at a time), and what the relay has posted for each such roll.
     roll_pools: Mutex<RollPools>,
     roll_relays: Mutex<HashMap<[u8; 32], RollRelay>>,
+    /// The pool facts last offered for each roll (`GET /rolls/:id/snapshot`), and when.
+    roll_offers: Mutex<HashMap<[u8; 32], (std::time::Instant, kaspa_shielded_core::vote_roll::PoolFacts)>>,
     /// The snapshot offered to poll makers, whether one is being prepared, and when preparing
     /// one last failed.
     offered: std::sync::RwLock<Option<OfferedSnapshot>>,
@@ -779,7 +787,7 @@ async fn relay_ballot(State(app): State<Arc<App>>, Path(id): Path<String>, Json(
     let body = unhex(&req.ballot_hex).ok_or_else(|| api_err(StatusCode::BAD_REQUEST, "ballot_hex is not hex"))?;
     let bid = ballot_id(&body);
 
-    let (poll, spent) = {
+    let (poll, spent, seconding_weight) = {
         let map = app.polls.read().await;
         let l = map.get(&id).ok_or_else(|| api_err(StatusCode::NOT_FOUND, "no such poll"))?;
         // The same ballot again (a wallet whose answer was lost tries again): the carrier that
@@ -805,10 +813,15 @@ async fn relay_ballot(State(app): State<Arc<App>>, Path(id): Path<String>, Json(
         // A poll taken from the chain gets the relay once it is seconded. Before that, one
         // announcement fee would buy as many relayed ballots as its author has coins of the
         // relay's minimum weight; the wallets that second a poll post their own ballots.
-        if !l.shown(app.cfg.announced_min_weight) {
+        // A poll voted from a roll's pool cannot be seconded that way (a private vote is never
+        // posted by its voter's wallet), so there the relay takes, until the poll is listed,
+        // only ballots of an eighth of the weight that lists it: at most eight of them stand
+        // before it is listed.
+        let shown = l.shown(app.cfg.announced_min_weight);
+        if !shown && l.poll.setup.roll.is_none() {
             return Err(refusal(StatusCode::FORBIDDEN, "no_relay", "this poll is not listed here yet; post your ballot with your own wallet"));
         }
-        (l.poll.clone(), spent)
+        (l.poll.clone(), spent, if shown { 0 } else { app.cfg.announced_min_weight.div_ceil(SECONDING_BALLOTS) })
     };
     let tip = app.node.tip_daa().await.map_err(|e| not_posted(StatusCode::BAD_GATEWAY, e))?;
     // The carrier must be ACCEPTED inside the window, some blocks from now.
@@ -845,6 +858,13 @@ async fn relay_ballot(State(app): State<Arc<App>>, Path(id): Path<String>, Json(
             StatusCode::FORBIDDEN,
             "no_relay",
             format!("this relay posts ballots of at least {} sompi; post yours with any wallet", app.cfg.relay_min_weight),
+        ));
+    }
+    if unverified.weight < seconding_weight {
+        return Err(refusal(
+            StatusCode::FORBIDDEN,
+            "no_relay",
+            format!("this poll is not listed here yet; until it is, the relay posts only ballots of at least {seconding_weight} sompi"),
         ));
     }
     if unverified.nullifiers.iter().any(|n| spent.contains(n)) {
@@ -1342,6 +1362,53 @@ async fn snapshot(State(app): State<Arc<App>>) -> Result<Json<Value>, ApiError> 
     })))
 }
 
+/// `GET /rolls/:id/snapshot`: the facts a poll voted from this roll's pool would state if made
+/// now (the pool at the last chain block past the offered depth), so a wallet can make a private
+/// poll without a node. Offered only by a service that offers snapshots. As with `/snapshot`,
+/// wrong facts make a poll every checking counter refuses.
+async fn roll_snapshot(State(app): State<Arc<App>>, Path(id): Path<String>) -> Result<Json<Value>, ApiError> {
+    if app.cfg.offer_snapshots.is_none() {
+        return Err(api_err(StatusCode::NOT_FOUND, "this service offers no snapshot to make polls at"));
+    }
+    let rid = unhex(&id).and_then(|b| <[u8; 32]>::try_from(b).ok()).ok_or_else(|| api_err(StatusCode::NOT_FOUND, "no such roll"))?;
+    let roll = app.rolls.read().await.get(&rid).cloned().ok_or_else(|| api_err(StatusCode::NOT_FOUND, "no such roll"))?;
+    let tip = app.tip_daa.load(std::sync::atomic::Ordering::Relaxed);
+    let depth = app.cfg.snapshot_depth.unwrap_or_else(|| app.node.params().finality_depth());
+    let below = tip.saturating_sub(depth).saturating_add(1);
+    if below <= roll.freeze_daa().saturating_add(1) {
+        return Err(api_err(StatusCode::CONFLICT, "the roll's pool has not formed deep enough in the chain yet"));
+    }
+    // One build at a time, and one answer for everyone who asked meanwhile.
+    let mut offers = app.roll_offers.lock().await;
+    let facts = match offers.get(&rid) {
+        Some((at, f)) if at.elapsed() < ROLL_POOL_TTL => f.clone(),
+        _ => {
+            let failed = |e: String| api_err(StatusCode::SERVICE_UNAVAILABLE, format!("the pool cannot be built right now: {e}"));
+            let path = app.cfg.polls_dir.join(format!("{}.spent", hex(&rid)));
+            let spent = cached_spent(path, roll.snapshot_nullifiers, roll.snapshot_spent_hash, app.node.spent_at_roll_snapshot(&roll, |_, _| {})).await.map_err(failed)?;
+            let (f, _) = app.node.pool_facts_below(&roll, &spent, below).await.map_err(failed)?;
+            offers.insert(rid, (std::time::Instant::now(), f.clone()));
+            f
+        }
+    };
+    if facts.leaves == 0 {
+        return Err(api_err(StatusCode::CONFLICT, "nobody is registered on this roll: there is nothing to vote with"));
+    }
+    Ok(Json(json!({
+        "roll": hex(&rid),
+        "block": hex(&facts.block),
+        "daa": facts.daa,
+        "leaves": facts.leaves,
+        "root": hex(&facts.root),
+        "nullifiers": facts.spent,
+        "spent_hash": hex(&facts.spent_hash),
+        "tip_daa": tip,
+        "lists_announced": app.cfg.announced_since.is_some(),
+        "announced_min_fee_sompi": app.cfg.announced_min_fee.to_string(),
+        "announced_min_weight_sompi": app.cfg.announced_min_weight.to_string(),
+    })))
+}
+
 /// One pass: list new polls, prepare snapshots, count further.
 async fn pass(app: &Arc<App>) {
     if let Ok(tip) = app.node.tip_daa().await {
@@ -1481,6 +1548,7 @@ pub async fn serve(node: Node, cfg: ServeConfig) -> Result<(), String> {
         said: Default::default(),
         roll_pools: Default::default(),
         roll_relays: Default::default(),
+        roll_offers: Default::default(),
         offered: Default::default(),
         offering: false.into(),
         offer_failed: Default::default(),
@@ -1503,6 +1571,7 @@ pub async fn serve(node: Node, cfg: ServeConfig) -> Result<(), String> {
         .route("/rolls", get(rolls))
         .route("/rolls/:id/pool", get(roll_pool))
         .route("/rolls/:id/transfer", post(relay_transfer))
+        .route("/rolls/:id/snapshot", get(roll_snapshot))
         .route("/snapshot", get(snapshot))
         // A four-note ballot is 31 KB of hex; nothing larger is a ballot.
         .layer(axum::extract::DefaultBodyLimit::max(64 * 1024))

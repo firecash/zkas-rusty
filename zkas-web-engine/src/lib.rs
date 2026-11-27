@@ -422,6 +422,10 @@ pub fn registration_parts(value_sompi: &str, max_notes: usize) -> Result<String,
 /// leave alone: notes a transfer posted moments ago already moves, which the records do not show
 /// yet. Returns `{roll_id, weight_sompi, notes, positions, left, transfer_hex}`; `left` counts the
 /// pool notes a further delegation would move.
+///
+/// There is no function here that pays for posting it: a payment of this wallet beside the
+/// transfer would show anyone who holds the wallet's viewing key which pool notes were its, and
+/// with them its votes on the roll. A vote service's relay posts it.
 #[wasm_bindgen]
 pub fn pool_transfer_with_key(sk_hex: &str, roll_hex: &str, records_hex: &str, to_hex: &str, exclude_json: &str) -> Result<String, String> {
     use kaspa_shielded_core::vote_roll::{Roll, build_transfer, records_from_bytes, vote_seed};
@@ -1312,18 +1316,6 @@ impl Engine {
         self.carrier(sk_hex, &msg, |_| true, "publishing reveals")
     }
 
-    /// The payment that posts a transfer inside a roll's pool ([`pool_transfer_with_key`]).
-    pub fn prepare_transfer_carrier(&mut self, sk_hex: &str, roll_hex: &str, transfer_hex: &str) -> Result<String, String> {
-        let roll = self.vote_roll(roll_hex)?;
-        let body = hex::decode(transfer_hex.trim()).map_err(|_| "the transfer is not hex".to_string())?;
-        let bundle = kaspa_shielded_core::bundle::ShieldedBundle::from_bytes_at(&body, true).map_err(|_| "the transfer does not parse".to_string())?;
-        if bundle.anchor_block != Some(roll.pool_tag()) {
-            return Err("the transfer is not for this roll's pool".into());
-        }
-        // Coins a registration depends on are reserved ([`Engine::set_reserved`]) and never pay.
-        self.carrier(sk_hex, &roll.transfer_message(&bundle), |_| true, "posting a delegation")
-    }
-
     /// The payment that announces a poll on chain (its definition, for any service that lists
     /// announced polls), paying a fee of at least `fee_sompi`: such a service takes only
     /// announcements that paid its price. The poll must be valid and of this network.
@@ -1986,13 +1978,11 @@ mod send_tests {
 
     /// A delegation built with the vote key from the roll's pool records is a transfer the pool
     /// takes: the delegate's vote key then holds the weight and the delegator's no longer does.
-    /// The wallet's own carrier for it is an ordinary payment that carries the transfer.
     #[test]
     fn a_delegation_built_on_the_device_moves_the_pool_notes_to_the_delegate() {
-        use kaspa_shielded_core::vote::BoxMessage;
         use kaspa_shielded_core::vote_roll::{PoolBuilder, PoolOffered, Roll, build_registration, records_to_bytes, vote_seed};
         let sk = [31u8; 32];
-        let (mut e, _) = funded(sk);
+        let (e, _) = funded(sk);
         let roll = Roll {
             network: genesis(),
             snapshot_block: [0x52; 32],
@@ -2055,14 +2045,6 @@ mod send_tests {
         // Nothing left to delegate once it has moved.
         let after = hex::encode(records_to_bytes(&pool.records_at(u64::MAX)));
         assert!(pool_transfer_with_key(&sk_hex, &roll_hex, &after, &to, "[]").is_err());
-
-        // The carrier: a payment of this wallet that carries exactly that transfer.
-        let carrier: serde_json::Value = serde_json::from_str(&e.prepare_transfer_carrier(&sk_hex, &roll_hex, transfer_hex).unwrap()).unwrap();
-        let bundle = verified(&carrier);
-        assert_eq!(BoxMessage::read(&bundle).unwrap().unwrap(), roll.transfer_message(&transfer));
-        // A transfer of another roll's pool is not posted as this roll's.
-        let other = Roll { title: "another".into(), ..roll.clone() };
-        assert!(e.prepare_transfer_carrier(&sk_hex, &hex::encode(other.to_bytes()), transfer_hex).is_err());
     }
 
     #[test]
