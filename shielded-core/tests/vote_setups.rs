@@ -576,3 +576,73 @@ fn a_standing_roll_drops_a_registration_whose_coins_move_after_the_pool_formed()
     let transfer = build_transfer(vote_seed(&B, &rid), inputs(&vb_after, &[20_000]), &roll, &[(d_vote, 20_000)]).unwrap();
     assert_eq!(pool.offer(&roll.transfer_message(&transfer), 9, spent), PoolOffered::Rejected(RollError::NoDelegation));
 }
+
+/// A registration proved from the viewing key alone (what a wallet service does) into pool notes
+/// the device chose: the device's check passes exactly those parts to its vote address and
+/// refuses any other split or address; signed with the spend key under the roll's domain it is a
+/// registration the count takes, and the vote key finds one pool note per part.
+#[test]
+fn a_registration_prepared_for_a_device_goes_into_the_parts_the_device_chose() {
+    use kaspa_shielded_core::payment_check::{PaymentCheckError, check_prepared_multi};
+    use kaspa_shielded_core::vote_roll::{check_registration, prepare_registration_parts, registration_sighash};
+    use kaspa_shielded_core::wallet::build::finalize_payment;
+    let c = chain();
+    let a = wallet(A, &c, false);
+    let spent = |n: &[u8; 32]| c.spent_at_snapshot.contains(n);
+    let roll = Roll {
+        network: CHAIN,
+        snapshot_block: SNAPSHOT_BLOCK,
+        snapshot_daa: 2,
+        snapshot_leaves: a.size(),
+        snapshot_root: a.anchor(),
+        snapshot_nullifiers: 0,
+        snapshot_spent_hash: spent_set_hash([]),
+        register_open: 3,
+        register_close: 10,
+        lock_until: 2,
+        standing: true,
+        delegation: false,
+        title: "parts".into(),
+    };
+    let fvk = a.fvk().clone();
+    let vote = addr(vote_seed(&A, &roll.id()));
+    let parts = [50_000u64, 7_000, 3_000];
+    let payees: Vec<([u8; 43], u64)> = parts.iter().map(|p| (vote, *p)).collect();
+
+    // Parts that do not add up to the coins, or a part of nothing, are not built.
+    assert!(prepare_registration_parts(&fvk, inputs(&a, &[10_000, 50_000]), &roll, vote, &[50_000, 7_000]).is_err());
+    assert!(prepare_registration_parts(&fvk, inputs(&a, &[10_000, 50_000]), &roll, vote, &[60_000, 0]).is_err());
+
+    let prepared = prepare_registration_parts(&fvk, inputs(&a, &[10_000, 50_000]), &roll, vote, &parts).unwrap();
+    assert_eq!(prepared.value_balance, 0);
+    assert_eq!(check_prepared_multi(&prepared.effects, &prepared.disclosure, &fvk, &payees, 0), Ok(()));
+    // The device asked for other sizes, or for another key: refused.
+    assert!(check_prepared_multi(&prepared.effects, &prepared.disclosure, &fvk, &[(vote, 50_000), (vote, 10_000)], 0).is_err());
+    assert!(matches!(check_prepared_multi(&prepared.effects, &prepared.disclosure, &fvk, &[(addr(B), 50_000), (vote, 7_000), (vote, 3_000)], 0), Err(PaymentCheckError::UnexpectedRecipient(_))));
+    // A prover that sends one part to its own key instead is caught the same way.
+    let stolen = prepare_registration_parts(&fvk, inputs(&a, &[10_000, 50_000]), &roll, addr(D), &parts).unwrap();
+    assert!(matches!(check_prepared_multi(&stolen.effects, &stolen.disclosure, &fvk, &payees, 0), Err(PaymentCheckError::UnexpectedRecipient(_))));
+
+    // The device signs under the roll's domain; the result is a registration the count takes.
+    let message = registration_sighash(&roll, &prepared.effects);
+    let sigs: Vec<(usize, [u8; 64])> =
+        prepared.spend_auth_requests.iter().map(|(i, alpha)| (*i, kaspa_shielded_core::message::sign_spend_auth_from_seed(A, *alpha, message).unwrap())).collect();
+    let bundle = finalize_payment(prepared, sigs).unwrap();
+    check_registration(&roll, &bundle.to_bytes()).expect("a registration the count takes");
+    assert!(verify_bundle(&bundle, &sighash(&bundle, &CHAIN, b"")).is_err(), "never a payment");
+    let mut pool = PoolBuilder::new(roll.clone());
+    assert_eq!(pool.offer(&roll.registration_message(&bundle), 4, spent), PoolOffered::Registered);
+    pool.freeze();
+    assert_eq!(pool.counts(), (1, 0, 0));
+    // The vote key finds one pool note per part, and the wallet's own key finds none.
+    let mut view = WalletDb::from_seed(vote_seed(&A, &roll.id())).unwrap();
+    let mut own = WalletDb::from_seed(A).unwrap();
+    for r in &pool.records_at(11) {
+        view.ingest_block_compact_with_meta(&[], std::slice::from_ref(r), None);
+        own.ingest_block_compact_with_meta(&[], std::slice::from_ref(r), None);
+    }
+    let mut found: Vec<u64> = view.notes().iter().map(|n| n.value()).collect();
+    found.sort_unstable();
+    assert_eq!(found, vec![3_000, 7_000, 50_000]);
+    assert!(own.notes().is_empty());
+}

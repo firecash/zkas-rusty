@@ -29,7 +29,7 @@ use std::io::Read;
 
 use clap::{Args, Parser, Subcommand};
 use kaspa_shielded_core::vote::{BoxMessage, Hold, Intent, NEVER, Offered, Poll, Reveal, Setup, Standing, ballot_id};
-use kaspa_shielded_core::vote_roll::{Roll, build_registration, build_transfer, records_to_bytes, vote_seed};
+use kaspa_shielded_core::vote_roll::{Roll, build_registration, build_transfer, is_standard_size, records_to_bytes, vote_seed};
 use zkas_vote::{Node, Snapshot, SpentSet, hex, pool_view, unhex};
 
 #[derive(Parser, Debug)]
@@ -83,6 +83,9 @@ struct PollSpec {
     /// Smallest ballot weight counted, in sompi.
     #[arg(long, default_value_t = 1)]
     min_weight: u64,
+    /// The result stands only if at least this much weight is counted over all choices, in sompi.
+    #[arg(long, default_value_t = 0)]
+    quorum_sompi: u64,
     /// File holding the full proposal text; its hash goes into the poll.
     #[arg(long)]
     text: Option<String>,
@@ -237,6 +240,10 @@ enum Cmd {
         /// rule only: in a poll that holds its coins this takes the ballot out.
         #[arg(long, hide = true)]
         fee_from_voted: bool,
+        /// A poll voted from a roll's pool: also vote pool notes of odd sizes (the remainder of a
+        /// registration split into standard sizes). Its size can point at this wallet.
+        #[arg(long)]
+        with_remainder: bool,
     },
     /// Post ballots built elsewhere (files written by `cast --out`). Paid by the wallet on stdin.
     Post {
@@ -305,6 +312,14 @@ enum Cmd {
         /// replay of the spent set: the price is what keeps made-up polls from using that up.
         #[arg(long, default_value_t = 100_000_000)]
         announced_min_fee: u64,
+        /// Offer a snapshot to make polls at (`GET /snapshot`), taken anew once the chain is this
+        /// many DAA further. Needs a node that serves history from genesis. Wallets make polls
+        /// from it; with --list-announced-since-daa this service then lists them.
+        #[arg(long)]
+        offer_snapshots_every_daa: Option<u64>,
+        /// How deep the offered snapshot block is (default: the finality depth).
+        #[arg(long)]
+        snapshot_depth: Option<u64>,
     },
     /// Count the poll. Needs the block bodies of the poll's window, and the snapshot's spent
     /// set: from `--spent-file`, else rebuilt from a node that serves history from genesis.
@@ -378,7 +393,8 @@ enum Cmd {
         /// Leave out coins below this value (sompi).
         #[arg(long, default_value_t = 0)]
         min_note: u64,
-        /// Split each registration into this many pool notes of standard sizes (1 to 4). More
+        /// Split each registration into up to this many pool notes (1 to 4): standard sizes (1, 2
+        /// or 5 times a power of ten), the remainder last. More
         /// notes hide a holding better from someone who knows its total; each votes separately.
         #[arg(long, default_value_t = 1)]
         notes: usize,
@@ -423,6 +439,10 @@ enum Cmd {
         seed_stdin: bool,
         #[arg(long)]
         spent_file: Option<String>,
+        /// Write the transfer (hex) to this file instead of posting it, to hand to a vote
+        /// service's relay: nothing of this wallet then appears beside it on chain.
+        #[arg(long)]
+        out: Option<String>,
     },
 }
 
@@ -508,6 +528,9 @@ fn print_poll(poll: &Poll) {
         None => println!("ballots:        open"),
     }
     println!("min weight:     {} ZKAS", zkas(poll.min_weight));
+    if poll.setup.quorum > 0 {
+        println!("quorum:         the result stands only if {} ZKAS are counted", zkas(poll.setup.quorum));
+    }
     println!("text hash:      {}", hex(&poll.text_hash));
 }
 
@@ -595,7 +618,7 @@ fn poll_from_spec(spec: &PollSpec, network: [u8; 32]) -> Poll {
         text_hash: text_hash(&spec.text),
         title: spec.title.clone(),
         choices: spec.choices.clone(),
-        setup: Setup { revote: spec.revote, hold, any_anchor: spec.any_anchor, reveal_until: spec.sealed_reveal_until, roll: None },
+        setup: Setup { revote: spec.revote, hold, any_anchor: spec.any_anchor, reveal_until: spec.sealed_reveal_until, roll: None, quorum: spec.quorum_sompi },
     }
 }
 
@@ -648,28 +671,6 @@ fn warn_depth(node: &Node, tip: u64, daa: u64) {
             node.params().finality_depth()
         );
     }
-}
-
-/// Split a value into at most `n` parts of standard sizes (powers of ten, largest first); the
-/// last part takes the remainder, so the parts add up to the value.
-fn standard_parts(value: u64, n: usize) -> Vec<u64> {
-    if n <= 1 || value == 0 {
-        return vec![value];
-    }
-    let mut parts = Vec::with_capacity(n);
-    let mut rest = value;
-    while parts.len() + 1 < n && rest > 0 {
-        let mut p = 1u64;
-        while p.saturating_mul(10) <= rest {
-            p *= 10;
-        }
-        parts.push(p);
-        rest -= p;
-    }
-    if rest > 0 {
-        parts.push(rest);
-    }
-    parts
 }
 
 #[tokio::main]
@@ -810,7 +811,7 @@ async fn main() {
                 println!("partial: this node does not serve history from genesis, so older notes are missing");
             }
         }
-        Cmd::Cast { poll, choice, seed_stdin, ballots, min_note, out, reveals, roll, roll_spent_file, smallest_first, fee_from_voted } => {
+        Cmd::Cast { poll, choice, seed_stdin, ballots, min_note, out, reveals, roll, roll_spent_file, smallest_first, fee_from_voted, with_remainder } => {
             let poll = read_poll(&poll);
             let choice = choice_index(&poll, &choice);
             let seed = read_seed(seed_stdin);
@@ -859,6 +860,19 @@ async fn main() {
             let voted = if poll.setup.revote { Default::default() } else { ok(node.posted_nullifiers(&poll).await) };
             let already = view.db.notes().iter().filter(|n| voted.contains(&n.nullifier())).count();
             let mut groups = ok(view.ballot_groups_ordered(min_note, &voted, smallest_first));
+            if poll.setup.roll.is_some() {
+                // From a roll's pool: one note per ballot (a ballot shows its notes together and
+                // their sum, which would tie a wallet's standard-size notes back into its amount).
+                // A wallet that registered standard sizes leaves the odd-sized remainder out: its
+                // size can point at the wallet, and its choice with it.
+                let notes: Vec<_> = groups.into_iter().flatten().collect();
+                let hides = view.db.notes().iter().any(|n| is_standard_size(n.value()));
+                let left_out: u64 = notes.iter().filter(|(n, _)| hides && !with_remainder && !is_standard_size(n.value().inner())).map(|(n, _)| n.value().inner()).sum();
+                if left_out > 0 {
+                    println!("{} ZKAS in odd-sized pool notes is left out (its size could point at this wallet); --with-remainder votes it too", zkas(left_out));
+                }
+                groups = notes.into_iter().filter(|(n, _)| !hides || with_remainder || is_standard_size(n.value().inner())).map(|n| vec![n]).collect();
+            }
             let (all_notes, all_weight) = (view.db.notes().len(), view.weight());
             groups.truncate(ballots);
             if poll.hold_end().is_some() {
@@ -980,6 +994,8 @@ async fn main() {
             announced_min_weight,
             announced_max,
             announced_min_fee,
+            offer_snapshots_every_daa,
+            snapshot_depth,
         } => {
             let relay_seed = relay_seed_file.map(|path| {
                 let text = std::fs::read_to_string(&path).unwrap_or_else(|e| fatal(format!("cannot read {path}: {e}")));
@@ -998,6 +1014,8 @@ async fn main() {
                 announced_min_weight,
                 announced_max,
                 announced_min_fee,
+                offer_snapshots: offer_snapshots_every_daa,
+                snapshot_depth,
             };
             ok(zkas_vote::serve::serve(node, cfg).await);
         }
@@ -1051,6 +1069,9 @@ async fn main() {
             }
             if poll.is_sealed() {
                 println!("  sealed, not revealed: {} ZKAS in {} ballot(s)", zkas(report.count.sealed_weight), report.count.sealed);
+            }
+            if let Some(met) = poll.setup.quorum_met(total) {
+                println!("  quorum: {} of the {} ZKAS it needs counted: {}", zkas(total), zkas(poll.setup.quorum), if met { "MET" } else { "NOT MET" });
             }
             // Turnout against everything that existed at the snapshot (for a roll poll: at the
             // roll's snapshot, since the pool hides how much was registered).
@@ -1197,7 +1218,7 @@ async fn main() {
             let mut messages = Vec::new();
             for g in groups {
                 let total: u64 = g.iter().map(|(n, _)| n.value().inner()).sum();
-                let parts = standard_parts(total, notes);
+                let parts = kaspa_shielded_core::vote_roll::standard_parts(total, notes);
                 println!("registering {} ZKAS from {} coin(s) as pool notes of {:?} sompi", zkas(total), g.len(), parts);
                 let bundle = build_registration(seed, g, &roll, &parts).unwrap_or_else(|e| fatal(format!("building the registration failed: {e:?}")));
                 messages.push(roll.registration_message(&bundle));
@@ -1262,7 +1283,7 @@ async fn main() {
             let keys = kaspa_shielded_core::wallet::build::ShieldedKeys::from_seed(vote_seed(&seed, &roll.id())).expect("a vote seed is a valid key");
             println!("{}", hex(&keys.address().to_raw_address_bytes()));
         }
-        Cmd::Delegate { roll, to, seed_stdin, spent_file } => {
+        Cmd::Delegate { roll, to, seed_stdin, spent_file, out } => {
             let roll = read_roll(&roll);
             let to: [u8; 43] = unhex(&to).and_then(|v| v.try_into().ok()).unwrap_or_else(|| fatal("--to is a raw address: 86 hex characters"));
             let seed = read_seed(seed_stdin);
@@ -1279,13 +1300,22 @@ async fn main() {
             for r in &run.pool.records_at(u64::MAX) {
                 db.ingest_block_compact_with_meta(&[], std::slice::from_ref(r), None);
             }
-            let notes: Vec<_> = db.notes().iter().take(4).map(|n| (n.note, db.witness_path(n.position).expect("a witness"))).collect();
+            let notes: Vec<_> = db.notes().iter().filter(|n| n.value() > 0).take(4).map(|n| (n.note, db.witness_path(n.position).expect("a witness"))).collect();
             if notes.is_empty() {
                 fatal("this wallet has no pool notes on this roll");
             }
             let total: u64 = notes.iter().map(|(n, _)| n.value().inner()).sum();
-            let bundle = build_transfer(vs, notes, &roll, &[(to, total)]).unwrap_or_else(|e| fatal(format!("building the transfer failed: {e:?}")));
+            // Note for note, each at its own size: standard sizes stay standard for the delegate.
+            let payees: Vec<([u8; 43], u64)> = notes.iter().map(|(n, _)| (to, n.value().inner())).collect();
+            let bundle = build_transfer(vs, notes, &roll, &payees).unwrap_or_else(|e| fatal(format!("building the transfer failed: {e:?}")));
             println!("delegating {} ZKAS of pool notes", zkas(total));
+            if let Some(path) = out {
+                // For a relay (`POST /rolls/<id>/transfer`): a payment of this wallet beside the
+                // transfer would show whoever knows the wallet's coins which pool notes were its.
+                std::fs::write(&path, hex(&bundle.to_bytes())).unwrap_or_else(|e| fatal(format!("cannot write {path}: {e}")));
+                println!("wrote {path}; hand it to a relay");
+                return;
+            }
             for txid in ok(node.post(seed, &[roll.transfer_message(&bundle)]).await) {
                 println!("posted in transaction {}", hex(&txid));
             }

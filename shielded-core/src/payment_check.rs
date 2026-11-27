@@ -225,6 +225,82 @@ pub fn check_prepared_payment(
     Ok(())
 }
 
+/// [`check_prepared_payment`] for a bundle that pays **several** approved outputs: every created
+/// note that carries value must be one of `payees` (address and exact value; each entry is paid
+/// exactly once) or change back to this wallet; a note worth nothing may go anywhere. The public
+/// value balance must be exactly `fee`.
+///
+/// A voter-roll registration is checked with it: the registered coins' whole value goes to the
+/// vote address in the parts the device chose, fee 0. A prover that adds a part, changes one,
+/// leaves one out or sends one elsewhere is refused. The same commitment and value-commitment
+/// checks as for a payment bind every disclosed note to the bundle.
+pub fn check_prepared_multi(wire: &ShieldedBundle, disclosure: &[ActionDisclosure], fvk: &FullViewingKey, payees: &[([u8; 43], u64)], fee: u64) -> Result<(), PaymentCheckError> {
+    use orchard::{
+        note::{RandomSeed, Rho},
+        value::{ValueCommitTrapdoor, ValueCommitment},
+    };
+
+    if disclosure.len() != wire.actions.len() {
+        return Err(PaymentCheckError::ActionCountMismatch);
+    }
+    let mine = fvk.address_at(0u32, Scope::External).to_raw_address_bytes();
+    let mine_internal = fvk.address_at(0u32, Scope::Internal).to_raw_address_bytes();
+    let mut unpaid: Vec<([u8; 43], u64)> = payees.to_vec();
+    let mut change: Vec<usize> = Vec::new();
+    let mut spent_total: i128 = 0;
+    let mut out_total: i128 = 0;
+
+    for (i, (act, d)) in wire.actions.iter().zip(disclosure).enumerate() {
+        let rho = Option::<Rho>::from(Rho::from_bytes(&act.nullifier)).ok_or(PaymentCheckError::Malformed(i))?;
+        let rseed = Option::<RandomSeed>::from(RandomSeed::from_bytes(d.out_rseed, &rho)).ok_or(PaymentCheckError::Malformed(i))?;
+        let recipient = Option::<Address>::from(Address::from_raw_address_bytes(&d.out_recipient)).ok_or(PaymentCheckError::Malformed(i))?;
+        let out_value = NoteValue::from_raw(d.out_value);
+        let note = Option::<Note>::from(Note::from_parts(recipient, out_value, rho, rseed, orchard::note::NoteVersion::V2)).ok_or(PaymentCheckError::Malformed(i))?;
+        // The note this action really creates is the note disclosed, and it moves the disclosed amounts.
+        if ExtractedNoteCommitment::from(note.commitment()).to_bytes() != act.cmx {
+            return Err(PaymentCheckError::CommitmentMismatch(i));
+        }
+        let rcv = Option::<ValueCommitTrapdoor>::from(ValueCommitTrapdoor::from_bytes(d.rcv)).ok_or(PaymentCheckError::Malformed(i))?;
+        if ValueCommitment::derive(NoteValue::from_raw(d.spend_value) - out_value, rcv).to_bytes() != act.cv_net {
+            return Err(PaymentCheckError::ValueCommitmentMismatch(i));
+        }
+        // Where it goes: an approved payee (once each), back to this wallet, or nowhere.
+        if let Some(k) = unpaid.iter().position(|(a, v)| *a == d.out_recipient && *v == d.out_value) {
+            unpaid.swap_remove(k);
+        } else if d.out_value == 0 {
+        } else if d.out_recipient == mine || d.out_recipient == mine_internal {
+            change.push(i);
+        } else {
+            return Err(PaymentCheckError::UnexpectedRecipient(i));
+        }
+        spent_total += d.spend_value as i128;
+        out_total += d.out_value as i128;
+    }
+
+    if spent_total - out_total != wire.value_balance as i128 {
+        return Err(PaymentCheckError::ValueImbalance);
+    }
+    if wire.value_balance != fee as i64 {
+        return Err(PaymentCheckError::FeeMismatch { got: wire.value_balance, want: fee });
+    }
+    if !unpaid.is_empty() {
+        return Err(PaymentCheckError::RecipientNotPaid);
+    }
+    // Change must decrypt under this wallet's own key, as for a payment.
+    if !change.is_empty() {
+        let received = crate::wallet::scan::scan_bundle(&fvk.to_ivk(Scope::External), wire);
+        let received_internal = crate::wallet::scan::scan_bundle(&fvk.to_ivk(Scope::Internal), wire);
+        for i in change {
+            let d = &disclosure[i];
+            let pool = if d.out_recipient == mine_internal { &received_internal } else { &received };
+            if !pool.iter().any(|r| r.action_index == i && r.note.value().inner() == d.out_value) {
+                return Err(PaymentCheckError::ChangeNotDecryptable(i));
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -288,6 +364,39 @@ mod tests {
             },
             disc,
         )
+    }
+
+    #[test]
+    fn several_approved_outputs_are_each_paid_once_and_nothing_else_carries_value() {
+        let fvk = fvk_for([1; 32]);
+        let to = fvk_for([2; 32]).address_at(0u32, Scope::External).to_raw_address_bytes();
+        let other = fvk_for([3; 32]).address_at(0u32, Scope::External).to_raw_address_bytes();
+        // 1,600 in: 1,000 + 500 + 100 to `to`, nothing else, no fee.
+        let parts = || vec![action([9; 32], 1_600, 1_000, to), action([8; 32], 0, 500, to), action([7; 32], 0, 100, to)];
+        let (b, d) = bundle(parts(), 0);
+        assert_eq!(check_prepared_multi(&b, &d, &fvk, &[(to, 1_000), (to, 500), (to, 100)], 0), Ok(()));
+        // In another order, and with a note worth nothing to a stranger: still the same payment.
+        assert_eq!(check_prepared_multi(&b, &d, &fvk, &[(to, 100), (to, 1_000), (to, 500)], 0), Ok(()));
+        let mut with_dummy = parts();
+        with_dummy.push(action([6; 32], 0, 0, other));
+        let (b2, d2) = bundle(with_dummy, 0);
+        assert_eq!(check_prepared_multi(&b2, &d2, &fvk, &[(to, 1_000), (to, 500), (to, 100)], 0), Ok(()));
+        // A part the device did not approve (another size, another address, one too many, one missing).
+        assert!(matches!(check_prepared_multi(&b, &d, &fvk, &[(to, 1_000), (to, 600)], 0), Err(PaymentCheckError::UnexpectedRecipient(_))));
+        assert!(matches!(check_prepared_multi(&b, &d, &fvk, &[(to, 1_000), (to, 500), (other, 100)], 0), Err(PaymentCheckError::UnexpectedRecipient(_))));
+        assert!(matches!(check_prepared_multi(&b, &d, &fvk, &[(to, 1_000), (to, 500)], 0), Err(PaymentCheckError::UnexpectedRecipient(_))));
+        assert_eq!(check_prepared_multi(&b, &d, &fvk, &[(to, 1_000), (to, 500), (to, 100), (to, 100)], 0), Err(PaymentCheckError::RecipientNotPaid));
+        // The same size twice is two payees: one output does not pay both.
+        let (b3, d3) = bundle(vec![action([9; 32], 1_000, 500, to), action([8; 32], 0, 500, to)], 0);
+        assert_eq!(check_prepared_multi(&b3, &d3, &fvk, &[(to, 500), (to, 500)], 0), Ok(()));
+        assert_eq!(check_prepared_multi(&b3, &d3, &fvk, &[(to, 500), (to, 500), (to, 500)], 0), Err(PaymentCheckError::RecipientNotPaid));
+        // A fee where none was approved, a lie about a value, a disclosure of the wrong length.
+        let (b4, d4) = bundle(parts(), 5);
+        assert!(matches!(check_prepared_multi(&b4, &d4, &fvk, &[(to, 1_000), (to, 500), (to, 100)], 0), Err(PaymentCheckError::ValueImbalance)));
+        let mut lying = d.clone();
+        lying[1].out_value = 400;
+        assert!(matches!(check_prepared_multi(&b, &lying, &fvk, &[(to, 1_000), (to, 400), (to, 100)], 0), Err(PaymentCheckError::CommitmentMismatch(1))));
+        assert_eq!(check_prepared_multi(&b, &d[..2], &fvk, &[(to, 1_000), (to, 500), (to, 100)], 0), Err(PaymentCheckError::ActionCountMismatch));
     }
 
     #[test]

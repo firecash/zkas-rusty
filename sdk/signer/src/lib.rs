@@ -7,7 +7,7 @@
 use kaspa_shielded_core::{
     bundle::ShieldedBundle,
     message::{FVK_LEN, SignedMessage, fvk_bytes_from_seed, sign_message, sign_spend_auth_from_seed},
-    payment_check::{ActionDisclosure, PaymentCheckError, check_prepared_payment},
+    payment_check::{ActionDisclosure, PaymentCheckError, check_prepared_multi, check_prepared_payment},
     verify::sighash,
     vote::{BallotError, Poll, PollError, SALT_LEN, ballot_sighash_with},
     wallet::address_bytes_from_seed,
@@ -130,6 +130,9 @@ pub struct PreparedRegistration {
     pub bundle: ShieldedBundle,
     pub disclosure: Vec<ActionDisclosure>,
     pub spend_auth: Vec<SpendAuthRequest>,
+    /// The pool notes the device asked for, in sompi (1 to 4): the registered value in these
+    /// parts and no others. One part is the whole value.
+    pub parts: Vec<u64>,
 }
 
 #[derive(Debug)]
@@ -354,10 +357,11 @@ impl SoftwareSigner {
     /// A registration spends the wallet's coins **under the roll's own domain**, which no chain
     /// accepts as a payment, so its signatures can never move funds. What the checks protect is
     /// the voting weight: the registration is for the roll the user approved, on this network,
-    /// anchored at that roll's snapshot, and its whole value goes into ONE pool note that only
-    /// this wallet's vote key for the roll (derived from the seed here) can find and vote with.
-    /// A prover that sent the weight to another key, or made the pool note unreadable, is
-    /// refused. Returns the signatures and the weight registered.
+    /// anchored at that roll's snapshot, and its whole value goes into pool notes of exactly the
+    /// sizes the device asked for (`prepared.parts`), which only this wallet's vote key for the
+    /// roll (derived from the seed here) can find and vote with. A prover that sent weight to
+    /// another key, changed a size, or made a pool note unreadable is refused. Returns the
+    /// signatures and the weight registered.
     pub fn sign_registration(&self, expected_network: &[u8; 32], roll_id: &[u8; 32], prepared: &PreparedRegistration) -> Result<BallotAuthorization, SignerError> {
         use kaspa_shielded_core::vote_roll::{Roll, registration_sighash, vote_seed};
         let roll = Roll::from_bytes(&prepared.roll).map_err(|_| SignerError::RegistrationRejected("the roll does not decode"))?;
@@ -381,16 +385,29 @@ impl SoftwareSigner {
         if total == 0 {
             return Err(SignerError::RegistrationRejected("it registers nothing"));
         }
-        // The pool note goes to the vote key this device derives, whole.
+        // The parts are the device's own: a few, each above zero, adding up to everything.
+        let parts = &prepared.parts;
+        if parts.is_empty() || parts.len() > kaspa_shielded_core::vote_roll::MAX_REGISTRATION_NOTES || parts.contains(&0) {
+            return Err(SignerError::RegistrationRejected("it must name one to four pool notes"));
+        }
+        if parts.iter().try_fold(0u64, |a, p| a.checked_add(*p)) != Some(total) {
+            return Err(SignerError::RegistrationRejected("the pool notes asked for do not add up to the coins registered"));
+        }
+        // Every pool note goes to the vote key this device derives, in exactly those sizes.
         let vote = SoftwareSigner::new(vote_seed(&self.seed, &roll.id()))?;
         let fvk = FullViewingKey::from_bytes(&self.full_viewing_key()).ok_or(SignerError::InvalidViewingKey)?;
-        check_prepared_payment(bundle, &prepared.disclosure, &fvk, &vote.address_bytes(), total, 0).map_err(SignerError::PaymentRejected)?;
-        // ...and the vote key can read it: a pool note with a garbled ciphertext is in the pool
+        let vote_address = vote.address_bytes();
+        let payees: Vec<([u8; 43], u64)> = parts.iter().map(|p| (vote_address, *p)).collect();
+        check_prepared_multi(bundle, &prepared.disclosure, &fvk, &payees, 0).map_err(SignerError::PaymentRejected)?;
+        // ...and the vote key can read each: a pool note with a garbled ciphertext is in the pool
         // but can never vote.
         let vote_fvk = FullViewingKey::from_bytes(&vote.full_viewing_key()).ok_or(SignerError::InvalidViewingKey)?;
-        let readable = kaspa_shielded_core::wallet::scan::scan_bundle(&vote_fvk.to_ivk(orchard::keys::Scope::External), bundle).iter().any(|r| r.note.value().inner() == total);
-        if !readable {
-            return Err(SignerError::RegistrationRejected("the pool note does not decrypt with this wallet's vote key"));
+        let mut readable: Vec<u64> = kaspa_shielded_core::wallet::scan::scan_bundle(&vote_fvk.to_ivk(orchard::keys::Scope::External), bundle).iter().map(|r| r.note.value().inner()).filter(|v| *v > 0).collect();
+        let mut wanted = parts.clone();
+        readable.sort_unstable();
+        wanted.sort_unstable();
+        if readable != wanted {
+            return Err(SignerError::RegistrationRejected("a pool note does not decrypt with this wallet's vote key"));
         }
 
         let message = registration_sighash(&roll, bundle);
@@ -531,7 +548,7 @@ mod tests {
             burn: None,
             anchor_block: block,
         };
-        let prepared = |b: ShieldedBundle| PreparedRegistration { roll: roll.to_bytes(), bundle: b, disclosure: vec![], spend_auth: vec![] };
+        let prepared = |b: ShieldedBundle| PreparedRegistration { roll: roll.to_bytes(), bundle: b, disclosure: vec![], spend_auth: vec![], parts: vec![] };
         let signer = SoftwareSigner::new([7; 32]).unwrap();
         let good = prepared(bundle([4; 32], Some([3; 32]), 0));
         // Another network, another roll, another anchor, a bundle that moves value: all refused

@@ -386,7 +386,91 @@ pub fn pool_weight_with_key(sk_hex: &str, poll_hex: &str, records_hex: &str, exc
         .chunks(kaspa_shielded_core::vote::MAX_BALLOT_NOTES)
         .map(|g| serde_json::json!({ "positions": g.iter().map(|n| n.position).collect::<Vec<_>>(), "weight_sompi": g.iter().map(|n| n.value()).sum::<u64>().to_string() }))
         .collect();
-    Ok(serde_json::json!({ "poll_id": hex::encode(poll.id()), "weight_sompi": all_weight.to_string(), "notes": all_notes, "groups": groups }).to_string())
+    // Each pool note on its own, for a wallet that votes one note per ballot (a ballot shows its
+    // notes together and their sum, which would tie standard-size notes back into one amount).
+    // Every pool note is listed, voted or not (`free`): whether the wallet registered standard
+    // sizes is read from all of them.
+    let mut all: Vec<_> = view.notes().iter().filter(|n| n.value() > 0).collect();
+    all.sort_by(|a, b| b.value().cmp(&a.value()).then(a.position.cmp(&b.position)));
+    let each: Vec<serde_json::Value> = all
+        .iter()
+        .map(|n| {
+            serde_json::json!({
+                "position": n.position,
+                "weight_sompi": n.value().to_string(),
+                "standard": kaspa_shielded_core::vote_roll::is_standard_size(n.value()),
+                "free": !exclude.contains(&n.position),
+            })
+        })
+        .collect();
+    Ok(serde_json::json!({ "poll_id": hex::encode(poll.id()), "weight_sompi": all_weight.to_string(), "notes": all_notes, "groups": groups, "each": each }).to_string())
+}
+
+/// The pool notes a registration of `value_sompi` (a decimal string) is split into when the
+/// wallet hides its amount: standard sizes first, the remainder last
+/// (`vote_roll::standard_parts`). JSON array of decimal strings.
+#[wasm_bindgen]
+pub fn registration_parts(value_sompi: &str, max_notes: usize) -> Result<String, String> {
+    let value: u64 = value_sompi.trim().parse().map_err(|_| "not an amount in sompi".to_string())?;
+    Ok(serde_json::json!(kaspa_shielded_core::vote_roll::standard_parts(value, max_notes).iter().map(|p| p.to_string()).collect::<Vec<_>>()).to_string())
+}
+
+/// A delegation: a transfer of this wallet's pool notes on a roll (up to four, the largest, each
+/// to a note of its own size) to another holder's vote address (`to_hex`, 43 bytes: what their wallet shows as its vote address
+/// for the roll), built and signed with the vote key on this device. `records_hex` is the roll's
+/// pool as of now (the vote service's `/rolls/:id/pool`). `exclude_json` lists pool positions to
+/// leave alone: notes a transfer posted moments ago already moves, which the records do not show
+/// yet. Returns `{roll_id, weight_sompi, notes, positions, left, transfer_hex}`; `left` counts the
+/// pool notes a further delegation would move.
+#[wasm_bindgen]
+pub fn pool_transfer_with_key(sk_hex: &str, roll_hex: &str, records_hex: &str, to_hex: &str, exclude_json: &str) -> Result<String, String> {
+    use kaspa_shielded_core::vote_roll::{Roll, build_transfer, records_from_bytes, vote_seed};
+    let sk = key_from_hex(sk_hex)?;
+    let bytes = hex::decode(roll_hex.trim()).map_err(|_| "the roll is not hex".to_string())?;
+    let roll = Roll::from_bytes(&bytes).map_err(|e| e.to_string())?;
+    if roll.network != genesis() {
+        return Err("this roll belongs to another network".into());
+    }
+    if !roll.delegation {
+        return Err("this roll does not allow delegation".into());
+    }
+    let to: [u8; 43] = hex::decode(to_hex.trim()).ok().and_then(|v| v.try_into().ok()).ok_or("a vote address is 86 hex characters")?;
+    let vote = vote_seed(&sk, &roll.id());
+    let mut db = WalletDb::from_seed(vote).ok_or("not a valid vote key")?;
+    if db.address_bytes_at(0) == to {
+        return Err("that is this wallet's own vote address".into());
+    }
+    let records = hex::decode(records_hex.trim()).ok().and_then(|b| records_from_bytes(&b)).ok_or("the pool records do not parse")?;
+    for r in &records {
+        db.ingest_block_compact_with_meta(&[], std::slice::from_ref(r), None);
+    }
+    let exclude: Vec<u64> = serde_json::from_str(exclude_json).map_err(|e| format!("bad positions: {e}"))?;
+    let mut notes: Vec<_> = db.notes().iter().filter(|n| n.value() > 0 && !exclude.contains(&n.position)).collect();
+    notes.sort_by(|a, b| b.value().cmp(&a.value()).then(a.position.cmp(&b.position)));
+    let left = notes.len().saturating_sub(4);
+    notes.truncate(4);
+    if notes.is_empty() {
+        return Err("this wallet has no pool notes on this roll".into());
+    }
+    let mut inputs = Vec::with_capacity(notes.len());
+    for n in &notes {
+        inputs.push((n.note, db.witness_path(n.position).ok_or("a pool note has no path")?));
+    }
+    let total: u64 = notes.iter().map(|n| n.value()).sum();
+    // Note for note, each at its own size: standard-size notes stay standard for the delegate,
+    // who then votes each on its own like everyone else who holds one.
+    let payees: Vec<([u8; 43], u64)> = notes.iter().map(|n| (to, n.value())).collect();
+    // An address that is not a valid one fails here: nothing is built for it.
+    let bundle = build_transfer(vote, inputs, &roll, &payees).map_err(|e| format!("that is not a vote address, or the transfer could not be built: {e:?}"))?;
+    Ok(serde_json::json!({
+        "roll_id": hex::encode(roll.id()),
+        "weight_sompi": total.to_string(),
+        "notes": notes.len(),
+        "positions": notes.iter().map(|n| n.position).collect::<Vec<_>>(),
+        "left": left,
+        "transfer_hex": hex::encode(bundle.to_bytes()),
+    })
+    .to_string())
 }
 
 /// [`Engine::prepare_pool_ballot`] without a synced wallet (see [`pool_weight_with_key`]).
@@ -1167,7 +1251,7 @@ impl Engine {
         let positions: Vec<u64> = serde_json::from_str(positions_json).map_err(|e| format!("bad positions: {e}"))?;
         let inputs = self.inputs_at(&positions, roll.snapshot_leaves)?;
         let total: u64 = inputs.iter().map(|(n, _)| n.value().inner()).sum();
-        let parts = standard_parts(total, notes.clamp(1, 4));
+        let parts = kaspa_shielded_core::vote_roll::standard_parts(total, notes.clamp(1, 4));
         let bundle = build_registration(sk, inputs, &roll, &parts).map_err(|e| format!("building the registration failed: {e:?}"))?;
         Ok(serde_json::json!({
             "roll_id": hex::encode(roll.id()),
@@ -1226,6 +1310,55 @@ impl Engine {
         }
         let msg = BoxMessage::reveals(&poll.id(), &reveals);
         self.carrier(sk_hex, &msg, |_| true, "publishing reveals")
+    }
+
+    /// The payment that posts a transfer inside a roll's pool ([`pool_transfer_with_key`]).
+    pub fn prepare_transfer_carrier(&mut self, sk_hex: &str, roll_hex: &str, transfer_hex: &str) -> Result<String, String> {
+        let roll = self.vote_roll(roll_hex)?;
+        let body = hex::decode(transfer_hex.trim()).map_err(|_| "the transfer is not hex".to_string())?;
+        let bundle = kaspa_shielded_core::bundle::ShieldedBundle::from_bytes_at(&body, true).map_err(|_| "the transfer does not parse".to_string())?;
+        if bundle.anchor_block != Some(roll.pool_tag()) {
+            return Err("the transfer is not for this roll's pool".into());
+        }
+        // Coins a registration depends on are reserved ([`Engine::set_reserved`]) and never pay.
+        self.carrier(sk_hex, &roll.transfer_message(&bundle), |_| true, "posting a delegation")
+    }
+
+    /// The payment that announces a poll on chain (its definition, for any service that lists
+    /// announced polls), paying a fee of at least `fee_sompi`: such a service takes only
+    /// announcements that paid its price. The poll must be valid and of this network.
+    pub fn prepare_announce_carrier(&mut self, sk_hex: &str, poll_hex: &str, fee_sompi: &str) -> Result<String, String> {
+        use kaspa_shielded_core::vote::{BoxMessage, Poll};
+        let bytes = hex::decode(poll_hex.trim()).map_err(|_| "the poll is not hex".to_string())?;
+        let poll = Poll::from_bytes(&bytes).map_err(|e| e.to_string())?;
+        if poll.network != genesis() {
+            return Err("this poll belongs to another network".into());
+        }
+        let fee: u64 = fee_sompi.trim().parse().map_err(|_| "the fee is not a number of sompi".to_string())?;
+        self.carrier_sparing_votes(sk_hex, &BoxMessage::announce(&poll), &poll, "announcing a poll", fee)
+    }
+
+    /// A carrier for something about `poll` that is not a ballot, paid by preference with a coin
+    /// received after the poll's snapshot: a coin from the snapshot that pays leaves the wallet,
+    /// and this wallet then cannot vote with it in the poll (its maker would lose that weight to
+    /// their own announcement). When only snapshot coins can pay, one of them does.
+    fn carrier_sparing_votes(&mut self, sk_hex: &str, msg: &kaspa_shielded_core::vote::BoxMessage, poll: &kaspa_shielded_core::vote::Poll, what: &str, fee: u64) -> Result<String, String> {
+        let roll = poll.setup.roll.is_some();
+        match self.carrier_paying(sk_hex, msg, |n| roll || n.position >= poll.snapshot_leaves, what, fee) {
+            Ok(prepared) => Ok(prepared),
+            Err(_) => self.carrier_paying(sk_hex, msg, |_| true, what, fee),
+        }
+    }
+
+    /// The payment that publishes a poll's proposal text (`text_hex`), which must be the text
+    /// whose hash the poll carries.
+    pub fn prepare_text_carrier(&mut self, sk_hex: &str, poll_hex: &str, text_hex: &str) -> Result<String, String> {
+        use kaspa_shielded_core::vote::{BoxMessage, Poll};
+        let bytes = hex::decode(poll_hex.trim()).map_err(|_| "the poll is not hex".to_string())?;
+        let poll = Poll::from_bytes(&bytes).map_err(|e| e.to_string())?;
+        let text = hex::decode(text_hex.trim()).map_err(|_| "the text is not hex".to_string())?;
+        let msg = BoxMessage::text(&poll, &text).ok_or("this is not the poll's text (its hash differs), or it is empty or too long")?;
+        self.carrier_sparing_votes(sk_hex, &msg, &poll, "publishing a poll's text", 0)
     }
 
     /// Build the ordinary payment that posts `ballot_hex` to the poll's ballot box, paid from
@@ -1296,28 +1429,6 @@ impl Engine {
     }
 }
 
-/// Split a value into at most `n` parts of standard sizes (powers of ten, largest first); the
-/// last part takes the remainder, so the parts add up to the value.
-fn standard_parts(value: u64, n: usize) -> Vec<u64> {
-    if n <= 1 || value == 0 {
-        return vec![value];
-    }
-    let mut parts = Vec::with_capacity(n);
-    let mut rest = value;
-    while parts.len() + 1 < n && rest > 0 {
-        let mut p = 1u64;
-        while p.saturating_mul(10) <= rest {
-            p *= 10;
-        }
-        parts.push(p);
-        rest -= p;
-    }
-    if rest > 0 {
-        parts.push(rest);
-    }
-    parts
-}
-
 /// How the error of a payment that needs reserved coins starts ([`Engine::set_reserved`]).
 pub const RESERVED_ERROR: &str = "RESERVED:";
 
@@ -1330,10 +1441,23 @@ impl Engine {
     /// Build the payment that publishes `msg` to the ballot box, paid with the smallest settled
     /// coin that covers the fee and that `may_pay` allows.
     fn carrier(&mut self, sk_hex: &str, msg: &kaspa_shielded_core::vote::BoxMessage, may_pay: impl Fn(&kaspa_shielded_core::walletdb::OwnedNote) -> bool, what: &str) -> Result<String, String> {
+        self.carrier_paying(sk_hex, msg, may_pay, what, 0)
+    }
+
+    /// [`Self::carrier`] paying a fee of at least `fee_at_least` sompi (never less than the relay
+    /// minimum).
+    fn carrier_paying(
+        &mut self,
+        sk_hex: &str,
+        msg: &kaspa_shielded_core::vote::BoxMessage,
+        may_pay: impl Fn(&kaspa_shielded_core::walletdb::OwnedNote) -> bool,
+        what: &str,
+        fee_at_least: u64,
+    ) -> Result<String, String> {
         use zkas_wallet_engine::payment::min_relay_fee_for_actions;
         let sk = self.own_key(sk_hex)?;
         let payees = msg.payees().map_err(|e| e.to_string())?;
-        let fee = min_relay_fee_for_actions(payees.len() + 1);
+        let fee = min_relay_fee_for_actions(payees.len() + 1).max(fee_at_least);
         let (s, block, root) = self.anchor.ok_or("the wallet is still finding a settled point in the chain to pay from; try again in a moment")?;
         let n = self
             .db
@@ -1811,6 +1935,136 @@ mod send_tests {
     /// Coins a vote depends on (a ballot in a poll that holds its coins, a roll registration) are
     /// left alone by payments, merges and vote fees; a payment that needs them says so and takes
     /// them only when told to.
+    /// Announcing a poll and publishing its text are paid, when the wallet has one, with a coin
+    /// from after the poll's snapshot, so the maker can still vote every coin the poll counts;
+    /// with only snapshot coins, one of them pays. The fee asked for is the fee paid.
+    #[test]
+    fn announcing_a_poll_spares_the_coins_that_can_vote_in_it() {
+        use kaspa_shielded_core::vote::{BoxMessage, Poll};
+        let sk = [33u8; 32];
+        let (mut e, _) = funded(sk);
+        let sk_hex = hex::encode(sk);
+        let text = b"the proposal";
+        let poll_at = |leaves: u64| Poll {
+            network: genesis(),
+            snapshot_block: [0x53; 32],
+            snapshot_daa: 900,
+            snapshot_leaves: leaves,
+            snapshot_root: [7; 32],
+            snapshot_nullifiers: 0,
+            snapshot_spent_hash: kaspa_shielded_core::vote::spent_set_hash([]),
+            open_daa: 1_000,
+            close_daa: 2_000,
+            min_weight: 1,
+            text_hash: kaspa_shielded_core::vote::text_hash(text),
+            title: "made here".into(),
+            choices: vec!["yes".into(), "no".into()],
+            setup: Default::default(),
+        };
+        // Six equal coins at positions 0 to 5. A snapshot after the first four: a later coin pays.
+        let poll = poll_at(4);
+        let poll_hex = hex::encode(poll.to_bytes());
+        let r: serde_json::Value = serde_json::from_str(&e.prepare_announce_carrier(&sk_hex, &poll_hex, "100000000").unwrap()).unwrap();
+        assert!(r["positions"][0].as_u64().unwrap() >= 4, "{}", r["positions"]);
+        assert_eq!(r["fee"].as_u64(), Some(100_000_000));
+        let bundle = verified(&r);
+        assert_eq!(bundle.value_balance, 100_000_000);
+        assert_eq!(BoxMessage::read(&bundle).unwrap().unwrap(), BoxMessage::announce(&poll));
+        // The text is the poll's or nothing is built; it is paid the same way, at the minimum fee.
+        assert!(e.prepare_text_carrier(&sk_hex, &poll_hex, &hex::encode(b"another text")).is_err());
+        let t: serde_json::Value = serde_json::from_str(&e.prepare_text_carrier(&sk_hex, &poll_hex, &hex::encode(text)).unwrap()).unwrap();
+        assert!(t["positions"][0].as_u64().unwrap() >= 4);
+        assert_eq!(BoxMessage::read(&verified(&t)).unwrap().unwrap(), BoxMessage::text(&poll, text).unwrap());
+        // Every coin is from the snapshot: one of them pays rather than nothing being announced.
+        let all = poll_at(e.db.size());
+        let r: serde_json::Value = serde_json::from_str(&e.prepare_announce_carrier(&sk_hex, &hex::encode(all.to_bytes()), "0").unwrap()).unwrap();
+        assert!(r["positions"][0].as_u64().unwrap() < e.db.size());
+        // Another network's poll is not announced from here.
+        let foreign = Poll { network: [9; 32], ..poll_at(4) };
+        assert!(e.prepare_announce_carrier(&sk_hex, &hex::encode(foreign.to_bytes()), "0").is_err());
+    }
+
+    /// A delegation built with the vote key from the roll's pool records is a transfer the pool
+    /// takes: the delegate's vote key then holds the weight and the delegator's no longer does.
+    /// The wallet's own carrier for it is an ordinary payment that carries the transfer.
+    #[test]
+    fn a_delegation_built_on_the_device_moves_the_pool_notes_to_the_delegate() {
+        use kaspa_shielded_core::vote::BoxMessage;
+        use kaspa_shielded_core::vote_roll::{PoolBuilder, PoolOffered, Roll, build_registration, records_to_bytes, vote_seed};
+        let sk = [31u8; 32];
+        let (mut e, _) = funded(sk);
+        let roll = Roll {
+            network: genesis(),
+            snapshot_block: [0x52; 32],
+            snapshot_daa: 900,
+            snapshot_leaves: e.db.size(),
+            snapshot_root: e.db.anchor(),
+            snapshot_nullifiers: 0,
+            snapshot_spent_hash: kaspa_shielded_core::vote::spent_set_hash([]),
+            register_open: 901,
+            register_close: 950,
+            lock_until: 900,
+            standing: false,
+            delegation: true,
+            title: "delegates".into(),
+        };
+        roll.validate().unwrap();
+        let roll_hex = hex::encode(roll.to_bytes());
+        let n = e.db.notes()[0].clone();
+        let reg = build_registration(sk, vec![(n.note, e.db.witness_path(n.position).unwrap())], &roll, &[300_000_000, 200_000_000]).unwrap();
+        let mut pool = PoolBuilder::new(roll.clone());
+        assert_eq!(pool.offer(&roll.registration_message(&reg), 910, |_| false), PoolOffered::Registered);
+        pool.freeze();
+        let records_hex = hex::encode(records_to_bytes(&pool.records_at(u64::MAX)));
+        let sk_hex = hex::encode(sk);
+        let delegate_seed = vote_seed(&[77u8; 32], &roll.id());
+        let to = hex::encode(address_bytes_from_seed(delegate_seed).unwrap());
+
+        // Refused: this wallet's own vote address, something that is no address, a roll without
+        // delegation, and a wallet with nothing in the pool.
+        let own = hex::encode(address_bytes_from_seed(vote_seed(&sk, &roll.id())).unwrap());
+        assert!(pool_transfer_with_key(&sk_hex, &roll_hex, &records_hex, &own, "[]").is_err());
+        assert!(pool_transfer_with_key(&sk_hex, &roll_hex, &records_hex, "abcd", "[]").is_err());
+        let fixed = Roll { delegation: false, ..roll.clone() };
+        assert!(pool_transfer_with_key(&sk_hex, &hex::encode(fixed.to_bytes()), &records_hex, &to, "[]").is_err());
+        assert!(pool_transfer_with_key(&hex::encode([32u8; 32]), &roll_hex, &records_hex, &to, "[]").is_err());
+
+        let built: serde_json::Value = serde_json::from_str(&pool_transfer_with_key(&sk_hex, &roll_hex, &records_hex, &to, "[]").unwrap()).unwrap();
+        // Notes a transfer posted a moment ago already moves are left alone.
+        let positions: Vec<u64> = built["positions"].as_array().unwrap().iter().map(|p| p.as_u64().unwrap()).collect();
+        assert_eq!(positions.len(), 2);
+        let rest: serde_json::Value =
+            serde_json::from_str(&pool_transfer_with_key(&sk_hex, &roll_hex, &records_hex, &to, &serde_json::json!([positions[0]]).to_string()).unwrap()).unwrap();
+        assert_eq!((rest["notes"].as_u64(), rest["positions"][0].as_u64()), (Some(1), Some(positions[1])));
+        assert!(pool_transfer_with_key(&sk_hex, &roll_hex, &records_hex, &to, &serde_json::json!(positions).to_string()).is_err());
+        assert_eq!((built["weight_sompi"].as_str(), built["notes"].as_u64(), built["left"].as_u64()), (Some("500000000"), Some(2), Some(0)));
+        assert_eq!(built["roll_id"], hex::encode(roll.id()));
+        let transfer_hex = built["transfer_hex"].as_str().unwrap();
+        let transfer = kaspa_shielded_core::bundle::ShieldedBundle::from_bytes_at(&hex::decode(transfer_hex).unwrap(), true).unwrap();
+        assert_eq!(pool.offer(&roll.transfer_message(&transfer), 960, |_| false), PoolOffered::Transferred);
+        let holds = |seed: [u8; 32]| {
+            let mut db = WalletDb::from_seed(seed).unwrap();
+            for r in &pool.records_at(u64::MAX) {
+                db.ingest_block_compact_with_meta(&[], std::slice::from_ref(r), None);
+            }
+            let mut values: Vec<u64> = db.notes().iter().map(|n| n.value()).filter(|v| *v > 0).collect();
+            values.sort_unstable();
+            values
+        };
+        assert_eq!((holds(delegate_seed), holds(vote_seed(&sk, &roll.id()))), (vec![200_000_000, 300_000_000], vec![]), "note for note, sizes kept");
+        // Nothing left to delegate once it has moved.
+        let after = hex::encode(records_to_bytes(&pool.records_at(u64::MAX)));
+        assert!(pool_transfer_with_key(&sk_hex, &roll_hex, &after, &to, "[]").is_err());
+
+        // The carrier: a payment of this wallet that carries exactly that transfer.
+        let carrier: serde_json::Value = serde_json::from_str(&e.prepare_transfer_carrier(&sk_hex, &roll_hex, transfer_hex).unwrap()).unwrap();
+        let bundle = verified(&carrier);
+        assert_eq!(BoxMessage::read(&bundle).unwrap().unwrap(), roll.transfer_message(&transfer));
+        // A transfer of another roll's pool is not posted as this roll's.
+        let other = Roll { title: "another".into(), ..roll.clone() };
+        assert!(e.prepare_transfer_carrier(&sk_hex, &hex::encode(other.to_bytes()), transfer_hex).is_err());
+    }
+
     #[test]
     fn reserved_coins_are_not_spent_unless_the_user_says_so() {
         use kaspa_shielded_core::vote::{Hold, Poll, Setup};

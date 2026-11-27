@@ -15440,7 +15440,8 @@ struct SubmitReq {
 struct VoteCarrierReq {
     /// 96-byte full viewing key (hex), as in `PrepareReq`.
     fvk_hex: String,
-    /// What the carrier publishes to the ballot box: `ballot`, `reveals` or `registration`.
+    /// What the carrier publishes to the ballot box: `ballot`, `reveals`, `registration`, `poll`
+    /// (a poll's definition, announcing it) or `text` (a poll's proposal text).
     kind: String,
     /// The id the message is for (hex): the poll's, or for a registration the roll's.
     id_hex: String,
@@ -15450,7 +15451,15 @@ struct VoteCarrierReq {
     /// and coins that have yet to vote in this poll (a coin spent before it votes can no longer
     /// vote here). Never overridden: a carrier that only such a coin could pay is refused.
     avoid_positions: Option<Vec<u64>>,
+    /// Pay at least this fee, in sompi (never less than the relay minimum). A vote service that
+    /// lists polls announced on chain takes only announcements that paid its price. The device
+    /// signs only up to the fee its user approved, whatever is asked here.
+    fee_sompi: Option<u64>,
 }
+
+/// The largest fee a carrier is prepared with: far above any announcement price, far below a
+/// slip that would cost a wallet its balance.
+const MAX_CARRIER_FEE: u64 = 1_000 * SOMPI_PER_ZKAS;
 
 /// Largest ballot-box message a carrier is prepared for.
 const MAX_CARRIER_BODY: usize = 64 * 1024;
@@ -15481,7 +15490,12 @@ async fn vote_carrier(
         "ballot" => BoxKind::Ballot,
         "reveals" => BoxKind::Reveal,
         "registration" => BoxKind::Registration,
-        _ => return Err(err(StatusCode::BAD_REQUEST, "kind must be ballot, reveals or registration")),
+        "poll" => BoxKind::Poll,
+        "text" => BoxKind::Text,
+        // Not a transfer inside a roll's pool: beside a payment of this wallet it would show
+        // this service which pool notes are the wallet's, and so its votes on the roll. Those go
+        // through a vote service's relay.
+        _ => return Err(err(StatusCode::BAD_REQUEST, "kind must be ballot, reveals, registration, poll or text")),
     };
     let id = unhex(&req.id_hex).and_then(|b| <[u8; 32]>::try_from(b.as_slice()).ok()).ok_or_else(|| err(StatusCode::BAD_REQUEST, "id_hex must be 32 bytes of hex"))?;
     let body = unhex(&req.body_hex).filter(|b| !b.is_empty() && b.len() <= MAX_CARRIER_BODY).ok_or_else(|| err(StatusCode::BAD_REQUEST, "body_hex is not a message this service carries"))?;
@@ -15490,7 +15504,11 @@ async fn vote_carrier(
     if payees.len() > max_payees_per_tx() {
         return Err(err(StatusCode::BAD_REQUEST, "the message is too long for one transaction"));
     }
-    let fee = min_relay_fee_for_actions(payees.len() + 1);
+    let asked = req.fee_sompi.unwrap_or(0);
+    if asked > MAX_CARRIER_FEE {
+        return Err(err(StatusCode::BAD_REQUEST, format!("fee_sompi is above the {} ZKAS this service prepares a carrier with", MAX_CARRIER_FEE / SOMPI_PER_ZKAS)));
+    }
+    let fee = min_relay_fee_for_actions(payees.len() + 1).max(asked);
     let avoid = req.avoid_positions.unwrap_or_default();
     if avoid.len() > MAX_AVOID_POSITIONS {
         return Err(err(StatusCode::BAD_REQUEST, "too many avoid_positions"));
@@ -15546,7 +15564,7 @@ async fn vote_carrier(
             .iter()
             .filter(|n| n.value() >= fee && !avoid.contains(&n.position) && e.soft_held.get(&n.position).is_none_or(|until| *until <= now))
             .min_by_key(|n| n.value())
-            .map(|n| (n.note.clone(), n.position));
+            .map(|n| (n.note, n.position));
         let Some((note, position)) = pick else {
             return Err((
                 StatusCode::CONFLICT,

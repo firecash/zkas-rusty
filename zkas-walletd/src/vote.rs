@@ -633,6 +633,11 @@ pub(crate) struct RollReq {
     /// `/prepare`: the raw address (43 bytes, hex) of the wallet's vote key for this roll.
     #[serde(default)]
     vote_address_hex: Option<String>,
+    /// `/prepare`: the pool notes to register into, in sompi as decimal strings (1 to 4, adding
+    /// up to the coins' value). The device chooses them (standard sizes hide whose vote a pool
+    /// note casts) and checks the result against them. Left out: one note of the whole value.
+    #[serde(default)]
+    parts_sompi: Option<Vec<String>>,
 }
 
 struct RegistrationSession {
@@ -726,13 +731,20 @@ pub(crate) async fn roll_prepare(State(state): State<Arc<AppState>>, headers: He
     if weight == 0 {
         return Err(err(StatusCode::CONFLICT, "these coins hold nothing to register"));
     }
+    let parts: Vec<u64> = match &req.parts_sompi {
+        None => vec![weight],
+        Some(p) => p.iter().map(|s| s.trim().parse::<u64>()).collect::<Result<_, _>>().map_err(|_| err(StatusCode::BAD_REQUEST, "parts_sompi must be amounts in sompi"))?,
+    };
+    if parts.is_empty() || parts.len() > MAX_REGISTRATION_NOTES || parts.contains(&0) || parts.iter().try_fold(0u64, |a, p| a.checked_add(*p)) != Some(weight) {
+        return Err(err(StatusCode::CONFLICT, format!("parts_sompi must be 1 to {MAX_REGISTRATION_NOTES} amounts above zero that add up to the coins' value ({weight} sompi)")));
+    }
 
     let _slot = proving_slot(&state).await?;
     let t = std::time::Instant::now();
     let (roll_for_proof, inputs) = (roll.clone(), sel.inputs);
     let prepared = tokio::task::spawn_blocking(move || {
         let _proving = ProvingGuard::new();
-        kaspa_shielded_core::vote_roll::prepare_registration(&fvk, inputs, &roll_for_proof, vote_address)
+        kaspa_shielded_core::vote_roll::prepare_registration_parts(&fvk, inputs, &roll_for_proof, vote_address, &parts)
     })
     .await
     .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, format!("proof task failed: {e}")))?

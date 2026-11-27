@@ -47,6 +47,68 @@ pub const TRANSFER_CONTEXT: &[u8] = b"zkas-vote-v2/transfer";
 /// Most coins one registration spends: the same carrier limit as a ballot.
 pub const MAX_REGISTRATION_NOTES: usize = crate::vote::MAX_BALLOT_NOTES;
 
+/// The smallest standard pool-note size, in sompi (0.01 ZKAS).
+pub const MIN_STANDARD_NOTE: u64 = 1_000_000;
+
+/// Whether `value` is a standard pool-note size: 1, 2 or 5 times a power of ten, in sompi, and
+/// at least [`MIN_STANDARD_NOTE`]. Standard sizes are what hides a vote's owner: a vote shows its
+/// weight, and a weight many registrants share points at none of them.
+pub fn is_standard_size(value: u64) -> bool {
+    if value < MIN_STANDARD_NOTE {
+        return false;
+    }
+    let mut v = value;
+    while v.is_multiple_of(10) {
+        v /= 10;
+    }
+    matches!(v, 1 | 2 | 5)
+}
+
+/// The largest standard size not above `value`, if there is one.
+fn standard_below(value: u64) -> Option<u64> {
+    let mut best = None;
+    let mut p = MIN_STANDARD_NOTE;
+    loop {
+        for m in [1u64, 2, 5] {
+            match p.checked_mul(m) {
+                Some(d) if d <= value => best = Some(d),
+                _ => return best,
+            }
+        }
+        match p.checked_mul(10) {
+            Some(next) => p = next,
+            None => return best,
+        }
+    }
+}
+
+/// Split `value` into at most `max_notes` pool notes: standard sizes, largest first, and last
+/// whatever is left (a registration pays its coins' whole value, so the parts add up to it).
+/// The remainder is the one part whose size can point at its owner; a wallet that hides its
+/// amount votes the standard parts and leaves the remainder out. `max_notes` of 1 keeps the
+/// value whole.
+pub fn standard_parts(value: u64, max_notes: usize) -> Vec<u64> {
+    let max_notes = max_notes.clamp(1, MAX_REGISTRATION_NOTES);
+    if value == 0 || max_notes == 1 {
+        return vec![value];
+    }
+    let mut parts = Vec::with_capacity(max_notes);
+    let mut rest = value;
+    while rest > 0 && parts.len() + 1 < max_notes {
+        match standard_below(rest) {
+            Some(d) => {
+                parts.push(d);
+                rest -= d;
+            }
+            None => break,
+        }
+    }
+    if rest > 0 {
+        parts.push(rest);
+    }
+    parts
+}
+
 fn hash32(personal: &[u8; 16], parts: &[&[u8]]) -> [u8; 32] {
     let mut s = Params::new().hash_length(32).personal(personal).to_state();
     for p in parts {
@@ -379,6 +441,7 @@ impl PoolFacts {
     }
 }
 
+#[derive(Clone)]
 struct Registration {
     accepted_daa: u64,
     nullifiers: Vec<[u8; 32]>,
@@ -401,6 +464,7 @@ pub enum PoolOffered {
 /// chain's acceptance order, every ballot-box message ([`Self::offer`]) and every nullifier the
 /// chain spends after the snapshot ([`Self::note_spent`]), and call [`Self::freeze`] once the chain
 /// is past [`Roll::freeze_daa`].
+#[derive(Clone)]
 pub struct PoolBuilder {
     roll: Roll,
     id: [u8; 32],
@@ -674,7 +738,7 @@ pub fn records_from_bytes(mut b: &[u8]) -> Option<Vec<Vec<CompactActionRecord>>>
 }
 
 #[cfg(feature = "circuit-core")]
-pub use build::{build_registration, build_transfer, prepare_registration};
+pub use build::{build_registration, build_transfer, prepare_registration, prepare_registration_parts};
 
 #[cfg(feature = "circuit-core")]
 mod build {
@@ -708,6 +772,21 @@ mod build {
             [0u8; crate::vote::MEMO_LEN],
             Some(roll.snapshot_block),
         )
+    }
+
+    /// [`prepare_registration`] into several pool notes: `parts` (1 to 4, each above zero) must
+    /// add up to the coins' value. The device approves the parts and checks them
+    /// (`payment_check::check_prepared_multi`).
+    pub fn prepare_registration_parts(fvk: &FullViewingKey, inputs: Vec<(Note, MerklePath)>, roll: &Roll, vote_address: [u8; 43], parts: &[u64]) -> Result<PreparedPayment, BuildError> {
+        if inputs.is_empty() || inputs.len() > MAX_REGISTRATION_NOTES || parts.is_empty() || parts.len() > MAX_REGISTRATION_NOTES || parts.contains(&0) {
+            return Err(BuildError::Empty);
+        }
+        let total: u64 = inputs.iter().map(|(n, _)| n.value().inner()).sum();
+        if parts.iter().try_fold(0u64, |a, p| a.checked_add(*p)) != Some(total) {
+            return Err(BuildError::Empty);
+        }
+        let payees: Vec<([u8; 43], u64, [u8; 512])> = parts.iter().map(|p| (vote_address, *p, [0u8; 512])).collect();
+        crate::wallet::build::prepare_payment_multi(fvk, inputs, &payees, 0, &roll.register_domain(), REGISTER_CONTEXT, false, Some(roll.snapshot_block), &mut rand::rng())
     }
 
     /// A whole registration with the wallet's seed at hand: the coins' value paid, fee 0, to the
@@ -760,6 +839,40 @@ mod build {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn standard_parts_are_one_two_five_sizes_and_add_up() {
+        const Z: u64 = 100_000_000;
+        for v in [1_000_000, 2_000_000, 5_000_000, Z, 2 * Z, 5 * Z, 10 * Z, 500 * Z] {
+            assert!(is_standard_size(v), "{v}");
+        }
+        for v in [0, 1, 999_999, 3 * Z, 15 * Z, Z + 1, 4 * Z] {
+            assert!(!is_standard_size(v), "{v}");
+        }
+        // 165.3 ZKAS in four notes: 100 + 50 + 10, and 5.3 left over.
+        assert_eq!(standard_parts(16_530_000_000, 4), vec![100 * Z, 50 * Z, 10 * Z, 530_000_000]);
+        // A standard amount stays one note; an amount of standard parts has no remainder.
+        assert_eq!(standard_parts(50 * Z, 4), vec![50 * Z]);
+        assert_eq!(standard_parts(170 * Z, 4), vec![100 * Z, 50 * Z, 20 * Z]);
+        assert_eq!(standard_parts(175 * Z, 4), vec![100 * Z, 50 * Z, 20 * Z, 5 * Z]);
+        // One note keeps the value whole; dust below the smallest size stays whole too.
+        assert_eq!(standard_parts(16_530_000_000, 1), vec![16_530_000_000]);
+        assert_eq!(standard_parts(999_999, 4), vec![999_999]);
+        // Always adds up, never more than asked, and three standard notes cover most of the value.
+        for v in [1u64, 7, 1_234_567, 199 * Z, 999 * Z + 99_999_999, u64::MAX / 3] {
+            for n in 1..=4 {
+                let parts = standard_parts(v, n);
+                assert!(parts.len() <= n && !parts.contains(&0));
+                assert_eq!(parts.iter().sum::<u64>(), v);
+                assert!(parts[..parts.len() - 1].iter().all(|p| is_standard_size(*p)));
+            }
+            if v >= 100 * MIN_STANDARD_NOTE {
+                let parts = standard_parts(v, 4);
+                let standard: u64 = parts.iter().filter(|p| is_standard_size(**p)).sum();
+                assert!(standard as u128 * 100 >= v as u128 * 85, "{v}: {parts:?}");
+            }
+        }
+    }
+
     use super::*;
 
     fn roll() -> Roll {

@@ -8,7 +8,8 @@
 //!   a vote; it can only decline to post one, and then any other wallet can.
 //!
 //! Polls are listed by placing `<name>.poll` files (the poll definition as hex) in the polls
-//! directory; a poll voted from a roll's pool also needs its roll as a `<name>.roll` file there. Each is checked against the node before it is served, and a poll the node cannot
+//! directory; a poll voted from a roll's pool also needs its roll as a `<name>.roll` file there.
+//! Each is checked against the node before it is served, and a poll the node cannot
 //! check is not listed unless the operator says so (`--list-unchecked`). A poll's spent set is
 //! read from `<poll id>.spent` in the same directory when that file is the set the poll names,
 //! else rebuilt and written there. Every carrier the count reads is archived in `carriers/`
@@ -27,6 +28,10 @@
 //!   GET  /polls/:id/pool        a roll poll's pool records (binary), for voters to build witnesses
 //!   POST /polls/:id/ballot      {"ballot_hex": "...", "reveal_hex"?: "..."} -> {"txid": "..."}   (relay)
 //!   POST /polls/:id/reveal      {"reveal_hex": "..."} -> {"held": n}                            (escrow)
+//!   GET  /polls/:id/text        a poll's full proposal text, when it is the text its hash names
+//!   GET  /rolls/:id/pool        a delegation roll's pool records as of now (binary)
+//!   POST /rolls/:id/transfer    {"transfer_hex": "..."} -> {"txid": "..."}                      (relay)
+//!   GET  /snapshot              the snapshot offered to make polls at (`--offer-snapshots-every-daa`)
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
@@ -97,6 +102,25 @@ pub struct ServeConfig {
     /// set; without a price anyone could fill `announced_max` and stall the service for the cost
     /// of minimum-fee transactions.
     pub announced_min_fee: u64,
+    /// Offer a snapshot to make polls at (`GET /snapshot`): the facts of the latest checkpoint
+    /// block that is past the depth below, with its spent set prepared, taken anew once the chain
+    /// is this many DAA further. A wallet makes a poll from them without a node of its own; the
+    /// spent set is then already here when that poll is announced. `None`: not offered.
+    pub offer_snapshots: Option<u64>,
+    /// How deep the offered snapshot block is. `None`: the network's finality depth, below which
+    /// a reorganization could remove the block and void every poll made at it.
+    pub snapshot_depth: Option<u64>,
+}
+
+/// The snapshot this service offers to make polls at.
+#[derive(Clone, Copy)]
+struct OfferedSnapshot {
+    block: [u8; 32],
+    daa: u64,
+    leaves: u64,
+    root: [u8; 32],
+    nullifiers: u64,
+    spent_hash: [u8; 32],
 }
 
 /// A ballot this relay posted, so the same ballot handed in again gets the same answer.
@@ -274,6 +298,39 @@ struct App {
     spent_gate: Arc<Semaphore>,
     /// What [`warn_file`] said lately.
     said: std::sync::Mutex<HashMap<String, std::time::Instant>>,
+    /// The pool of each roll that allows delegation, as last built (the lock also lets one be
+    /// built at a time), and what the relay has posted for each such roll.
+    roll_pools: Mutex<RollPools>,
+    roll_relays: Mutex<HashMap<[u8; 32], RollRelay>>,
+    /// The snapshot offered to poll makers, whether one is being prepared, and when preparing
+    /// one last failed.
+    offered: std::sync::RwLock<Option<OfferedSnapshot>>,
+    offering: std::sync::atomic::AtomicBool,
+    offer_failed: std::sync::Mutex<Option<std::time::Instant>>,
+}
+
+/// A roll's pool as last built: its records as served, and the pool itself (what a transfer
+/// handed to the relay is tried against).
+struct RollPool {
+    at: std::time::Instant,
+    records: Arc<Vec<u8>>,
+    pool: Arc<kaspa_shielded_core::vote_roll::PoolBuilder>,
+}
+type RollPools = HashMap<[u8; 32], RollPool>;
+
+/// What this relay has posted for a roll: how many transfers (kept across restarts, as for a
+/// poll), and the pool notes of the recent ones, each with its transfer and carrier.
+#[derive(Default)]
+struct RollRelay {
+    count: u64,
+    recent: HashMap<[u8; 32], RecentTransfer>,
+}
+
+#[derive(Clone)]
+struct RecentTransfer {
+    at: std::time::Instant,
+    txid: [u8; 32],
+    body: Arc<Vec<u8>>,
 }
 
 /// Most unclaimed proposal texts kept.
@@ -322,6 +379,7 @@ fn poll_json(poll: &Poll) -> Value {
             "any_anchor": poll.setup.any_anchor,
             "sealed_reveal_until": poll.setup.reveal_until,
             "roll": poll.setup.roll.map(|r| hex(&r)),
+            "quorum_sompi": (poll.setup.quorum > 0).then(|| poll.setup.quorum.to_string()),
         },
         "poll_hex": hex(&poll.to_bytes()),
     })
@@ -351,6 +409,10 @@ fn listed_json(l: &Listed, tip_daa: u64, relay: bool, current: bool, with_ballot
     // Sompi totals as strings: a JavaScript number loses precision above 2^53.
     o.insert("totals_sompi".into(), json!(count.totals.iter().map(|t| t.to_string()).collect::<Vec<_>>()));
     o.insert("sealed_sompi".into(), json!(count.sealed_weight.to_string()));
+    // Against the poll's own quorum, if it set one (over what is counted now; final once final).
+    if let Some(met) = l.poll.setup.quorum_met(count.totals.iter().fold(0u64, |a, t| a.saturating_add(*t))) {
+        o.insert("quorum_met".into(), json!(met));
+    }
     o.insert("ballots_counted".into(), json!(count.counted));
     o.insert("ballots_sealed".into(), json!(count.sealed));
     o.insert("ballots_rejected".into(), json!(count.out));
@@ -398,6 +460,11 @@ fn listed_json(l: &Listed, tip_daa: u64, relay: bool, current: bool, with_ballot
                         Offered::Rejected(e) => {
                             o.insert("counted".into(), json!(false));
                             o.insert("reason".into(), json!(e.to_string()));
+                            // Not judged here (this node keeps no tree for its anchor block):
+                            // another counter may count it, and that is not a different count.
+                            if e == kaspa_shielded_core::vote::BallotError::AnchorUnchecked {
+                                o.insert("unchecked".into(), json!(true));
+                            }
                         }
                         Offered::Revealed { choice, .. } => {
                             o.insert("opened".into(), json!(1));
@@ -546,6 +613,140 @@ async fn rolls(State(app): State<Arc<App>>) -> Json<Value> {
             }))
             .collect::<Vec<_>>()
     ))
+}
+
+/// How long a built roll pool is served before it is built again.
+const ROLL_POOL_TTL: Duration = Duration::from_secs(60);
+
+/// The pool records of a roll that allows delegation, as of now: what a holder's device needs to
+/// delegate (it finds its own pool notes in them with its vote key and witnesses them; the service
+/// never learns which). Only once the pool has formed. A device cannot check these against the
+/// chain; a transfer built on a wrong pool is anchored at a root no counter knows and is not
+/// taken, which costs its sender the carrier's fee and nothing else.
+async fn roll_pool(State(app): State<Arc<App>>, Path(id): Path<String>) -> Result<Vec<u8>, ApiError> {
+    let roll = delegation_roll(&app, &id).await?;
+    Ok(current_roll_pool(&app, &roll).await?.0.to_vec())
+}
+
+/// The roll with this id, if it is listed and allows delegation.
+async fn delegation_roll(app: &App, id: &str) -> Result<Roll, ApiError> {
+    let id = unhex(id).and_then(|b| <[u8; 32]>::try_from(b).ok()).ok_or_else(|| api_err(StatusCode::NOT_FOUND, "no such roll"))?;
+    let roll = app.rolls.read().await.get(&id).cloned().ok_or_else(|| api_err(StatusCode::NOT_FOUND, "no such roll"))?;
+    if !roll.delegation {
+        return Err(api_err(StatusCode::NOT_FOUND, "this roll does not allow delegation"));
+    }
+    Ok(roll)
+}
+
+/// A delegation roll's pool as of now, built at most once per [`ROLL_POOL_TTL`].
+async fn current_roll_pool(app: &App, roll: &Roll) -> Result<(Arc<Vec<u8>>, Arc<kaspa_shielded_core::vote_roll::PoolBuilder>), ApiError> {
+    let id = roll.id();
+    if app.tip_daa.load(std::sync::atomic::Ordering::Relaxed) <= roll.freeze_daa() {
+        return Err(api_err(StatusCode::CONFLICT, "the roll's pool has not formed yet"));
+    }
+    // One build at a time, and one answer for everyone who asked meanwhile.
+    let mut pools = app.roll_pools.lock().await;
+    if let Some(p) = pools.get(&id)
+        && p.at.elapsed() < ROLL_POOL_TTL
+    {
+        return Ok((p.records.clone(), p.pool.clone()));
+    }
+    let failed = |e: String| api_err(StatusCode::SERVICE_UNAVAILABLE, format!("the pool cannot be built right now: {e}"));
+    let path = app.cfg.polls_dir.join(format!("{}.spent", hex(&id)));
+    let spent = cached_spent(path, roll.snapshot_nullifiers, roll.snapshot_spent_hash, app.node.spent_at_roll_snapshot(roll, |_, _| {})).await.map_err(failed)?;
+    let run = app.node.build_pool(roll, &spent, None).await.map_err(failed)?;
+    if !run.pool.is_frozen() {
+        return Err(api_err(StatusCode::CONFLICT, "the roll's pool has not formed yet"));
+    }
+    let records = Arc::new(records_to_bytes(&run.pool.records_at(u64::MAX)));
+    let pool = Arc::new(run.pool);
+    pools.insert(id, RollPool { at: std::time::Instant::now(), records: records.clone(), pool: pool.clone() });
+    Ok((records, pool))
+}
+
+#[derive(Deserialize)]
+struct TransferReq {
+    transfer_hex: String,
+}
+
+/// Post a transfer inside a delegation roll's pool from the relay wallet. A holder's own payment
+/// beside the transfer would show whoever knows that holder's coins (a wallet service) which
+/// pool notes were theirs, and with that their earlier votes on the roll; posted from here it
+/// shows nothing. The transfer is tried against the pool first (proof, signatures, anchor, notes
+/// unspent), so the relay pays only for one the pool takes; a roll has the relay budget of a poll.
+async fn relay_transfer(State(app): State<Arc<App>>, Path(id): Path<String>, Json(req): Json<TransferReq>) -> Result<Json<Value>, ApiError> {
+    use kaspa_shielded_core::vote_roll::{PoolOffered, RollError};
+    let no_relay = || refusal(StatusCode::NOT_FOUND, "no_relay", "this service does not post transfers; post yours with any wallet");
+    let wallet = app.relay.as_ref().ok_or_else(no_relay)?;
+    let roll = delegation_roll(&app, &id).await?;
+    let rid = roll.id();
+    let body = unhex(&req.transfer_hex).filter(|b| !b.is_empty() && b.len() <= 64 * 1024).ok_or_else(|| api_err(StatusCode::BAD_REQUEST, "transfer_hex is not a transfer"))?;
+    let bundle = kaspa_shielded_core::bundle::ShieldedBundle::from_bytes_at(&body, true).map_err(|_| api_err(StatusCode::BAD_REQUEST, "transfer_hex is not a transfer"))?;
+    let nullifiers: Vec<[u8; 32]> = bundle.actions.iter().map(|a| a.nullifier).collect();
+    let msg = roll.transfer_message(&bundle);
+    let (_, pool) = current_roll_pool(&app, &roll).await?;
+    let outcome = {
+        let _slot = tokio::time::timeout(VERIFY_WAIT, app.verify_gate.acquire())
+            .await
+            .map_err(|_| not_posted(StatusCode::SERVICE_UNAVAILABLE, "the relay is busy checking other ballots; retry in a moment"))?
+            .map_err(|_| not_posted(StatusCode::INTERNAL_SERVER_ERROR, "the verification gate is closed"))?;
+        let msg = msg.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut trial = (*pool).clone();
+            trial.offer(&msg, u64::MAX, |_| false)
+        })
+        .await
+        .map_err(|e| not_posted(StatusCode::INTERNAL_SERVER_ERROR, format!("check task failed: {e}")))?
+    };
+    // One relay at a time: the wallet lock also orders the checks below against each other.
+    let mut wallet = wallet.lock().await;
+    let rid_hex = hex(&rid);
+    {
+        let mut relays = app.roll_relays.lock().await;
+        let r = relays.entry(rid).or_insert_with(|| RollRelay { count: load_relayed(&app.cfg.polls_dir, &rid_hex), recent: HashMap::new() });
+        r.recent.retain(|_, t| t.at.elapsed() < RELAY_RESERVE);
+        // The same transfer handed in again: answered with the carrier that already moves its
+        // notes. Another transfer of a note this relay posted moments ago (not in the pool it
+        // was tried against yet) is refused: the pool takes the first.
+        if let Some(t) = nullifiers.iter().find_map(|n| r.recent.get(n)) {
+            if *t.body == body {
+                return Ok(Json(json!({ "txid": hex(&t.txid), "already_posted": true })));
+            }
+            return Err(refusal(StatusCode::CONFLICT, "already_moved", "a pool note of this transfer has already moved"));
+        }
+        match outcome {
+            PoolOffered::Transferred => {}
+            PoolOffered::Rejected(RollError::AlreadyRegistered) => return Err(refusal(StatusCode::CONFLICT, "already_moved", "a pool note of this transfer has already moved")),
+            PoolOffered::Rejected(e) => return Err(api_err(StatusCode::BAD_REQUEST, format!("the pool does not take this transfer: {e}"))),
+            PoolOffered::Ignored | PoolOffered::Registered => return Err(api_err(StatusCode::BAD_REQUEST, "transfer_hex is not a transfer of this roll")),
+        }
+        if r.count >= app.cfg.relay_max_per_poll {
+            return Err(refusal(StatusCode::FORBIDDEN, "no_relay", "this relay's budget for the roll is used up; post yours with any wallet"));
+        }
+        r.count += 1;
+    }
+    let body = Arc::new(body);
+    let posted = async {
+        app.node.advance_wallet(&mut wallet).await?;
+        app.node.post_one(&mut wallet, &msg).await
+    }
+    .await;
+    let mut relays = app.roll_relays.lock().await;
+    let r = relays.entry(rid).or_default();
+    match posted {
+        Ok(txid) => {
+            log::info!("relayed a transfer on roll {} in {}", &rid_hex[..16], hex(&txid));
+            let at = std::time::Instant::now();
+            r.recent.extend(nullifiers.iter().map(|n| (*n, RecentTransfer { at, txid, body: body.clone() })));
+            save_relayed(&app.cfg.polls_dir, &rid_hex, r.count);
+            Ok(Json(json!({ "txid": hex(&txid), "already_posted": false })))
+        }
+        Err(e) => {
+            r.count = r.count.saturating_sub(1);
+            log::warn!("relay failed for a transfer on roll {}: {e}", &rid_hex[..16]);
+            Err(api_err(StatusCode::BAD_GATEWAY, format!("the transfer was not posted: {e}")))
+        }
+    }
 }
 
 /// A roll poll's pool records, for a voter's device to build its witnesses from (it never asks
@@ -1064,6 +1265,83 @@ async fn publish_reveals(app: &App, id: &str) {
     }
 }
 
+/// Keep the offered snapshot current ([`ServeConfig::offer_snapshots`]): off the pass, behind the
+/// same gate as every other spent-set replay, and after a failure not tried again for ten minutes.
+fn offer_snapshot(app: &Arc<App>) {
+    use std::sync::atomic::Ordering::SeqCst;
+    const RETRY: Duration = Duration::from_secs(600);
+    let Some(every) = app.cfg.offer_snapshots else { return };
+    let tip = app.tip_daa.load(SeqCst);
+    let depth = app.cfg.snapshot_depth.unwrap_or_else(|| app.node.params().finality_depth());
+    let have = app.offered.read().ok().and_then(|o| o.map(|o| o.daa));
+    let Some(newest) = tip.checked_sub(depth).filter(|d| *d > 0) else { return };
+    if have.is_some_and(|d| newest < d.saturating_add(every.max(1))) {
+        return;
+    }
+    if app.offer_failed.lock().ok().and_then(|f| *f).is_some_and(|at| at.elapsed() < RETRY) || app.offering.swap(true, SeqCst) {
+        return;
+    }
+    let app = app.clone();
+    tokio::spawn(async move {
+        let made: Result<Option<OfferedSnapshot>, String> = async {
+            // The last checkpoint block at or below `newest`.
+            let s = app.node.checkpoint_below(newest.saturating_add(1)).await?;
+            if have.is_some_and(|d| s.daa <= d) {
+                return Ok(None);
+            }
+            let _one = app.spent_gate.clone().acquire_owned().await;
+            log::info!("preparing the snapshot offered to poll makers (daa {})...", s.daa);
+            let spent = app.node.spent_set_at(&s, |at, to| log::info!("  daa {at} of {to}")).await?;
+            let hash = spent.hash();
+            // Where a poll made at this snapshot will look for its spent set.
+            let path = app.cfg.polls_dir.join(format!("snapshot-{}.spent", hex(&hash)));
+            if let Err(e) = std::fs::write(&path, spent.to_file_bytes()) {
+                log::warn!("cannot cache {}: {e}", path.display());
+            }
+            Ok(Some(OfferedSnapshot { block: s.block, daa: s.daa, leaves: s.leaves, root: s.root, nullifiers: spent.len() as u64, spent_hash: hash }))
+        }
+        .await;
+        match made {
+            Ok(Some(o)) => {
+                log::info!("offering the snapshot at daa {} to poll makers", o.daa);
+                if let Ok(mut slot) = app.offered.write() {
+                    *slot = Some(o);
+                }
+            }
+            Ok(None) => {}
+            Err(e) => {
+                log::warn!("no snapshot to offer yet: {e}; tried again in ten minutes");
+                if let Ok(mut f) = app.offer_failed.lock() {
+                    *f = Some(std::time::Instant::now());
+                }
+            }
+        }
+        app.offering.store(false, SeqCst);
+    });
+}
+
+/// `GET /snapshot`: the facts a poll made now would state, and what this service asks of a poll
+/// announced on chain before it lists it. The facts are this service's word: a poll made from
+/// wrong ones is refused by every counter that checks it, this one included, so a wallet loses
+/// the announcement fee at worst.
+async fn snapshot(State(app): State<Arc<App>>) -> Result<Json<Value>, ApiError> {
+    let o = app.offered.read().ok().and_then(|o| *o).ok_or_else(|| {
+        api_err(StatusCode::NOT_FOUND, if app.cfg.offer_snapshots.is_some() { "the snapshot is still being prepared" } else { "this service offers no snapshot to make polls at" })
+    })?;
+    Ok(Json(json!({
+        "block": hex(&o.block),
+        "daa": o.daa,
+        "leaves": o.leaves,
+        "root": hex(&o.root),
+        "nullifiers": o.nullifiers,
+        "spent_hash": hex(&o.spent_hash),
+        "tip_daa": app.tip_daa.load(std::sync::atomic::Ordering::Relaxed),
+        "lists_announced": app.cfg.announced_since.is_some(),
+        "announced_min_fee_sompi": app.cfg.announced_min_fee.to_string(),
+        "announced_min_weight_sompi": app.cfg.announced_min_weight.to_string(),
+    })))
+}
+
 /// One pass: list new polls, prepare snapshots, count further.
 async fn pass(app: &Arc<App>) {
     if let Ok(tip) = app.node.tip_daa().await {
@@ -1076,6 +1354,7 @@ async fn pass(app: &Arc<App>) {
     {
         log::warn!("relay wallet: {e}");
     }
+    offer_snapshot(app);
     sync_announced(app).await;
     load_polls(app).await;
     attach_texts(app).await;
@@ -1200,6 +1479,11 @@ pub async fn serve(node: Node, cfg: ServeConfig) -> Result<(), String> {
         texts: Default::default(),
         spent_gate: Arc::new(Semaphore::new(1)),
         said: Default::default(),
+        roll_pools: Default::default(),
+        roll_relays: Default::default(),
+        offered: Default::default(),
+        offering: false.into(),
+        offer_failed: Default::default(),
     });
     let background = app.clone();
     tokio::spawn(async move {
@@ -1217,6 +1501,9 @@ pub async fn serve(node: Node, cfg: ServeConfig) -> Result<(), String> {
         .route("/polls/:id/pool", get(pool_records))
         .route("/polls/:id/text", get(poll_text))
         .route("/rolls", get(rolls))
+        .route("/rolls/:id/pool", get(roll_pool))
+        .route("/rolls/:id/transfer", post(relay_transfer))
+        .route("/snapshot", get(snapshot))
         // A four-note ballot is 31 KB of hex; nothing larger is a ballot.
         .layer(axum::extract::DefaultBodyLimit::max(64 * 1024))
         // Public data and a public relay: a wallet page on any origin may use both.

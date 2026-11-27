@@ -147,9 +147,18 @@ pub struct Setup {
     /// The poll is voted with notes of this voter roll's pool ([`crate::vote_roll`]), not with
     /// coins. The poll's snapshot fields then describe the pool, not the chain's note tree.
     pub roll: Option<[u8; 32]>,
+    /// The result stands only if at least this much weight (sompi) is counted, over all choices.
+    /// 0: no quorum. The count is the same either way; this is the poll's own statement of when
+    /// its result means anything, fixed in its id so nobody can set the bar after the fact.
+    pub quorum: u64,
 }
 
 impl Setup {
+    /// Whether a count of `counted` sompi over all choices meets the quorum. `None`: no quorum.
+    pub fn quorum_met(&self, counted: u64) -> Option<bool> {
+        (self.quorum > 0).then_some(counted >= self.quorum)
+    }
+
     /// The setup of every poll made before setups existed.
     pub fn is_default(&self) -> bool {
         *self == Setup::default()
@@ -452,6 +461,7 @@ const SETUP_REVOTE: u8 = 1;
 const SETUP_ANY_ANCHOR: u8 = 2;
 const SETUP_SEALED: u8 = 4;
 const SETUP_ROLL: u8 = 8;
+const SETUP_QUORUM: u8 = 16;
 
 /// Setup fields, after the choices of a version-2 poll: flags (1) · hold kind (1) · hold end (8,
 /// only for [`Hold::UntilDaa`]) · reveal end (8, only when sealed) · roll id (32, only for a roll).
@@ -469,6 +479,9 @@ fn encode_setup(s: &Setup, v: &mut Vec<u8>) {
     if s.roll.is_some() {
         flags |= SETUP_ROLL;
     }
+    if s.quorum > 0 {
+        flags |= SETUP_QUORUM;
+    }
     v.push(flags);
     match s.hold {
         Hold::None => v.push(0),
@@ -485,11 +498,14 @@ fn encode_setup(s: &Setup, v: &mut Vec<u8>) {
     if let Some(roll) = s.roll {
         v.extend_from_slice(&roll);
     }
+    if s.quorum > 0 {
+        v.extend_from_slice(&s.quorum.to_le_bytes());
+    }
 }
 
 fn decode_setup(r: &mut Reader<'_>) -> Result<Setup, PollError> {
     let flags = r.u8()?;
-    if flags & !(SETUP_REVOTE | SETUP_ANY_ANCHOR | SETUP_SEALED | SETUP_ROLL) != 0 {
+    if flags & !(SETUP_REVOTE | SETUP_ANY_ANCHOR | SETUP_SEALED | SETUP_ROLL | SETUP_QUORUM) != 0 {
         return Err(PollError::BadSetup("unknown setup flags"));
     }
     let hold = match r.u8()? {
@@ -501,7 +517,11 @@ fn decode_setup(r: &mut Reader<'_>) -> Result<Setup, PollError> {
     };
     let reveal_until = if flags & SETUP_SEALED != 0 { Some(r.u64()?) } else { None };
     let roll = if flags & SETUP_ROLL != 0 { Some(r.h32()?) } else { None };
-    Ok(Setup { revote: flags & SETUP_REVOTE != 0, hold, any_anchor: flags & SETUP_ANY_ANCHOR != 0, reveal_until, roll })
+    let quorum = if flags & SETUP_QUORUM != 0 { r.u64()? } else { 0 };
+    if flags & SETUP_QUORUM != 0 && quorum == 0 {
+        return Err(PollError::BadSetup("a quorum of nothing is no quorum: one encoding only"));
+    }
+    Ok(Setup { revote: flags & SETUP_REVOTE != 0, hold, any_anchor: flags & SETUP_ANY_ANCHOR != 0, reveal_until, roll, quorum })
 }
 
 /// The hash a poll carries of its full proposal text.
@@ -1812,6 +1832,8 @@ mod tests {
             Setup { hold: Hold::UntilClose, ..Setup::default() },
             Setup { roll: Some([3; 32]), reveal_until: Some(90_001), ..Setup::default() },
             Setup { revote: true, hold: Hold::WhileUnspent, any_anchor: true, ..Setup::default() },
+            Setup { quorum: 7, ..Setup::default() },
+            Setup { roll: Some([3; 32]), quorum: u64::MAX, ..Setup::default() },
         ];
         let mut ids = HashSet::from([p.id()]);
         for s in valid {
@@ -1834,8 +1856,17 @@ mod tests {
         assert!(matches!(Poll::from_bytes(&v2), Err(PollError::BadSetup(_))));
         let mut unknown = v1.clone();
         unknown[0] = POLL_VERSION_SETUP;
-        unknown.extend_from_slice(&[0x10, 0]);
+        unknown.extend_from_slice(&[0x20, 0]);
         assert!(matches!(Poll::from_bytes(&unknown), Err(PollError::BadSetup(_))));
+        // A quorum of nothing has one encoding (no quorum), and a quorum is met at its own weight.
+        let mut zero = v1.clone();
+        zero[0] = POLL_VERSION_SETUP;
+        zero.extend_from_slice(&[0x10, 0]);
+        zero.extend_from_slice(&0u64.to_le_bytes());
+        assert!(matches!(Poll::from_bytes(&zero), Err(PollError::BadSetup(_))));
+        assert_eq!(Setup::default().quorum_met(0), None);
+        let q = Setup { quorum: 7, ..Setup::default() };
+        assert_eq!((q.quorum_met(6), q.quorum_met(7)), (Some(false), Some(true)));
 
         let bad = |f: &dyn Fn(&mut Poll)| {
             let mut q = p.clone();
