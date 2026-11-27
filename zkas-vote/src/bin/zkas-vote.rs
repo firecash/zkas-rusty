@@ -216,7 +216,8 @@ enum Cmd {
         #[arg(long)]
         seed_stdin: bool,
         /// Most ballots to build. One ballot votes with up to 4 notes, largest first, and costs
-        /// one carrier fee.
+        /// one carrier fee. In a poll voted from a roll's pool each note votes in a ballot of its
+        /// own, so there this counts four notes (four ballots) each.
         #[arg(long, default_value_t = 1)]
         ballots: usize,
         /// Leave out notes below this value (sompi).
@@ -874,7 +875,8 @@ async fn main() {
                 groups = notes.into_iter().filter(|(n, _)| !hides || with_remainder || is_standard_size(n.value().inner())).map(|n| vec![n]).collect();
             }
             let (all_notes, all_weight) = (view.db.notes().len(), view.weight());
-            groups.truncate(ballots);
+            // One note per ballot in a roll poll: the limit keeps meaning "this many times four notes".
+            groups.truncate(if poll.setup.roll.is_some() { ballots.saturating_mul(kaspa_shielded_core::vote::MAX_BALLOT_NOTES) } else { ballots });
             if poll.hold_end().is_some() {
                 // In a poll that holds its coins a carrier paid with a voted coin takes that
                 // ballot out: neither this cast's coins nor ones in ballots already posted pay.
