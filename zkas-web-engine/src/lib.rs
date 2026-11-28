@@ -292,6 +292,11 @@ impl Manifest {
     }
 }
 
+/// A raw Orchard address as the `zkas:` string the app shows.
+fn addr_string(raw: &[u8; 43]) -> String {
+    String::from(&kaspa_addresses::Address::new(kaspa_addresses::Prefix::Mainnet, kaspa_addresses::Version::ShieldedOrchard, raw))
+}
+
 /// Parse and verify a manifest; returns it as JSON (segments sorted by index).
 /// The mainnet `zkas:` address a full viewing key receives at — the encoding the signer uses
 /// (`address_from_seed`), from the key alone, so a watch-only wallet needs no service for it.
@@ -360,6 +365,32 @@ pub fn verify_manifest(json: &str) -> Result<String, JsValue> {
     verify_manifest_str(json).map_err(err)
 }
 
+/// Parse and verify the details manifest (`details-v1.json`, see
+/// `kaspa_shielded_core::details`): version, network and the chain-files publisher's signature,
+/// the same rule as the segment manifest. Returns it as JSON.
+pub fn verify_details_manifest_str(json: &str) -> Result<String, String> {
+    let m: kaspa_shielded_core::details::DetailsManifest = serde_json::from_str(json).map_err(|e| e.to_string())?;
+    m.check(&hex::encode(genesis()))?;
+    let sig = m.signature.as_deref().ok_or("details manifest is not signed")?;
+    let sig = secp256k1::schnorr::Signature::from_slice(&hex::decode(sig).map_err(|_| "signature is not hex")?).map_err(|e| e.to_string())?;
+    let mut unsigned = m.clone();
+    unsigned.signature = None;
+    let payload = serde_json::to_vec(&unsigned).map_err(|e| e.to_string())?;
+    let d: [u8; 32] = Sha256::digest(&payload).into();
+    let msg = secp256k1::Message::from_digest(d);
+    let secp = secp256k1::Secp256k1::verification_only();
+    if !PUBLISHER_KEYS.iter().filter_map(|k| k.parse::<secp256k1::XOnlyPublicKey>().ok()).any(|pk| secp.verify_schnorr(&sig, &msg, &pk).is_ok()) {
+        return Err("details manifest signature does not match the publisher key".into());
+    }
+    serde_json::to_string(&m).map_err(|e| e.to_string())
+}
+
+/// The page's entry point for [`verify_details_manifest_str`].
+#[wasm_bindgen]
+pub fn verify_details_manifest(json: &str) -> Result<String, JsValue> {
+    verify_details_manifest_str(json).map_err(err)
+}
+
 /// Does a downloaded segment match its manifest entry (size and SHA-256)?
 #[wasm_bindgen]
 pub fn segment_matches(bytes: &[u8], sha256_hex: &str, size: u64) -> bool {
@@ -388,6 +419,10 @@ pub struct Engine {
     mempool: Preview,
     /// The matured anchor (see [`Engine::set_anchor`]): leaf count, block, tree root.
     anchor: Option<(u64, [u8; 32], [u8; 32])>,
+    /// What each recently prepared payment pays, by its transaction id: handed to the wallet
+    /// when the payment is submitted (`mark_sent`), so its history row names the recipient and
+    /// memo once mined. A few at most: a payment the user did not confirm is simply replaced.
+    prepared_known: std::collections::VecDeque<([u8; 32], kaspa_shielded_core::walletdb::KnownDetails)>,
 }
 
 /// Blocks decoded and trial-decrypted per batch (walletd's page size).
@@ -442,7 +477,7 @@ impl Engine {
         let fs = b.frontier()?;
         let mut db = WalletDb::from_fvk(&fvk).ok_or("not a valid full viewing key")?;
         db.apply_frontier(&fs).ok_or("the boundary frontier does not build a tree")?;
-        Ok(Engine { db, low: h32_hex(&b.block)?, scanned: b.daa, birthday, hash_every_leaf: false, unsettled: Preview::default(), unsettled_nfs: Default::default(), mempool: Preview::default(), anchor: None })
+        Ok(Engine { db, low: h32_hex(&b.block)?, scanned: b.daa, birthday, hash_every_leaf: false, unsettled: Preview::default(), unsettled_nfs: Default::default(), mempool: Preview::default(), anchor: None, prepared_known: Default::default() })
     }
 
     pub fn restore_from(fvk_hex: &str, bytes: &[u8]) -> Result<Engine, String> {
@@ -457,7 +492,7 @@ impl Engine {
         let len = r.u64()? as usize;
         let body = r.take(len)?;
         let db = WalletDb::from_checkpoint_fvk(&fvk, body).ok_or("checkpoint does not restore for this key")?;
-        Ok(Engine { db, low, scanned, birthday, hash_every_leaf: false, unsettled: Preview::default(), unsettled_nfs: Default::default(), mempool: Preview::default(), anchor: None })
+        Ok(Engine { db, low, scanned, birthday, hash_every_leaf: false, unsettled: Preview::default(), unsettled_nfs: Default::default(), mempool: Preview::default(), anchor: None, prepared_known: Default::default() })
     }
 
     /// A wallet adopted from a wallet service's scan receipt (`GET /api/wallet/scan-receipt`)
@@ -482,7 +517,7 @@ impl Engine {
         if db.size() != fs.size || db.anchor() != node_anchor {
             return Err("this receipt's commitment tree does not match the chain at the block it resumes from".into());
         }
-        Ok(Engine { db, low: h32_hex(&b.block)?, scanned: meta.scanned_daa, birthday, hash_every_leaf: false, unsettled: Preview::default(), unsettled_nfs: Default::default(), mempool: Preview::default(), anchor: None })
+        Ok(Engine { db, low: h32_hex(&b.block)?, scanned: meta.scanned_daa, birthday, hash_every_leaf: false, unsettled: Preview::default(), unsettled_nfs: Default::default(), mempool: Preview::default(), anchor: None, prepared_known: Default::default() })
     }
 
     /// See [`Engine::hash_every_leaf`].
@@ -637,8 +672,7 @@ impl Engine {
     }
 
     /// This wallet's history in walletd's `/api/wallet/history` shape, newest first, so the app's
-    /// history view reads it unchanged. Recipient addresses and the per-address breakdown are not
-    /// rendered here yet (they need the address encoding), and stay null / empty.
+    /// history view reads it unchanged, recipients and per-address breakdown included.
     pub fn history(&self, limit: u32, offset: u32) -> String {
         use kaspa_shielded_core::walletdb::HistoryKind;
         const SOMPI_PER_ZKAS: f64 = 100_000_000.0;
@@ -661,9 +695,15 @@ impl Engine {
                     "feeSompi": h.fee,
                     "feeSompiExact": h.fee.to_string(),
                     "feeKnown": h.fee_known,
-                    "recipient": null,
+                    "recipient": h.recipient.map(|r| addr_string(&r)),
                     "memo": (!h.memo.is_empty()).then(|| String::from_utf8_lossy(&h.memo).into_owned()),
-                    "credits": [],
+                    "credits": h.credits.iter().map(|c| serde_json::json!({
+                        "recipient": addr_string(&c.recipient),
+                        "amountSompi": c.value,
+                        "amountSompiExact": c.value.to_string(),
+                        "amountZkas": c.value as f64 / SOMPI_PER_ZKAS,
+                        "memo": (!c.memo.is_empty()).then(|| String::from_utf8_lossy(&c.memo).into_owned()),
+                    })).collect::<Vec<_>>(),
                 })
             })
             .collect();
@@ -682,7 +722,14 @@ impl Engine {
             if b.actions.iter().any(|a| self.unsettled_nfs.contains(&a.nullifier)) {
                 continue;
             }
-            pv.add(self.db.preview_block(&[], &[&b]));
+            let p = self.db.preview_block(&[], &[&b]);
+            pv.add(p);
+            // The whole pending transaction is here, memo included: keep what it says to this
+            // wallet for the history row written at ingest (the browser never fetches full
+            // transactions). Every wallet reads the whole mempool, so this reveals nothing.
+            if p.incoming > 0 || p.outgoing > 0 {
+                self.db.learn_from_pending_bundle(&b, None);
+            }
         }
         self.mempool = pv;
         Ok(())
@@ -905,7 +952,23 @@ impl Engine {
             .map_err(|e| format!("building the payment failed: {e:?}"))?;
         // The transaction id the network will know it by (the gateway wraps the bundle in exactly
         // this shape): lets a browser that lost the submit's answer park its coins under it.
-        let txid = kaspa_shielded_wallet::tx::payment_tx(bundle.clone()).id().to_string();
+        let txid_hash = kaspa_shielded_wallet::tx::payment_tx(bundle.clone()).id();
+        let txid = txid_hash.to_string();
+        if !opts.consolidate {
+            if let Some(key) = kaspa_shielded_core::bundle::ShieldedBundle::from_bytes(&bundle).ok().and_then(|b| b.actions.first().map(|a| a.nullifier)) {
+                use kaspa_shielded_core::walletdb::{Credit, KnownDetails, SentDetails};
+                let payees: Vec<Credit> = payees
+                    .iter()
+                    .map(|(recipient, value, memo)| Credit { recipient: *recipient, value: *value, memo: kaspa_shielded_core::wallet::scan::trim_memo(memo) })
+                    .collect();
+                let id = txid_hash.as_bytes();
+                self.prepared_known.retain(|(t, _)| *t != id);
+                self.prepared_known.push_back((id, KnownDetails { key, txid: Some(id), sent: Some(SentDetails { fee, payees }), received: None, learned_daa: self.scanned }));
+                while self.prepared_known.len() > 8 {
+                    self.prepared_known.pop_front();
+                }
+            }
+        }
         // What leaves the wallet: the payees and the fee (a consolidation pays itself: only the fee).
         let outflow = if opts.consolidate { fee } else { paying + fee };
         Ok(serde_json::json!({ "bundle_hex": hex::encode(bundle), "positions": positions, "fee": fee, "outflow": outflow, "txid": txid, "merged": if opts.consolidate { take } else { 0 } }).to_string())
@@ -927,7 +990,61 @@ impl Engine {
             self.db.mark_spent(p, txid, self.scanned);
         }
         self.db.note_pending_outflow(txid, outflow);
+        // What this payment pays, as prepared: the history row names its recipient and memo.
+        if let Some(i) = self.prepared_known.iter().position(|(t, _)| *t == txid) {
+            if let Some((_, k)) = self.prepared_known.remove(i) {
+                self.db.note_known(kaspa_shielded_core::walletdb::KnownDetails { learned_daa: self.scanned, ..k });
+            }
+        }
         Ok(())
+    }
+
+    /// Known transaction details not yet applied, for the page to keep beside the checkpoint.
+    pub fn known_bytes(&self) -> Vec<u8> {
+        let k = self.db.known_details();
+        if k.is_empty() { Vec::new() } else { kaspa_shielded_core::walletdb::encode_known_details(&k) }
+    }
+
+    /// Restore what [`Engine::known_bytes`] returned (after `restore`).
+    pub fn load_known(&mut self, bytes: &[u8]) {
+        for k in kaspa_shielded_core::walletdb::decode_known_details(bytes) {
+            self.db.note_known(k);
+        }
+        // Mempool entries never mined age out after two days.
+        self.db.prune_known(172_800);
+    }
+
+    /// History rows still missing what only the full transaction holds (received memos, own
+    /// sends' recipient, memo and fee), as `[{"txid", "daa"}]`, oldest first: what the page
+    /// should fetch the detail chunks for.
+    pub fn details_wanted(&self) -> String {
+        let mut rows: Vec<([u8; 32], u64)> = self.db.unrecovered_receipts(0);
+        rows.extend(self.db.unrecovered_sends(0));
+        rows.sort_by_key(|r| r.1);
+        let v: Vec<serde_json::Value> = rows.iter().map(|(t, d)| serde_json::json!({ "txid": hex::encode(t), "daa": d })).collect();
+        serde_json::Value::Array(v).to_string()
+    }
+
+    /// Complete history rows from one published detail chunk (`det-*.zkd`, already checked by
+    /// the page against the signed details manifest: `segment_matches`). Returns how many rows
+    /// were filled. A chunk only ADDS details to rows this wallet's own scan found; see
+    /// `WalletDb::recover_received_from_bundle`.
+    pub fn apply_detail_chunk(&mut self, bytes: &[u8], segment: u64, chunk: u32) -> Result<u32, String> {
+        let genesis: [u8; 32] = kaspa_consensus_core::config::params::MAINNET_PARAMS.genesis.hash.as_bytes();
+        let txs = kaspa_shielded_core::details::decode_chunk(bytes, &genesis, segment, chunk)?;
+        let receipts: std::collections::HashSet<[u8; 32]> = self.db.unrecovered_receipts(0).into_iter().map(|r| r.0).collect();
+        let sends: std::collections::HashSet<[u8; 32]> = self.db.unrecovered_sends(0).into_iter().map(|r| r.0).collect();
+        let mut filled = 0u32;
+        for t in &txs {
+            if receipts.contains(&t.txid) {
+                self.db.recover_received_from_bundle(&t.txid, &t.bundle());
+                filled += 1;
+            } else if sends.contains(&t.txid) {
+                self.db.recover_sent_from_bundle(&t.txid, &t.bundle());
+                filled += 1;
+            }
+        }
+        Ok(filled)
     }
 
     pub fn status(&self) -> String {
@@ -1094,6 +1211,87 @@ mod send_tests {
         bundle
     }
 
+    /// "Run in this browser" never fetches full transactions, so before this a received memo
+    /// never appeared and a sent payment lost its recipient once mined. Now: the sender's row is
+    /// filled from what it prepared (a private send too), the receiver's from the mempool, and a
+    /// wallet that saw neither from the published detail chunk.
+    #[test]
+    fn browser_history_gets_memos_and_recipients_without_a_node() {
+        use kaspa_shielded_core::wallet::scan::CompactActionRecord;
+        use kaspa_shielded_core::walletdb::BlockMeta;
+        let sk = [26u8; 32];
+        let (mut payer, notes) = funded(sk);
+        let payee_seed = [27u8; 32];
+        let payee_addr = address_bytes_from_seed(payee_seed).unwrap();
+        let receiver = || {
+            let mut db = WalletDb::from_seed(payee_seed).unwrap();
+            db.ingest_block(&notes, &[]);
+            let mut out = CHECKPOINT_MAGIC.to_vec();
+            out.extend_from_slice(&[0u8; 32]);
+            out.extend_from_slice(&1000u64.to_le_bytes());
+            out.extend_from_slice(&0u64.to_le_bytes());
+            let body = db.to_checkpoint();
+            out.extend_from_slice(&(body.len() as u64).to_le_bytes());
+            out.extend_from_slice(&body);
+            Engine::restore_from(&hex::encode(db.fvk().to_bytes()), &out).unwrap()
+        };
+        let (mut live, mut late) = (receiver(), receiver());
+
+        let payees = serde_json::json!([{ "to": zkas(&payee_addr), "amount_sompi": "120000000", "memo": "rent march" }]).to_string();
+        let r: serde_json::Value = serde_json::from_str(&payer.prepare_payment(&hex::encode(sk), &payees, r#"{"recoverable":false}"#).unwrap()).unwrap();
+        let bundle = verified(&r);
+        let txid_hex = r["txid"].as_str().unwrap().to_string();
+        let txid: [u8; 32] = hex::decode(&txid_hex).unwrap().try_into().unwrap();
+        payer.mark_sent(&r["positions"].to_string(), &txid_hex, r["outflow"].as_u64().unwrap()).unwrap();
+        assert!(!payer.known_bytes().is_empty(), "kept until the payment is mined");
+
+        // The receiver that is open while the payment is pending reads it from the mempool.
+        live.set_mempool(&serde_json::json!([r["bundle_hex"]]).to_string()).unwrap();
+
+        let compact: Vec<CompactActionRecord> = bundle.actions.iter().map(CompactActionRecord::from_wire).collect();
+        let meta = BlockMeta { coinbase_txid: [0xb9; 32], txids: vec![txid], timestamp_ms: 5, daa_score: 1_100 };
+        for e in [&mut payer, &mut live, &mut late] {
+            e.db.ingest_block_compact_with_meta(&[], std::slice::from_ref(&compact), Some(&meta));
+        }
+        let row = |e: &Engine| -> serde_json::Value { serde_json::from_str::<serde_json::Value>(&e.history(1, 0)).unwrap()["rows"][0].clone() };
+
+        let sent = row(&payer);
+        assert_eq!(sent["kind"], "sent");
+        assert_eq!(sent["recipient"], zkas(&payee_addr), "a private send still names whom it paid");
+        assert_eq!(sent["memo"], "rent march");
+        assert_eq!(sent["amountSompi"], 120_000_000u64);
+        assert_eq!(sent["feeKnown"], true);
+        assert!(payer.known_bytes().is_empty());
+
+        assert_eq!(row(&live)["memo"], "rent march", "read while pending");
+        assert_eq!(row(&live)["credits"][0]["memo"], "rent march");
+
+        // The receiver that was away: the row waits for the detail chunk of its hour.
+        assert!(row(&late)["memo"].is_null());
+        let wanted: serde_json::Value = serde_json::from_str(&late.details_wanted()).unwrap();
+        assert_eq!(wanted[0]["txid"], txid_hex);
+        assert_eq!(wanted[0]["daa"], 1_100);
+        let genesis: [u8; 32] = kaspa_consensus_core::config::params::MAINNET_PARAMS.genesis.hash.as_bytes();
+        let (seg, chunk) = (0u64, kaspa_shielded_core::details::chunk_index(0, 1_100));
+        let file = kaspa_shielded_core::details::encode_chunk(&genesis, seg, chunk, &[kaspa_shielded_core::details::DetailTx::from_bundle(txid, 1_100, &bundle)]);
+        assert!(late.apply_detail_chunk(&file, seg, chunk + 1).is_err(), "a chunk under the wrong name is refused");
+        assert_eq!(late.apply_detail_chunk(&file, seg, chunk).unwrap(), 1);
+        assert_eq!(row(&late)["memo"], "rent march");
+        assert_eq!(late.details_wanted(), "[]", "nothing left to fetch");
+
+        // Known details survive the page's store.
+        let kept = {
+            let (mut e, _) = funded([28u8; 32]);
+            let r: serde_json::Value =
+                serde_json::from_str(&e.prepare_payment(&hex::encode([28u8; 32]), &payees, "{}").unwrap()).unwrap();
+            e.mark_sent(&r["positions"].to_string(), r["txid"].as_str().unwrap(), r["outflow"].as_u64().unwrap()).unwrap();
+            e.known_bytes()
+        };
+        let (mut back, _) = funded([28u8; 32]);
+        back.load_known(&kept);
+        assert_eq!(back.known_bytes(), kept);
+    }
+
     /// Consolidation in the browser: the settled coins merge into one coin of the wallet's own,
     /// only the fee leaves, and the merged amount is owed back as change until it lands.
     #[test]
@@ -1258,7 +1456,7 @@ mod wasm_prover_fixture {
         for b in 0..4u8 {
             db.ingest_block(&[(derive_coinbase_note_desc(mine, &[b, 3, 3]), 500_000_000)], &[]);
         }
-        let e = Engine { db, low: [1; 32], scanned: 1000, birthday: 0, hash_every_leaf: false, unsettled: Preview::default(), unsettled_nfs: Default::default(), mempool: Preview::default(), anchor: None };
+        let e = Engine { db, low: [1; 32], scanned: 1000, birthday: 0, hash_every_leaf: false, unsettled: Preview::default(), unsettled_nfs: Default::default(), mempool: Preview::default(), anchor: None, prepared_known: Default::default() };
         let fs = e.db.tip_frontier_state().unwrap();
         let boundary = Boundary { block: hex::encode([78u8; 32]), daa: 1000, size: fs.size, leaf: hex::encode(fs.leaf.unwrap()), ommers: fs.ommers.iter().map(hex::encode).collect() };
         std::fs::write(format!("{dir}/checkpoint.bin"), e.checkpoint()).unwrap();
