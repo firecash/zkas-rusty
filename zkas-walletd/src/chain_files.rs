@@ -35,6 +35,7 @@ use std::sync::{Arc, Mutex};
 
 /// Width of a segment in DAA units: 12 hours at 1 block per second.
 pub const SEGMENT_DAA: u64 = 43_200;
+const _: () = assert!(SEGMENT_DAA == kaspa_shielded_core::details::SEGMENT_DAA, "detail chunks are cut by the segment width");
 /// A segment ends at least this far below the tip when it is exported (2 hours), far past any
 /// reorg on this chain.
 pub const EXPORT_TIP_MARGIN_DAA: u64 = 7_200;
@@ -700,6 +701,15 @@ pub async fn export(node: &str, out_dir: &std::path::Path, max_new: usize) -> Re
         written += 1;
         k += 1;
     }
+    // The full transactions of every published segment, for memos and own-send details after
+    // the nodes have pruned the bodies (see `chain_details`). Best effort: a node that no longer
+    // holds a segment's bodies leaves that segment's details unpublished, and the segments
+    // themselves are unaffected.
+    match crate::chain_details::export_details(&client, out_dir, &manifest, &genesis, key.as_ref(), max_new).await {
+        Ok(0) => {}
+        Ok(n) => log::info!("chain details: {n} segment(s) published"),
+        Err(e) => log::warn!("chain details: {e}"),
+    }
     Ok(written)
 }
 
@@ -823,7 +833,29 @@ pub struct ChainFiles {
     /// phone its data plan and is the first thing a log should say.
     pub bytes_downloaded: AtomicU64,
     fetches: Mutex<HashMap<u64, u32>>,
+    /// The signed details manifest (see [`crate::chain_details`]), cached like `manifest`.
+    details: tokio::sync::Mutex<Option<(std::time::Instant, Arc<crate::chain_details::DetailsManifest>)>>,
+    details_failed: Mutex<Option<std::time::Instant>>,
+    /// The last few detail chunks read, by `(segment, chunk)`: a wallet completing several
+    /// rows of one hour reads that hour once.
+    detail_chunks: Mutex<VecDeque<HeldChunk>>,
 }
+
+/// One detail chunk held in memory: its `(segment, chunk)` and its transactions.
+type HeldChunk = ((u64, u32), Arc<Vec<crate::chain_details::DetailTx>>);
+
+/// What [`ChainFiles::detail_tx`] found for one transaction.
+pub enum DetailLookup {
+    /// The transaction's actions and value balance, rebuilt as a bundle for recovery only.
+    Found(Box<kaspa_shielded_core::bundle::ShieldedBundle>),
+    /// No published details cover this DAA score (yet): not this source's to answer.
+    NotCovered,
+    /// Covered, but the chunk could not be read or did not hold the transaction. Try later.
+    Failed,
+}
+
+/// Detail chunks held in memory at once (about 1-11 MB each).
+const DETAIL_CHUNKS_HELD: usize = 3;
 
 /// What `/api/status` reports about the chain files.
 #[derive(serde::Serialize, Clone, Debug)]
@@ -894,7 +926,128 @@ impl ChainFiles {
             segments_loaded: AtomicU64::new(0),
             bytes_downloaded: AtomicU64::new(0),
             fetches: Mutex::new(HashMap::new()),
+            details: tokio::sync::Mutex::new(None),
+            details_failed: Mutex::new(None),
+            detail_chunks: Mutex::new(VecDeque::new()),
         })
+    }
+
+    /// The details manifest, from the first mirror that serves a usable one (signed, when it
+    /// came over HTTP). `None` while no mirror publishes details: they are optional.
+    async fn details_manifest(&self) -> Option<Arc<crate::chain_details::DetailsManifest>> {
+        let mut m = self.details.lock().await;
+        if let Some((at, man)) = m.as_ref()
+            && at.elapsed() < MANIFEST_TTL
+        {
+            return Some(man.clone());
+        }
+        if self.details_failed.lock().unwrap().is_some_and(|at| at.elapsed() < MANIFEST_RETRY) {
+            return m.as_ref().map(|(_, man)| man.clone());
+        }
+        for base in &self.bases {
+            let got = async {
+                let b = self.get_from(base, crate::chain_details::DETAILS_MANIFEST_FILE, crate::chain_details::MAX_DETAILS_MANIFEST_BYTES).await?;
+                let man = serde_json::from_slice::<crate::chain_details::DetailsManifest>(&b).map_err(|e| e.to_string())?;
+                crate::chain_details::verify_details(&man, &self.genesis, is_http(base))?;
+                Ok::<_, String>(man)
+            }
+            .await;
+            match got {
+                Ok(man) => {
+                    let man = Arc::new(man);
+                    *m = Some((std::time::Instant::now(), man.clone()));
+                    *self.details_failed.lock().unwrap() = None;
+                    return Some(man);
+                }
+                Err(e) => log::debug!("chain details: manifest from {base} not used ({e})"),
+            }
+        }
+        *self.details_failed.lock().unwrap() = Some(std::time::Instant::now());
+        m.as_ref().map(|(_, man)| man.clone())
+    }
+
+    /// Whether published details cover transactions accepted at DAA `daa`.
+    pub async fn details_cover(&self, daa: u64) -> bool {
+        self.details_manifest().await.is_some_and(|m| m.covers(daa))
+    }
+
+    /// The full actions of transaction `txid`, accepted at DAA `daa`, from the published details.
+    /// Downloads the one-hour chunk holding it (pinned by the signed manifest); the mirror learns
+    /// only that hour.
+    pub async fn detail_tx(&self, txid: &[u8; 32], daa: u64) -> DetailLookup {
+        let Some(man) = self.details_manifest().await else { return DetailLookup::NotCovered };
+        if !man.covers(daa) {
+            return DetailLookup::NotCovered;
+        }
+        let Some(entry) = man.chunk_for(daa).cloned() else { return DetailLookup::NotCovered };
+        let key = (entry.segment, entry.chunk);
+        let cached = self.detail_chunks.lock().unwrap().iter().find(|(k, _)| *k == key).map(|(_, v)| v.clone());
+        let txs = match cached {
+            Some(t) => t,
+            None => {
+                let Some(file) = entry.file.as_deref() else { return DetailLookup::Failed };
+                let bytes = match self.fetch_detail_chunk(&entry, file).await {
+                    Ok(b) => b,
+                    Err(e) => {
+                        log::warn!("chain details: chunk {}/{} not read ({e})", entry.segment, entry.chunk);
+                        return DetailLookup::Failed;
+                    }
+                };
+                match crate::chain_details::decode_chunk(&bytes, &self.genesis.as_bytes(), entry.segment, entry.chunk) {
+                    Ok(t) => {
+                        let t = Arc::new(t);
+                        let mut held = self.detail_chunks.lock().unwrap();
+                        held.push_back((key, t.clone()));
+                        while held.len() > DETAIL_CHUNKS_HELD {
+                            held.pop_front();
+                        }
+                        t
+                    }
+                    Err(e) => {
+                        log::warn!("chain details: chunk {}/{} unreadable ({e})", entry.segment, entry.chunk);
+                        return DetailLookup::Failed;
+                    }
+                }
+            }
+        };
+        match txs.iter().find(|t| &t.txid == txid && t.daa == daa) {
+            Some(t) => DetailLookup::Found(Box::new(t.bundle())),
+            None => DetailLookup::Failed,
+        }
+    }
+
+    /// One detail chunk's bytes, matching the manifest's size and SHA-256: from the disk cache
+    /// when it holds them, else from the mirrors in order.
+    async fn fetch_detail_chunk(&self, entry: &crate::chain_details::ChunkEntry, file: &str) -> Result<Vec<u8>, String> {
+        let ok = |b: &[u8]| b.len() as u64 == entry.bytes && sha256_hex(b) == entry.sha256;
+        if let Some(dir) = self.cache_dir.as_ref()
+            && let Ok(b) = tokio::fs::read(dir.join(file)).await
+        {
+            if ok(&b) {
+                return Ok(b);
+            }
+            let _ = tokio::fs::remove_file(dir.join(file)).await;
+        }
+        let mut last = String::from("no mirrors configured");
+        for base in &self.bases {
+            match self.get_from(base, file, entry.bytes.min(crate::chain_details::MAX_CHUNK_BYTES)).await {
+                Ok(b) if ok(&b) => {
+                    if is_http(base) {
+                        self.bytes_downloaded.fetch_add(b.len() as u64, Ordering::Relaxed);
+                        if let Some(dir) = self.cache_dir.as_ref() {
+                            let tmp = dir.join(format!("{file}.{}.tmp", std::process::id()));
+                            if tokio::fs::create_dir_all(dir).await.is_ok() && tokio::fs::write(&tmp, &b).await.is_ok() {
+                                let _ = tokio::fs::rename(&tmp, dir.join(file)).await;
+                            }
+                        }
+                    }
+                    return Ok(b);
+                }
+                Ok(_) => last = format!("{base} served a chunk that does not match the manifest"),
+                Err(e) => last = e,
+            }
+        }
+        Err(last)
     }
 
     /// At most `max` bytes: a mirror is never trusted with the size of what it sends. The whole
@@ -1623,6 +1776,70 @@ mod tests {
         assert!(cf.fetch_segment(&entry).await.is_err(), "no mirror has the right bytes");
         std::fs::remove_dir_all(&dir).ok();
         assert_eq!(cf.stats().source, format!("{},{}", b.display(), a.display()));
+    }
+
+    /// A wallet completing a history row reads exactly its transaction from the published
+    /// details: found by txid and DAA within the hour's chunk, refused when the chunk does not
+    /// match the manifest, and "not covered" outside the published segments.
+    #[tokio::test]
+    async fn a_transaction_is_read_from_the_published_details() {
+        use crate::chain_details::{ChunkEntry, DETAILS_MANIFEST_FILE, DetailTx, DetailsManifest, chunk_index, chunk_range, encode_chunk};
+        use kaspa_shielded_core::bundle::{ActionWire, sizes};
+        let g = RpcHash::from_bytes([9; 32]);
+        let dir = std::env::temp_dir().join(format!("cf-details-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let seg = 3u64;
+        let daa = seg * SEGMENT_DAA + 2 * crate::chain_details::CHUNK_DAA + 17;
+        let c = chunk_index(seg, daa);
+        let act = |s: u8| ActionWire {
+            nullifier: [s; 32],
+            rk: [s; 32],
+            cmx: [s; 32],
+            cv_net: [s; 32],
+            ephemeral_key: [s; 32],
+            enc_ciphertext: [s; sizes::ENC_CIPHERTEXT],
+            out_ciphertext: [s; sizes::OUT_CIPHERTEXT],
+            spend_auth_sig: [0; sizes::SIG],
+        };
+        let txs = vec![
+            DetailTx { txid: [0xaa; 32], daa, value_balance: 1_000, actions: vec![act(1), act(2)] },
+            DetailTx { txid: [0xbb; 32], daa: daa + 5, value_balance: 0, actions: vec![act(3)] },
+        ];
+        let bytes = encode_chunk(&g.as_bytes(), seg, c, &txs);
+        let name = "det-test.zkd".to_string();
+        std::fs::write(dir.join(&name), &bytes).unwrap();
+        let mut m = DetailsManifest::new(&g.to_string());
+        m.segments = vec![seg];
+        m.chunks = (0..12u32)
+            .map(|k| {
+                let (from_daa, to_daa) = chunk_range(seg, k);
+                if k == c {
+                    ChunkEntry { segment: seg, chunk: k, from_daa, to_daa, file: Some(name.clone()), sha256: sha256_hex(&bytes), bytes: bytes.len() as u64, txs: 2 }
+                } else {
+                    ChunkEntry { segment: seg, chunk: k, from_daa, to_daa, file: None, sha256: String::new(), bytes: 0, txs: 0 }
+                }
+            })
+            .collect();
+        std::fs::write(dir.join(DETAILS_MANIFEST_FILE), serde_json::to_vec(&m).unwrap()).unwrap();
+
+        let cf = ChainFiles::new(&dir.display().to_string(), g);
+        assert!(cf.details_cover(daa).await);
+        match cf.detail_tx(&[0xaa; 32], daa).await {
+            DetailLookup::Found(b) => {
+                assert_eq!((b.actions.len(), b.value_balance), (2, 1_000));
+                assert_eq!(b.actions[1].nullifier, [2; 32]);
+            }
+            _ => panic!("the transaction is in its chunk"),
+        }
+        assert!(matches!(cf.detail_tx(&[0xcc; 32], daa).await, DetailLookup::Failed), "covered, but no such transaction");
+        assert!(matches!(cf.detail_tx(&[0xaa; 32], daa + 1).await, DetailLookup::Failed), "the DAA must match too");
+        assert!(matches!(cf.detail_tx(&[0xaa; 32], (seg + 1) * SEGMENT_DAA + 10).await, DetailLookup::NotCovered), "segment not published");
+
+        // A chunk that does not match the manifest is refused (fresh client: nothing cached).
+        std::fs::write(dir.join(&name), b"tampered").unwrap();
+        let cf2 = ChainFiles::new(&dir.display().to_string(), g);
+        assert!(matches!(cf2.detail_tx(&[0xaa; 32], daa).await, DetailLookup::Failed));
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     /// A refused manifest is not re-requested on every page: one attempt, then quiet until
