@@ -613,12 +613,25 @@ impl Node {
     /// sink's blue score as of the page the block came in.
     pub async fn walk(&self, start: RpcHash, mut visit: impl FnMut(&RpcShieldedChainBlock, u64) -> bool) -> Result<bool, String> {
         let mut low = start;
+        // Whether the last page came back short: the walk had then reached the tip.
+        let mut at_tip = false;
         loop {
             let page = deadline(&format!("get_shielded_blocks from {low}"), self.client.get_shielded_blocks(low, PAGE)).await?;
             if page.reorged {
+                // A walk ends with one more request, from the last block it saw: at the tip, where
+                // at 1 block a second that block has often just left the selected chain. That is
+                // the tip moving, not the scanned history changing, so the walk ends there (the
+                // same as reaching the tip a moment earlier; callers re-read from below the tip on
+                // their next pass). Failing here threw every pass away: a service walking three
+                // times per pass (rolls, polls, texts) listed no announced poll for hours.
+                // A reorganization deeper in the chain still fails the walk.
+                if at_tip {
+                    return Ok(false);
+                }
                 return Err("the chain reorganized during the scan; run again".into());
             }
             let Some(last) = page.blocks.last() else { return Ok(false) };
+            at_tip = (page.blocks.len() as u64) < PAGE;
             low = last.hash;
             for b in &page.blocks {
                 if !visit(b, page.sink_blue_score) {
