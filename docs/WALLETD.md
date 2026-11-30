@@ -1109,6 +1109,16 @@ ever skipped, however long you were away, and nothing is returned twice. Events:
   rules as history apply. Key your ledger entry on `(txid, i)`.
 - `memo`: the memos of a credited transaction once the full transaction was read (`memoKnown`
   was false on the credit).
+
+  Where a memo comes from, in order: the mempool preview (the daemon reads every pending
+  transaction in full, so a payment seen while pending carries its memo on the credit itself,
+  `memoKnown: true`); the published detail files beside the chain files (`details-v1.json` and
+  hourly `det-*.zkd` chunks, signed like the segment manifest); and the node, which a pruned
+  node can answer only for about 30 hours after the payment. **Run deposits that rely on memos
+  against an archival node, or with `--chain-files` pointing at files that include the detail
+  chunks**: otherwise a payment mined while the daemon was down for more than a day never gets
+  its `memo` event. A transaction neither can produce is remembered in `<token>.nodetail` and
+  not asked for again.
 - `rebuild`: this wallet's scan restarted from its birthday (`scannedDaa` is where it had
   reached). Every credit is written again as the rescan finds it (same `(txid, i)`, so your
   ledger ignores the repeat); a credit that does not reappear by the time the wallet is synced

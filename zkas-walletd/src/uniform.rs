@@ -432,6 +432,15 @@ async fn release_one(r: &Release, id: &str, mut job: Job) -> Result<Released, St
             unreserve(&mut e, &job.positions);
             e.db.note_pending_outflow(accepted.as_bytes(), pay.saturating_add(UNIFORM_FEE_V1));
             e.forget_stale_outflow_previews();
+            // The wallet's own record of this send, for its history (see `known_send`).
+            if let Some(key) = kaspa_shielded_core::bundle::ShieldedBundle::from_bytes(&tx.payload).ok().and_then(|b| b.actions.first().map(|a| a.nullifier)) {
+                let payees: Vec<kaspa_shielded_core::walletdb::Credit> = job
+                    .payees
+                    .iter()
+                    .map(|p| kaspa_shielded_core::walletdb::Credit { recipient: p.0, value: p.1, memo: kaspa_shielded_core::wallet::scan::trim_memo(&p.2) })
+                    .collect();
+                e.db.note_known(kaspa_shielded_core::walletdb::KnownDetails { learned_daa: now_daa, ..crate::known_send(key, accepted.as_bytes(), UNIFORM_FEE_V1, &payees) });
+            }
             // Saved promptly: a restart must not forget the parked coins.
             e.force_checkpoint = true;
             if presumed {

@@ -138,6 +138,232 @@ pub struct Credit {
     pub memo: Vec<u8>,
 }
 
+/// A send of this wallet as its builder knew it, or as its outgoing viewing key reads it: the
+/// fee and one credit per payee (the wallet's own change is never a payee).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SentDetails {
+    pub fee: u64,
+    pub payees: Vec<Credit>,
+}
+
+/// What a wallet learned about one of its transactions apart from the compact records that
+/// later carry it. Those records hold no memo, recipient or fee, and the full transaction is
+/// only on a node for about 30 hours, so details are taken where they are already in hand:
+///
+/// * the wallet's own send, at the moment it is built and submitted (recipient, amount, memo,
+///   fee), which also covers sends made without the outgoing-key copy ("private sends");
+/// * a pending transaction in the mempool preview, which reads every pending transaction in
+///   full (the same bytes for every wallet, so nothing is revealed by reading them).
+///
+/// Applied to the history row when ingest writes it (see [`WalletDb::note_known`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KnownDetails {
+    /// The transaction's first action nullifier. Unique per transaction, and repeated in its
+    /// compact records, so ingest recognises the transaction without its id.
+    pub key: [u8; 32],
+    /// The transaction id, when the learner had it.
+    pub txid: Option<[u8; 32]>,
+    /// A send of this wallet.
+    pub sent: Option<SentDetails>,
+    /// A payment to this wallet: every note it pays to the external scope, with memos.
+    pub received: Option<Vec<Credit>>,
+    /// The wallet's DAA clock when learned, so entries for transactions never mined age out
+    /// ([`WalletDb::prune_known`]).
+    pub learned_daa: u64,
+}
+
+/// Most [`KnownDetails`] a wallet holds at once. Each is a pending or just-sent transaction;
+/// entries are dropped once applied, so this bounds only a flood of unmined ones.
+pub const KNOWN_DETAILS_CAP: usize = 4096;
+
+const KNOWN_MAGIC: &[u8; 6] = b"ZKKD01";
+
+fn put_credit(w: &mut Vec<u8>, c: &Credit) {
+    w.extend_from_slice(&c.recipient);
+    w.extend_from_slice(&c.value.to_le_bytes());
+    let m = &c.memo[..c.memo.len().min(512)];
+    w.extend_from_slice(&(m.len() as u16).to_le_bytes());
+    w.extend_from_slice(m);
+}
+
+fn put_credits(w: &mut Vec<u8>, cs: &[Credit]) {
+    let n = cs.len().min(u16::MAX as usize);
+    w.extend_from_slice(&(n as u16).to_le_bytes());
+    for c in &cs[..n] {
+        put_credit(w, c);
+    }
+}
+
+/// Serialise known details for the file a daemon (or a browser store) keeps beside the
+/// checkpoint. The checkpoint's own sections are fixed per version, and changing them would
+/// make every older engine refuse the file.
+pub fn encode_known_details(items: &[KnownDetails]) -> Vec<u8> {
+    let mut w = Vec::with_capacity(16 + items.len() * 160);
+    w.extend_from_slice(KNOWN_MAGIC);
+    w.extend_from_slice(&(items.len() as u32).to_le_bytes());
+    for k in items {
+        w.extend_from_slice(&k.key);
+        match k.txid {
+            Some(t) => {
+                w.push(1);
+                w.extend_from_slice(&t);
+            }
+            None => w.push(0),
+        }
+        w.extend_from_slice(&k.learned_daa.to_le_bytes());
+        match &k.sent {
+            Some(s) => {
+                w.push(1);
+                w.extend_from_slice(&s.fee.to_le_bytes());
+                put_credits(&mut w, &s.payees);
+            }
+            None => w.push(0),
+        }
+        match &k.received {
+            Some(r) => {
+                w.push(1);
+                put_credits(&mut w, r);
+            }
+            None => w.push(0),
+        }
+    }
+    w
+}
+
+/// The inverse of [`encode_known_details`]. Anything malformed yields what was read before it
+/// (best effort: losing these only means a fetch later, never a wrong row).
+pub fn decode_known_details(b: &[u8]) -> Vec<KnownDetails> {
+    struct R<'a> {
+        b: &'a [u8],
+        at: usize,
+    }
+    impl<'a> R<'a> {
+        fn take(&mut self, n: usize) -> Option<&'a [u8]> {
+            let end = self.at.checked_add(n).filter(|e| *e <= self.b.len())?;
+            let s = &self.b[self.at..end];
+            self.at = end;
+            Some(s)
+        }
+        fn u8(&mut self) -> Option<u8> {
+            self.take(1).map(|s| s[0])
+        }
+        fn u16(&mut self) -> Option<u16> {
+            self.take(2).map(|s| u16::from_le_bytes(s.try_into().unwrap()))
+        }
+        fn u32(&mut self) -> Option<u32> {
+            self.take(4).map(|s| u32::from_le_bytes(s.try_into().unwrap()))
+        }
+        fn u64(&mut self) -> Option<u64> {
+            self.take(8).map(|s| u64::from_le_bytes(s.try_into().unwrap()))
+        }
+        fn h32(&mut self) -> Option<[u8; 32]> {
+            self.take(32).map(|s| s.try_into().unwrap())
+        }
+        fn credits(&mut self) -> Option<Vec<Credit>> {
+            let n = self.u16()? as usize;
+            let mut out = Vec::with_capacity(n.min(64));
+            for _ in 0..n {
+                let recipient: [u8; 43] = self.take(43)?.try_into().unwrap();
+                let value = self.u64()?;
+                let len = self.u16()? as usize;
+                if len > 512 {
+                    return None;
+                }
+                out.push(Credit { recipient, value, memo: self.take(len)?.to_vec() });
+            }
+            Some(out)
+        }
+    }
+    let mut r = R { b, at: 0 };
+    let mut out = Vec::new();
+    if r.take(KNOWN_MAGIC.len()) != Some(&KNOWN_MAGIC[..]) {
+        return out;
+    }
+    let Some(n) = r.u32() else { return out };
+    for _ in 0..n.min(KNOWN_DETAILS_CAP as u32) {
+        let one = (|| {
+            let key = r.h32()?;
+            let txid = match r.u8()? {
+                0 => None,
+                1 => Some(r.h32()?),
+                _ => return None,
+            };
+            let learned_daa = r.u64()?;
+            let sent = match r.u8()? {
+                0 => None,
+                1 => {
+                    let fee = r.u64()?;
+                    Some(SentDetails { fee, payees: r.credits()? })
+                }
+                _ => return None,
+            };
+            let received = match r.u8()? {
+                0 => None,
+                1 => Some(r.credits()?),
+                _ => return None,
+            };
+            Some(KnownDetails { key, txid, sent, received, learned_daa })
+        })();
+        match one {
+            Some(k) => out.push(k),
+            None => break,
+        }
+    }
+    out
+}
+
+/// Fill a Sent row from what the sender knew. Applies only to a row still lacking its
+/// recipient, and only when the details account for exactly what the chain shows the wallet
+/// lost (payees plus fee equal the net outflow), so a stale or mismatched record changes
+/// nothing. Returns whether the row was filled.
+fn fill_sent_row(h: &mut HistoryEntry, d: &SentDetails) -> bool {
+    if h.kind != HistoryKind::Sent || h.recipient.is_some() || d.payees.is_empty() {
+        return false;
+    }
+    let paid: u64 = d.payees.iter().map(|c| c.value).fold(0u64, u64::saturating_add);
+    let net_out = if h.amount_is_net_outflow { h.amount } else { h.amount.saturating_add(h.fee) };
+    if paid.saturating_add(d.fee) != net_out {
+        return false;
+    }
+    h.amount = paid;
+    h.fee = d.fee;
+    h.fee_known = true;
+    h.amount_is_net_outflow = false;
+    h.recipient = d.payees.first().map(|c| c.recipient);
+    h.memo = d.payees.first().map(|c| c.memo.clone()).unwrap_or_default();
+    h.credits = d.payees.clone();
+    true
+}
+
+/// Fill a Received row's memos from the full list of notes the transaction paid this wallet.
+/// The list may only ADD memos: it is used only if it holds exactly the notes the row already
+/// records (same recipients, same values), and the row's own order is kept, because
+/// integrators key credits on `(txid, index)`. Marks the row read when it matches. Returns
+/// whether it matched.
+fn fill_received_row(h: &mut HistoryEntry, full: Vec<Credit>) -> bool {
+    if h.kind != HistoryKind::Received {
+        return false;
+    }
+    let shape = |c: &[Credit]| {
+        let mut v: Vec<([u8; 43], u64)> = c.iter().map(|c| (c.recipient, c.value)).collect();
+        v.sort_unstable();
+        v
+    };
+    if full.is_empty() || shape(&full) != shape(&h.credits) {
+        return false;
+    }
+    let mut pool = full;
+    let mut merged = Vec::with_capacity(h.credits.len());
+    for c in &h.credits {
+        let Some(i) = pool.iter().position(|f| f.recipient == c.recipient && f.value == c.value) else { return false };
+        merged.push(pool.swap_remove(i));
+    }
+    h.fee_known = true;
+    h.memo = merged.iter().find(|c| !c.memo.is_empty()).map(|c| c.memo.clone()).unwrap_or_default();
+    h.credits = merged;
+    true
+}
+
 /// What a [`scan receipt`](WalletDb::to_scan_receipt) carries besides the wallet itself.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ScanReceiptMeta {
@@ -827,6 +1053,10 @@ pub struct WalletDb {
     /// holder must explicitly accept that before anything is written. Turning it
     /// off purges what was recorded ([`Self::set_history_enabled`]).
     history_enabled: bool,
+    /// Transaction details learned before the compact records carrying them are ingested
+    /// (see [`KnownDetails`]), keyed by the transaction's first nullifier. Not part of the
+    /// checkpoint: the daemon persists [`Self::known_details`] beside it.
+    known: HashMap<[u8; 32], KnownDetails>,
     /// Decryption results for the page currently being ingested, keyed by the action's
     /// nullifier (unique per action).
     ///
@@ -1326,6 +1556,7 @@ impl WalletDb {
             ovk,
             history: Vec::new(),
             history_enabled: true,
+            known: HashMap::new(),
             agree_scalar,
             predecrypted: None,
             leaves_only: false,
@@ -1807,7 +2038,7 @@ impl WalletDb {
             }
             if let Some(m) = meta {
                 if let Some(txid) = m.txids.get(bi).copied() {
-                    self.record_history_compact(spent, &received, txid, m);
+                    self.record_history_compact(spent, &received, txid, m, records.first().map(|r| r.nullifier));
                 }
             }
         }
@@ -1818,13 +2049,13 @@ impl WalletDb {
     /// exact fee are not reconstructable. Still record the spend: our nullifiers and
     /// decryptable change give its exact net outflow, which is vital for historical
     /// watch-only reconciliation after a rescan.
-    fn record_history_compact(&mut self, spent: u64, received: &[ReceivedNote], txid: [u8; 32], meta: &BlockMeta) {
+    fn record_history_compact(&mut self, spent: u64, received: &[ReceivedNote], txid: [u8; 32], meta: &BlockMeta, key: Option<[u8; 32]>) {
         if !self.history_enabled {
             return;
         }
         let received_value: u64 = received.iter().map(|r| r.value()).sum();
         if spent > 0 {
-            self.push_history(HistoryEntry {
+            let mut entry = HistoryEntry {
                 kind: HistoryKind::Sent,
                 txid,
                 daa_score: meta.daa_score,
@@ -1836,15 +2067,17 @@ impl WalletDb {
                 recipient: None,
                 memo: Vec::new(),
                 // Compact records carry no out_ciphertext, so there is nothing to
-                // attribute the outflow to.
+                // attribute the outflow to — unless the wallet knew it already.
                 credits: Vec::new(),
-            });
+            };
+            self.apply_known_on_ingest(&mut entry, key);
+            self.push_history(entry);
             return;
         }
         if received_value == 0 {
             return; // not our transaction
         }
-        let entry = HistoryEntry {
+        let mut entry = HistoryEntry {
             kind: HistoryKind::Received,
             txid,
             daa_score: meta.daa_score,
@@ -1854,13 +2087,131 @@ impl WalletDb {
             amount_is_net_outflow: false,
             // On a Received row (which pays no fee) this means "the full transaction has been
             // read": compact records carry no memo, so the row waits for
-            // `recover_received_from_bundle` (see `unrecovered_receipts`).
+            // `recover_received_from_bundle` (see `unrecovered_receipts`) — unless the mempool
+            // preview already read it.
             fee_known: false,
             recipient: received.first().map(|note| note.note.recipient().to_raw_address_bytes()),
             memo: Vec::new(),
             credits: credits_from_received(received),
         };
+        self.apply_known_on_ingest(&mut entry, key);
         self.push_history(entry);
+    }
+
+    /// Complete a row being written at ingest from what the wallet learned earlier (its own
+    /// send as built, or the mempool preview). The entry is dropped once it has been used.
+    fn apply_known_on_ingest(&mut self, entry: &mut HistoryEntry, key: Option<[u8; 32]>) {
+        let Some(key) = key else { return };
+        let Some(k) = self.known.get(&key) else { return };
+        let used = match entry.kind {
+            HistoryKind::Sent => k.sent.as_ref().is_some_and(|d| fill_sent_row(entry, d)),
+            HistoryKind::Received => k.received.clone().is_some_and(|full| fill_received_row(entry, full)),
+            HistoryKind::Coinbase => false,
+        };
+        if used {
+            self.known.remove(&key);
+        }
+    }
+
+    /// Remember details of one of this wallet's transactions until its history row is written,
+    /// or fill the row now if it already exists (found by `txid`). Merges with what is already
+    /// known about the same transaction.
+    pub fn note_known(&mut self, k: KnownDetails) {
+        if let Some(txid) = k.txid
+            && let Some(h) = self.history.iter_mut().rev().find(|h| h.txid == txid && h.kind != HistoryKind::Coinbase)
+        {
+            let used = match h.kind {
+                HistoryKind::Sent => k.sent.as_ref().is_some_and(|d| fill_sent_row(h, d)),
+                HistoryKind::Received => !h.fee_known && k.received.clone().is_some_and(|full| fill_received_row(h, full)),
+                HistoryKind::Coinbase => false,
+            };
+            if used {
+                self.known.remove(&k.key);
+            }
+            // The row exists: filled now, or already complete, or these details do not
+            // match it. Either way nothing is left for a later ingest to use them on.
+            return;
+        }
+        if let Some(cur) = self.known.get_mut(&k.key) {
+            cur.txid = cur.txid.or(k.txid);
+            if cur.sent.is_none() {
+                cur.sent = k.sent;
+            }
+            if cur.received.is_none() {
+                cur.received = k.received;
+            }
+            return;
+        }
+        if self.known.len() >= KNOWN_DETAILS_CAP
+            && let Some(oldest) = self.known.values().min_by_key(|v| v.learned_daa).map(|v| v.key)
+        {
+            self.known.remove(&oldest);
+        }
+        self.known.insert(k.key, k);
+    }
+
+    /// Learn the details of a pending transaction from its full bundle, as the mempool preview
+    /// holds it: the memos of what it pays this wallet (incoming viewing key), or, when it spends
+    /// this wallet's notes, its payees and memos (outgoing viewing key; nothing when the sender
+    /// left that copy out). Reading the mempool reveals nothing, since every wallet reads all of
+    /// it. Returns whether anything was learned.
+    pub fn learn_from_pending_bundle(&mut self, bundle: &ShieldedBundle, txid: Option<[u8; 32]>) -> bool {
+        if self.leaves_only || !self.history_enabled {
+            return false;
+        }
+        let Some(key) = bundle.actions.first().map(|a| a.nullifier) else { return false };
+        if self.known.contains_key(&key) {
+            return false;
+        }
+        let spends_ours = self.owns_any_nullifier(bundle.actions.iter().map(|a| &a.nullifier));
+        let k = if spends_ours {
+            let payees = self.ovk_payees(bundle);
+            if payees.is_empty() {
+                return false;
+            }
+            KnownDetails { key, txid, sent: Some(SentDetails { fee: bundle.value_balance.max(0) as u64, payees }), received: None, learned_daa: self.last_daa }
+        } else {
+            let full = credits_from_received(&scan_bundle_prepared(&self.prepared_ivk, bundle));
+            if full.is_empty() {
+                return false;
+            }
+            KnownDetails { key, txid, sent: None, received: Some(full), learned_daa: self.last_daa }
+        };
+        self.note_known(k);
+        true
+    }
+
+    /// Everything known and not yet applied, for persisting beside the checkpoint.
+    pub fn known_details(&self) -> Vec<KnownDetails> {
+        let mut v: Vec<KnownDetails> = self.known.values().cloned().collect();
+        v.sort_by_key(|k| (k.learned_daa, k.key));
+        v
+    }
+
+    /// Drop known details learned more than `keep_daa` below the wallet's clock: a transaction
+    /// that sat that long without its row appearing was never mined.
+    pub fn prune_known(&mut self, keep_daa: u64) {
+        let floor = self.last_daa.saturating_sub(keep_daa);
+        self.known.retain(|_, k| k.learned_daa >= floor);
+    }
+
+    /// The payees of one of this wallet's sends that its outgoing viewing key can read:
+    /// recipient, value and memo of every output except the wallet's own change.
+    fn ovk_payees(&self, bundle: &ShieldedBundle) -> Vec<Credit> {
+        let mut out = Vec::new();
+        for a in &bundle.actions {
+            let Some(action) = reconstruct_action(a) else { continue };
+            let domain = OrchardDomain::for_action(&action);
+            let Some((note, addr, m)) = try_output_recovery_with_ovk(&domain, &self.ovk, &action, action.cv_net(), &a.out_ciphertext) else {
+                continue;
+            };
+            let addr_bytes = addr.to_raw_address_bytes();
+            if self.is_own_change_address(&addr_bytes) {
+                continue;
+            }
+            out.push(Credit { recipient: addr_bytes, value: note.value().inner(), memo: trim_memo(&m) });
+        }
+        out
     }
 
     /// Record that `notes` or `pending_spends` now holds a note with this nullifier.
@@ -2026,6 +2377,16 @@ impl WalletDb {
                 credits: credits_from_received(received),
             }
         };
+        let mut entry = entry;
+        let key = bundle.actions.first().map(|a| a.nullifier);
+        if entry.kind == HistoryKind::Sent && entry.recipient.is_none() {
+            // Sent without the outgoing-key copy: only the wallet's own record of the send
+            // can name the recipient.
+            self.apply_known_on_ingest(&mut entry, key);
+        } else if let Some(key) = key {
+            // The full bundle said everything; a record learned earlier is spent.
+            self.known.remove(&key);
+        }
         self.push_history(entry);
     }
 
@@ -2058,28 +2419,12 @@ impl WalletDb {
         let Some(h) = self.history.iter_mut().rev().find(|h| h.kind == HistoryKind::Received && &h.txid == txid) else {
             return false;
         };
+        // Marked read either way: a mismatched bundle is no reason to fetch it again.
         h.fee_known = true;
-        let shape = |c: &[Credit]| {
-            let mut v: Vec<([u8; 43], u64)> = c.iter().map(|c| (c.recipient, c.value)).collect();
-            v.sort_unstable();
-            v
-        };
-        if full.is_empty() || shape(&full) != shape(&h.credits) {
-            return false;
-        }
-        // Keep the row's own order: each existing entry takes its memo from the matching full
-        // one. Integrators key credits on `(txid, index)`; reordering them here would move a
-        // customer's deposit to another index after it was credited.
-        let mut pool = full;
-        let mut merged = Vec::with_capacity(h.credits.len());
-        for c in &h.credits {
-            let Some(i) = pool.iter().position(|f| f.recipient == c.recipient && f.value == c.value) else { return false };
-            merged.push(pool.swap_remove(i));
-        }
-        let recovered = merged.iter().any(|c| !c.memo.is_empty());
-        h.memo = merged.iter().find(|c| !c.memo.is_empty()).map(|c| c.memo.clone()).unwrap_or_default();
-        h.credits = merged;
-        recovered
+        // `fill_received_row` keeps the row's own order: each existing entry takes its memo from
+        // the matching full one. Integrators key credits on `(txid, index)`; reordering them here
+        // would move a customer's deposit to another index after it was credited.
+        fill_received_row(h, full) && h.credits.iter().any(|c| !c.memo.is_empty())
     }
 
     /// Sent rows still missing what only the full transaction can tell: recipient, paid
@@ -2108,45 +2453,25 @@ impl WalletDb {
             return false;
         };
         let fee = bundle.value_balance.max(0) as u64;
-        let mut recipient = None;
-        let mut memo = Vec::new();
-        let mut recovered_paid = 0u64;
-        let mut credits = Vec::new();
-        for a in &bundle.actions {
-            let Some(action) = reconstruct_action(a) else { continue };
-            let domain = OrchardDomain::for_action(&action);
-            let Some((note, addr, m)) =
-                try_output_recovery_with_ovk(&domain, &self.ovk, &action, action.cv_net(), &a.out_ciphertext)
-            else {
-                continue;
-            };
-            let addr_bytes = addr.to_raw_address_bytes();
-            if self.is_own_change_address(&addr_bytes) {
-                continue; // our own change
-            }
-            let m = trim_memo(&m);
-            recovered_paid = recovered_paid.saturating_add(note.value().inner());
-            if recipient.is_none() {
-                recipient = Some(addr_bytes);
-                memo = m.clone();
-            }
-            credits.push(Credit { recipient: addr_bytes, value: note.value().inner(), memo: m });
-        }
+        let payees = self.ovk_payees(bundle);
         let h = &mut self.history[pos];
         let net_out = if h.amount_is_net_outflow { h.amount } else { h.amount.saturating_add(h.fee) };
+        if !payees.is_empty() {
+            let recovered_paid = payees.iter().map(|c| c.value).fold(0u64, u64::saturating_add);
+            h.amount = recovered_paid;
+            h.recipient = payees.first().map(|c| c.recipient);
+            h.memo = payees.first().map(|c| c.memo.clone()).unwrap_or_default();
+            h.credits = payees;
+            h.fee = fee;
+            h.fee_known = true;
+            h.amount_is_net_outflow = false;
+            return true;
+        }
         h.fee = fee;
         h.fee_known = true;
         h.amount_is_net_outflow = false;
-        if recipient.is_some() {
-            h.amount = recovered_paid;
-            h.recipient = recipient;
-            h.memo = memo;
-            h.credits = credits;
-            true
-        } else {
-            h.amount = net_out.saturating_sub(fee);
-            false
-        }
+        h.amount = net_out.saturating_sub(fee);
+        false
     }
 
     fn push_history(&mut self, entry: HistoryEntry) {
@@ -9053,6 +9378,156 @@ mod circuit_tests {
         let b2 = WalletDb::from_checkpoint(exchange, &b.to_checkpoint()).expect("restores");
         assert_eq!(b2.history().last().unwrap().memo, b"deposit 4711".to_vec());
         assert!(b2.unrecovered_receipts(0).is_empty());
+    }
+
+    /// Memos and send details must reach history without anyone fetching the full transaction
+    /// later: from the sender's own record of the send, and from the mempool preview, which reads
+    /// every pending transaction in full. Covers a send made WITHOUT the outgoing-key copy, which
+    /// no later fetch can ever recover.
+    #[test]
+    fn known_details_complete_compact_rows_without_a_fetch() {
+        let payer = [61u8; 32];
+        let payee = [62u8; 32];
+        let net = [0x5au8; 32];
+        let ctx = b"zkas-walletdb-known-details";
+        let payee_addr = address_bytes_from_seed(payee).unwrap();
+        let mint = |seed: [u8; 32], tag: &[u8]| cb(address_bytes_from_seed(seed).unwrap(), tag, 8_000);
+        let meta1 = BlockMeta { coinbase_txid: [0xa1; 32], txids: vec![], timestamp_ms: 1_000, daa_score: 10 };
+        let mut a = WalletDb::from_seed(payer).unwrap();
+        let mut a_other_device = WalletDb::from_seed(payer).unwrap();
+        let mut b = WalletDb::from_seed(payee).unwrap();
+        for w in [&mut a, &mut a_other_device, &mut b] {
+            w.ingest_block_with_meta(&[mint(payer, b"kd||0")], &[], Some(&meta1));
+        }
+
+        let mut memo = [0u8; 512];
+        memo[..10].copy_from_slice(b"invoice 42");
+        let inputs = vec![(a.notes()[0].note, a.witness_path(a.notes()[0].position).unwrap())];
+        // A private send: built WITHOUT the outgoing-key copy.
+        let payload = crate::wallet::build::build_wallet_payment(payer, inputs, payee_addr, 5_000, 1_000, &net, ctx, false, memo).expect("builds");
+        let wire = ShieldedBundle::from_bytes(&payload).unwrap();
+        let key = wire.actions[0].nullifier;
+        let txid = [0xc7; 32];
+        let compact: Vec<CompactActionRecord> = wire.actions.iter().map(CompactActionRecord::from_wire).collect();
+        let meta2 = BlockMeta { coinbase_txid: [0xb2; 32], txids: vec![txid], timestamp_ms: 2_000, daa_score: 20 };
+
+        // Sender: what it built, recorded at submit (walletd does this right after the node
+        // accepts the payment).
+        a.mark_spent(a.notes()[0].position, txid, 15);
+        a.note_known(KnownDetails {
+            key,
+            txid: Some(txid),
+            sent: Some(SentDetails { fee: 1_000, payees: vec![Credit { recipient: payee_addr, value: 5_000, memo: b"invoice 42".to_vec() }] }),
+            received: None,
+            learned_daa: 15,
+        });
+        assert_eq!(a.known_details().len(), 1, "held until the row is written");
+        a.ingest_block_compact_with_meta(&[], &[compact.clone()], Some(&meta2));
+        let sent = a.history().last().unwrap();
+        assert_eq!(sent.kind, HistoryKind::Sent);
+        assert_eq!((sent.amount, sent.fee, sent.fee_known, sent.amount_is_net_outflow), (5_000, 1_000, true, false));
+        assert_eq!(sent.recipient, Some(payee_addr), "the private send names its recipient on the sending device");
+        assert_eq!(sent.memo, b"invoice 42".to_vec());
+        assert!(a.unrecovered_sends(0).is_empty(), "nothing left to fetch");
+        assert!(a.known_details().is_empty(), "used, then dropped");
+
+        // The same wallet on another device: it did not build the payment, and the private send
+        // carries no outgoing-key copy, so the mempool preview teaches it nothing; its row then
+        // waits for a fetch, as before. (A send WITH the copy is learned; see below.)
+        assert!(!a_other_device.learn_from_pending_bundle(&wire, None), "no outgoing-key copy, nothing to learn");
+
+        // Receiver: the mempool preview reads the pending payment in full.
+        assert!(b.learn_from_pending_bundle(&wire, None), "the memo is read while the payment is pending");
+        assert!(!b.learn_from_pending_bundle(&wire, None), "once per transaction");
+        b.ingest_block_compact_with_meta(&[], &[compact.clone()], Some(&meta2));
+        let recv = b.history().last().unwrap();
+        assert_eq!((recv.kind, recv.amount), (HistoryKind::Received, 5_000));
+        assert_eq!(recv.memo, b"invoice 42".to_vec(), "the memo arrives with the compact row");
+        assert_eq!(recv.credits[0].memo, b"invoice 42".to_vec());
+        assert!(b.unrecovered_receipts(0).is_empty(), "marked read: no node fetch for this payment");
+
+        // Details that do not match what the chain shows change nothing.
+        let mut c = WalletDb::from_seed(payer).unwrap();
+        c.ingest_block_with_meta(&[mint(payer, b"kd||0")], &[], Some(&meta1));
+        c.mark_spent(c.notes()[0].position, txid, 15);
+        c.note_known(KnownDetails {
+            key,
+            txid: Some(txid),
+            sent: Some(SentDetails { fee: 1_000, payees: vec![Credit { recipient: payee_addr, value: 4_000, memo: b"wrong".to_vec() }] }),
+            received: None,
+            learned_daa: 15,
+        });
+        c.ingest_block_compact_with_meta(&[], &[compact], Some(&meta2));
+        let row = c.history().last().unwrap();
+        assert_eq!((row.recipient, row.fee_known, row.amount), (None, false, 6_000), "4,000 + 1,000 is not the 6,000 that left: ignored");
+
+        // A send WITH the outgoing-key copy, seen pending by the wallet's other device.
+        let mut d1 = WalletDb::from_seed(payer).unwrap();
+        let mut d2 = WalletDb::from_seed(payer).unwrap();
+        for w in [&mut d1, &mut d2] {
+            w.ingest_block_with_meta(&[mint(payer, b"kd||1")], &[], Some(&meta1));
+        }
+        let inputs = vec![(d1.notes()[0].note, d1.witness_path(d1.notes()[0].position).unwrap())];
+        let payload = crate::wallet::build::build_wallet_payment(payer, inputs, payee_addr, 3_000, 1_000, &net, ctx, true, memo).expect("builds");
+        let wire2 = ShieldedBundle::from_bytes(&payload).unwrap();
+        assert!(d2.learn_from_pending_bundle(&wire2, None), "the other device reads its own send with the outgoing key");
+        let compact2: Vec<CompactActionRecord> = wire2.actions.iter().map(CompactActionRecord::from_wire).collect();
+        let meta3 = BlockMeta { coinbase_txid: [0xb3; 32], txids: vec![[0xc8; 32]], timestamp_ms: 3_000, daa_score: 30 };
+        d2.ingest_block_compact_with_meta(&[], &[compact2], Some(&meta3));
+        let row = d2.history().last().unwrap();
+        assert_eq!((row.kind, row.amount, row.fee), (HistoryKind::Sent, 3_000, 1_000));
+        assert_eq!((row.recipient, row.memo.as_slice()), (Some(payee_addr), &b"invoice 42"[..]));
+    }
+
+    /// Details that arrive after their row was written still fill it (found by txid); known
+    /// details survive the file round trip and age out when never mined.
+    #[test]
+    fn known_details_late_arrival_round_trip_and_pruning() {
+        let payer = [63u8; 32];
+        let payee = [64u8; 32];
+        let net = [0x5au8; 32];
+        let ctx = b"zkas-walletdb-known-late";
+        let payee_addr = address_bytes_from_seed(payee).unwrap();
+        let meta1 = BlockMeta { coinbase_txid: [0xa1; 32], txids: vec![], timestamp_ms: 1_000, daa_score: 10 };
+        let mut a = WalletDb::from_seed(payer).unwrap();
+        a.ingest_block_with_meta(&[cb(address_bytes_from_seed(payer).unwrap(), b"kl||0", 8_000)], &[], Some(&meta1));
+        let inputs = vec![(a.notes()[0].note, a.witness_path(a.notes()[0].position).unwrap())];
+        let payload = crate::wallet::build::build_wallet_payment(payer, inputs, payee_addr, 5_000, 1_000, &net, ctx, false, [0u8; 512]).expect("builds");
+        let wire = ShieldedBundle::from_bytes(&payload).unwrap();
+        let compact: Vec<CompactActionRecord> = wire.actions.iter().map(CompactActionRecord::from_wire).collect();
+        let txid = [0xd7; 32];
+        a.ingest_block_compact_with_meta(&[], &[compact], Some(&BlockMeta { coinbase_txid: [0xb2; 32], txids: vec![txid], timestamp_ms: 2_000, daa_score: 20 }));
+        assert_eq!(a.history().last().unwrap().recipient, None);
+
+        let k = KnownDetails {
+            key: wire.actions[0].nullifier,
+            txid: Some(txid),
+            sent: Some(SentDetails { fee: 1_000, payees: vec![Credit { recipient: payee_addr, value: 5_000, memo: b"late".to_vec() }] }),
+            received: None,
+            learned_daa: 20,
+        };
+        // Round trip through the persisted form first.
+        let back = decode_known_details(&encode_known_details(std::slice::from_ref(&k)));
+        assert_eq!(back, vec![k.clone()]);
+        assert!(decode_known_details(b"junk").is_empty());
+        let mut cut = encode_known_details(&[k.clone(), k.clone()]);
+        cut.truncate(cut.len() - 3);
+        assert_eq!(decode_known_details(&cut).len(), 1, "a damaged tail keeps what came before it");
+
+        a.note_known(back.into_iter().next().unwrap());
+        let row = a.history().last().unwrap();
+        assert_eq!((row.recipient, row.memo.as_slice(), row.fee_known), (Some(payee_addr), &b"late"[..], true), "filled by txid after the fact");
+        assert!(a.known_details().is_empty());
+
+        // Never-mined details age out.
+        let mut stale = k;
+        stale.key = [9; 32];
+        stale.txid = None;
+        stale.learned_daa = 0;
+        a.note_known(stale);
+        assert_eq!(a.known_details().len(), 1);
+        a.prune_known(5);
+        assert!(a.known_details().is_empty(), "older than the window: dropped");
     }
 
     #[test]

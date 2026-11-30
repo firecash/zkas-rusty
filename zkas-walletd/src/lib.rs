@@ -46,6 +46,7 @@ use std::sync::Arc;
 
 pub mod selfhost;
 mod almanac;
+pub mod chain_details;
 pub mod chain_files;
 pub use selfhost::{SelfHostConfig, run_selfhost};
 mod engine_host;
@@ -78,7 +79,7 @@ use kaspa_shielded_core::wallet::build::{
     build_wallet_payment_multi_anchored, finalize_payment,
     fvk_from_bytes, prepare_multiparty, proving_key, spend_offer_from_bytes, spend_offer_to_bytes,
 };
-use kaspa_shielded_core::walletdb::{BlockMeta, HistoryKind, OwnedNote, Preview, WalletDb};
+use kaspa_shielded_core::walletdb::{BlockMeta, HistoryKind, KnownDetails, OwnedNote, Preview, SentDetails, WalletDb};
 use kaspa_shielded_wallet::{payment_tx, payment_tx_context};
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
@@ -156,6 +157,31 @@ const DETAILS_RETRY_AFTER: std::time::Duration = std::time::Duration::from_secs(
 /// the node has pruned never will, and retrying it every 10 minutes forever, for every such row
 /// of every wallet, is node load for nothing. The next load tries again.
 const DETAILS_MAX_TRIES: u8 = 3;
+/// How far back a pruned node still serves block bodies, in DAA score. Measured on both public
+/// nodes on 26 Nov: full bodies up to 30 hours back, an empty block at 36, none from 48. A day,
+/// to stay clear of the edge.
+const NODE_BODY_WINDOW_DAA: u64 = 86_400;
+
+/// Transactions whose details the node could not produce after its body window: a pruned node
+/// will not have them later, so they are not asked for again (`<token>.nodetail`, 32-byte ids).
+fn given_up_path(dir: &str, token: &str) -> String {
+    format!("{dir}/{token}.nodetail")
+}
+
+fn read_given_up(dir: &str, token: &str) -> HashSet<[u8; 32]> {
+    std::fs::read(given_up_path(dir, token)).map(|b| b.chunks_exact(32).map(|c| c.try_into().unwrap()).collect()).unwrap_or_default()
+}
+
+fn save_given_up(dir: &str, token: &str, ids: &HashSet<[u8; 32]>) {
+    let mut v: Vec<&[u8; 32]> = ids.iter().collect();
+    v.sort_unstable();
+    let bytes: Vec<u8> = v.into_iter().flat_map(|t| t.iter().copied()).collect();
+    let path = given_up_path(dir, token);
+    let tmp = format!("{path}.tmp");
+    if std::fs::write(&tmp, &bytes).and_then(|()| std::fs::rename(&tmp, &path)).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
 
 /// How often a sync pass republishes its progress snapshot WHILE the pass is running.
 ///
@@ -1369,9 +1395,10 @@ struct WalletFile {
     /// viewing key could ever decrypt — not a restored seed, not a second device, not a
     /// message-signature verifier, not the operator of a hosted daemon. The price is
     /// symmetric: such a send can never be recovered after a restore and can never be
-    /// proven with a payment proof. The local history row is still written while this
-    /// daemon is the one that built the payment (it knew the recipient at that moment);
-    /// it simply does not survive a rebuild from the chain.
+    /// proven with a payment proof. The history row still names the recipient and memo while
+    /// this daemon is the one that built the payment: it records them at submit
+    /// (`known_send`, kept in `<token>.known` until the row is written). They do not survive a
+    /// rebuild from the chain.
     #[serde(default)]
     private_sends: bool,
 }
@@ -2784,6 +2811,38 @@ struct CheckpointParts {
     /// The viewing key whose wallet these bytes describe. Not written to the file; it
     /// lets [`write_checkpoint_bytes`] refuse a write for a key the token has left.
     fvk: [u8; FVK_LEN],
+    /// The wallet's known transaction details (see [`known_path`]), written beside the
+    /// checkpoint; empty when there are none.
+    known: Vec<u8>,
+}
+
+/// Transaction details a wallet learned before their history rows existed (its own sends as
+/// built, memos read from the mempool preview), kept beside the checkpoint because the
+/// checkpoint's sections are fixed per version. Losing the file only means a later fetch.
+fn known_path(dir: &str, token: &str) -> String {
+    format!("{dir}/{token}.known")
+}
+
+/// Write (or, when there is nothing to keep, remove) a wallet's known-details file.
+fn write_known(dir: &str, token: &str, bytes: &[u8]) {
+    let path = known_path(dir, token);
+    if bytes.is_empty() {
+        let _ = std::fs::remove_file(&path);
+        return;
+    }
+    let tmp = format!("{path}.tmp");
+    if let Err(e) = std::fs::write(&tmp, bytes).and_then(|()| std::fs::rename(&tmp, &path)) {
+        let _ = std::fs::remove_file(&tmp);
+        log::warn!("wallet {}: known transaction details not saved ({e}); they are fetched later instead", log_pseudonym(token));
+    }
+}
+
+/// Read a wallet's known-details file into `db` (nothing when it is missing or unreadable).
+fn read_known(dir: &str, token: &str, db: &mut WalletDb) {
+    let Ok(bytes) = std::fs::read(known_path(dir, token)) else { return };
+    for k in kaspa_shielded_core::walletdb::decode_known_details(&bytes) {
+        db.note_known(k);
+    }
 }
 
 impl CheckpointParts {
@@ -2832,7 +2891,9 @@ fn checkpoint_bytes(
     }
     tail.extend_from_slice(&sink_blue.to_le_bytes());
     tail.extend_from_slice(&blind_below.to_le_bytes());
-    CheckpointParts { head, db_blob, tail, fvk: db.fvk().to_bytes() }
+    let known = db.known_details();
+    let known = if known.is_empty() { Vec::new() } else { kaspa_shielded_core::walletdb::encode_known_details(&known) };
+    CheckpointParts { head, db_blob, tail, fvk: db.fvk().to_bytes(), known }
 }
 
 /// The viewing key each RE-KEYED token's checkpoint belongs to, by scan path.
@@ -2893,7 +2954,9 @@ fn write_checkpoint_bytes(dir: &str, token: &str, parts: &CheckpointParts) -> st
         w.write_all(&parts.head)?;
         w.write_all(&parts.db_blob)?;
         w.write_all(&parts.tail)
-    })
+    })?;
+    write_known(dir, token, &parts.known);
+    Ok(())
 }
 
 /// The shared chain tree's checkpoint, streamed: its leaf stream (17 M leaves, 546 MB on
@@ -3241,6 +3304,8 @@ fn load_checkpoint_why(
         log::warn!("wallet {}: checkpoint holds notes not derived under the loading key; refusing it", log_pseudonym(token));
         return Err(CheckpointReject::Malformed);
     }
+    let mut rest = rest;
+    read_known(dir, token, &mut rest.0);
     Ok(rest)
 }
 
@@ -3995,6 +4060,15 @@ async fn fetch_bundle_for_tx(client: &GrpcClient, chain: RpcHash, txid: &[u8; 32
         }
     }
     None
+}
+
+/// What a payment this daemon just broadcast teaches its wallet: the payees as the request named
+/// them and the fee, keyed by the transaction's first nullifier. The history row written when the
+/// payment is mined takes them from here, so it names the recipient and memo without fetching
+/// the transaction from a node (which keeps bodies only about 30 hours), and even when the
+/// payment carries no outgoing-key copy. `learned_daa` is set by the caller.
+fn known_send(key: [u8; 32], txid: [u8; 32], fee: u64, payees: &[kaspa_shielded_core::walletdb::Credit]) -> KnownDetails {
+    KnownDetails { key, txid: Some(txid), sent: Some(SentDetails { fee, payees: payees.to_vec() }), received: None, learned_daa: 0 }
 }
 
 /// The detector kernel for `--shared-scan-engine`: `ZKAS_ENGINE_KERNEL=comb|ladder`. Default
@@ -4753,6 +4827,8 @@ struct WalletEntry {
     /// `recover_history_details` waits `DETAILS_RETRY_AFTER` between tries and gives up for the
     /// session after `DETAILS_MAX_TRIES` (a node timeout heals; a pruned block body does not).
     details_skipped: HashMap<[u8; 32], (std::time::Instant, u8)>,
+    /// Rows the node could not fill after its body window, read lazily from `<token>.nodetail`.
+    details_given_up: Option<HashSet<[u8; 32]>>,
     /// `(blue_score, absolute leaf count)` after each ingested chain block,
     /// oldest→newest, capped at [`MATURED_RING`]. `send` picks the newest entry
     /// at least `anchor_depth + slack` blue units below the sink to root a spend
@@ -5027,6 +5103,7 @@ impl WalletEntry {
             saved_scanned: scanned,
             last_checkpoint_at: std::time::Instant::now(),
             details_skipped: HashMap::new(),
+            details_given_up: None,
             boundaries,
             boundary_blocks: HashMap::new(),
             sink_blue,
@@ -5085,8 +5162,28 @@ impl WalletEntry {
     /// At most `MAX_PER_PASS` fetches per pass, oldest first; the rest follow on the next
     /// passes. A row whose transaction cannot be fetched (block body pruned, node without the
     /// locator, a timeout) is tried again after `DETAILS_RETRY_AFTER`, at most `DETAILS_MAX_TRIES` times per session.
-    async fn recover_history_details(&mut self, client: &GrpcClient, page: &[DecodedBlock], dir: &str, token: &str, prefix: Prefix) {
+    ///
+    /// Sources, in order: the published detail files (see `chain_details`), which every wallet
+    /// downloads by the hour so no node learns which block mattered; then the node, but only for
+    /// rows inside a pruned node's body window (`NODE_BODY_WINDOW_DAA`) whenever the detail
+    /// files come from a public mirror. An older row waits for the files instead of telling a
+    /// public node about a block it no longer holds. A row neither source can ever fill (no
+    /// files, the node pruned it) is remembered in `<token>.nodetail` and not asked about again.
+    async fn recover_history_details(
+        &mut self,
+        client: &GrpcClient,
+        files: Option<Arc<chain_files::ChainFiles>>,
+        page: &[DecodedBlock],
+        dir: &str,
+        token: &str,
+        prefix: Prefix,
+    ) {
         const MAX_PER_PASS: usize = 8;
+        let now_daa = self.scanned as u64;
+        let given_up = self.details_given_up.get_or_insert_with(|| read_given_up(dir, token)).clone();
+        // Files from this machine (the hosted daemon: same operator as its node) never stop the
+        // node fallback; files from a public mirror keep old rows away from a public node.
+        let files_only_for_old = files.as_ref().is_some_and(|f| !f.all_local());
         // The whole history, every pass: rows still to complete are marked in the row itself
         // (`fee_known`, persisted) and failures in `details_skipped`, so this is a filter over at
         // most `HISTORY_CAP` rows. An index cursor broke when history reached its cap and dropped
@@ -5102,41 +5199,55 @@ impl WalletEntry {
             .filter(|(t, _, _)| {
                 self.details_skipped.get(t).is_none_or(|(at, tries)| *tries < DETAILS_MAX_TRIES && at.elapsed() >= DETAILS_RETRY_AFTER)
             })
+            // Given up on the node: only the files can still answer these.
+            .filter(|(t, _, _)| files.is_some() || !given_up.contains(t))
             .collect();
         pending.sort_by_key(|(_, d, _)| *d);
         if pending.is_empty() {
             return;
         }
         let mut done = 0usize;
+        let mut gave_up_now = false;
         for (txid, daa, receipt) in pending.into_iter().take(MAX_PER_PASS) {
-            // The chain block that accepted the tx: same DAA as the row (rows are dated by
-            // the accepting chain block's metadata).
-            let chain = match page.iter().find(|b| b.daa_score == daa) {
-                Some(b) => Some(b.hash),
-                None => {
-                    // Rows from an earlier page or load: ask the node for the chain block at this
-                    // DAA (locator: last block strictly below daa+1). A node without the locator
-                    // answers its finality point, whose DAA will not match — skipped.
-                    // Saturating: a corrupt row's DAA must not overflow under release overflow checks
-                    // (fatal when walletd is embedded in the node); the answer then simply won't match.
-                    let req = kaspa_rpc_core::GetShieldedTreeStateRequest { block_hash: None, below_daa_score: Some(daa.saturating_add(1)) };
-                    match tokio::time::timeout(SYNC_RPC_TIMEOUT, client.get_shielded_tree_state_call(None, req)).await {
-                        Ok(Ok(ts)) if ts.daa_score == daa => Some(ts.block_hash),
-                        _ => None,
-                    }
-                }
-            };
             let failed = |skipped: &mut HashMap<[u8; 32], (std::time::Instant, u8)>| {
                 let tries = skipped.get(&txid).map_or(0, |(_, n)| *n).saturating_add(1);
                 skipped.insert(txid, (std::time::Instant::now(), tries));
             };
-            let Some(chain) = chain else {
-                failed(&mut self.details_skipped);
+            let old = daa.saturating_add(NODE_BODY_WINDOW_DAA) < now_daa;
+            let mut from_files = None;
+            if let Some(f) = files.as_ref() {
+                match f.detail_tx(&txid, daa).await {
+                    chain_files::DetailLookup::Found(b) => from_files = Some(*b),
+                    chain_files::DetailLookup::Failed => {
+                        failed(&mut self.details_skipped);
+                        continue;
+                    }
+                    // Not published (yet). An old row waits for the files rather than naming
+                    // its block to a public node that no longer holds it.
+                    chain_files::DetailLookup::NotCovered if old && files_only_for_old => continue,
+                    chain_files::DetailLookup::NotCovered => {}
+                }
+            }
+            if from_files.is_none() && given_up.contains(&txid) {
                 continue;
-            };
-            let Some(bundle) = fetch_bundle_for_tx(client, chain, &txid).await else {
-                failed(&mut self.details_skipped);
-                continue;
+            }
+            let bundle = match from_files {
+                Some(b) => b,
+                None => {
+                    match Self::fetch_tx_from_node(client, page, txid, daa).await {
+                        Some(b) => b,
+                        None => {
+                            if old {
+                                // A pruned node will not have it tomorrow either.
+                                self.details_given_up.get_or_insert_with(HashSet::new).insert(txid);
+                                gave_up_now = true;
+                            } else {
+                                failed(&mut self.details_skipped);
+                            }
+                            continue;
+                        }
+                    }
+                }
             };
             self.details_skipped.remove(&txid);
             done += 1;
@@ -5156,9 +5267,39 @@ impl WalletEntry {
                 );
             }
         }
+        if gave_up_now {
+            if let Some(g) = self.details_given_up.as_ref() {
+                save_given_up(dir, token, g);
+            }
+        }
         if done > 0 {
             // Persist what was recovered on the next checkpoint rather than waiting 1000 blocks.
             self.force_checkpoint = true;
+        }
+    }
+
+    /// The full bundle of `txid`, accepted at DAA `daa`, from the node: its chain block found in
+    /// the page just ingested or through the node's DAA locator, then the block and mergeset.
+    async fn fetch_tx_from_node(client: &GrpcClient, page: &[DecodedBlock], txid: [u8; 32], daa: u64) -> Option<ShieldedBundle> {
+        {
+            // The chain block that accepted the tx: same DAA as the row (rows are dated by
+            // the accepting chain block's metadata).
+            let chain = match page.iter().find(|b| b.daa_score == daa) {
+                Some(b) => Some(b.hash),
+                None => {
+                    // Rows from an earlier page or load: ask the node for the chain block at this
+                    // DAA (locator: last block strictly below daa+1). A node without the locator
+                    // answers its finality point, whose DAA will not match — skipped.
+                    // Saturating: a corrupt row's DAA must not overflow under release overflow checks
+                    // (fatal when walletd is embedded in the node); the answer then simply won't match.
+                    let req = kaspa_rpc_core::GetShieldedTreeStateRequest { block_hash: None, below_daa_score: Some(daa.saturating_add(1)) };
+                    match tokio::time::timeout(SYNC_RPC_TIMEOUT, client.get_shielded_tree_state_call(None, req)).await {
+                        Ok(Ok(ts)) if ts.daa_score == daa => Some(ts.block_hash),
+                        _ => None,
+                    }
+                }
+            };
+            fetch_bundle_for_tx(client, chain?, &txid).await
         }
     }
 
@@ -5220,6 +5361,16 @@ impl WalletEntry {
                 let p = self.db.preview_block(&[], &[b]);
                 self.mempool_cache.insert(key, p);
                 total.add(p);
+                // The preview holds the whole transaction, memo included: keep what it says to
+                // this wallet, so the history row written at ingest carries the memo without a
+                // node fetch (a pruned node no longer has it after ~30 h). Every wallet reads
+                // the whole mempool, so this reveals nothing. Our own just-submitted sends
+                // preview as no movement and are already known from the submit.
+                // Persisted with the next checkpoint (see `known_path`); a restart before it
+                // only costs a later fetch.
+                if p.incoming > 0 || p.outgoing > 0 {
+                    self.db.learn_from_pending_bundle(b, None);
+                }
             }
         }
         self.mempool_cache.retain(|k, _| present.contains(k));
@@ -5991,7 +6142,8 @@ impl WalletEntry {
             // per wallet (one fetch per own send), bounded, best-effort; async, so it lives
             // outside the blocking ingest section above.
             if advanced && self.recoverable_history && !self.db.is_leaves_only() {
-                self.recover_history_details(client, &resp.blocks, &state.wallet_dir, token, state.prefix).await;
+                let files = cache.lock().await.files.clone();
+                self.recover_history_details(client, files, &resp.blocks, &state.wallet_dir, token, state.prefix).await;
             }
             // Publish what this pass has reached so far. Without this the only progress
             // report is the one after the pass ENDS, which for an initial scan means the
@@ -7592,6 +7744,11 @@ struct PreparedSession {
     positions: Vec<u64>,
     /// `sent_requests` key of the client's request id, recorded when the broadcast succeeds.
     request_key: Option<String>,
+    /// Who this payment pays, how much and with which memo, as the request named them. Handed
+    /// to the wallet at submit, so its history names the recipient and memo even when the
+    /// node no longer holds the transaction, and even for a send made without the
+    /// outgoing-key copy (see `KnownDetails`).
+    payees: Vec<kaspa_shielded_core::walletdb::Credit>,
 }
 
 /// Payments broadcast per client request id, for a day: what makes a send idempotent.
@@ -13739,6 +13896,10 @@ let client = state.request_client().await.ok_or_else(|| err(StatusCode::SERVICE_
                     // this tx as `outgoing`, which would now double-subtract.
                     e.db.note_pending_outflow(accepted.as_bytes(), pay.saturating_add(cfee));
                     e.forget_stale_outflow_previews();
+                    if let Some(key) = ShieldedBundle::from_bytes(&tx.payload).ok().and_then(|b| b.actions.first().map(|a| a.nullifier)) {
+                        let payee = kaspa_shielded_core::walletdb::Credit { recipient, value: pay, memo: kaspa_shielded_core::wallet::scan::trim_memo(&memo) };
+                        e.db.note_known(KnownDetails { learned_daa: now_daa, ..known_send(key, accepted.as_bytes(), cfee, &[payee]) });
+                    }
                     if presumed {
                         // Recorded as sent: a retry of this request must be told, not pay again.
                         if let Some(k) = request_key.clone() {
@@ -14164,6 +14325,15 @@ let client = state.request_client().await.ok_or_else(|| err(StatusCode::SERVICE_
         let started = std::time::Instant::now();
         let ctx2 = ctx.clone();
         let (payees, inputs, fee) = (b.payees, b.inputs, b.fee);
+        // Kept for the wallet's own history (see `known_send`): the payees move into the prover.
+        let payee_credits: Vec<kaspa_shielded_core::walletdb::Credit> = payees
+            .iter()
+            .map(|(recipient, value, memo)| kaspa_shielded_core::walletdb::Credit {
+                recipient: *recipient,
+                value: *value,
+                memo: kaspa_shielded_core::wallet::scan::trim_memo(memo),
+            })
+            .collect();
         let payload = tokio::task::spawn_blocking(move || {
             let _proving = ProvingGuard::new();
             build_wallet_payment_multi_anchored(seed, inputs, &payees, fee, &net, &ctx2, recoverable, anchor_block)
@@ -14224,6 +14394,9 @@ let client = state.request_client().await.ok_or_else(|| err(StatusCode::SERVICE_
                 // Same as /send: surface the change and re-derive stale mempool previews.
                 e.db.note_pending_outflow(accepted.as_bytes(), group_pay.saturating_add(fee));
                 e.forget_stale_outflow_previews();
+                if let Some(key) = ShieldedBundle::from_bytes(&tx.payload).ok().and_then(|b| b.actions.first().map(|a| a.nullifier)) {
+                    e.db.note_known(KnownDetails { learned_daa: now_daa, ..known_send(key, accepted.as_bytes(), fee, &payee_credits) });
+                }
                 if presumed {
                     if let Some(k) = request_key.clone() {
                         record_sent_request(k, &SendResp { txid: txids[0].clone(), amount_sompi: paid, fee_sompi: total_fee, amount_sompi_exact: paid.to_string(), fee_sompi_exact: total_fee.to_string(), txids: txids.clone(), tx_count: txids.len() });
@@ -15367,7 +15540,21 @@ let client = state.request_client().await.ok_or_else(|| err(StatusCode::SERVICE_
         map.retain(|_, s| now.duration_since(s.created) < PREPARED_TTL); // bound memory
         map.insert(
             session.clone(),
-            PreparedSession { payment, amount, fee, created: now, token: session_token, wallet: session_wallet, positions: spent_positions, request_key },
+            PreparedSession {
+                payment,
+                amount,
+                fee,
+                created: now,
+                token: session_token,
+                wallet: session_wallet,
+                positions: spent_positions,
+                request_key,
+                payees: vec![kaspa_shielded_core::walletdb::Credit {
+                    recipient,
+                    value: amount,
+                    memo: kaspa_shielded_core::wallet::scan::trim_memo(&memo),
+                }],
+            },
         );
     }
     if self_payment {
@@ -15663,7 +15850,7 @@ async fn wallet_submit(
         map.retain(|_, s| now.duration_since(s.created) < PREPARED_TTL);
         map.remove(&req.session)
     };
-    let PreparedSession { payment, amount, fee, token, wallet, positions, request_key, .. } =
+    let PreparedSession { payment, amount, fee, token, wallet, positions, request_key, payees, .. } =
         session.ok_or_else(|| err(StatusCode::NOT_FOUND, "no such prepared session (expired or already submitted)"))?;
     // Held until this handler returns, i.e. until the broadcast is recorded or refused.
     let _in_flight = begin_send(request_key.as_deref())?;
@@ -15734,12 +15921,14 @@ async fn wallet_submit(
         }
     };
     let tx: Transaction = payment_tx(bundle.to_bytes());
+    let known_key = bundle.actions.first().map(|a| a.nullifier);
     let node = state
         .request_client()
         .await
         .ok_or_else(|| err(StatusCode::SERVICE_UNAVAILABLE, "the wallet service cannot reach its node to broadcast; nothing was sent"))?;
     match submit_guarded(&state, &node, &tx).await {
         Ok(Submitted { id: accepted, presumed }) => {
+            let known = known_key.map(|key| known_send(key, accepted.as_bytes(), fee, &payees));
             // Record first: the park below awaits a wallet load, and a crash in between left a
             // broadcast payment unrecorded for the device's retry to pay again.
             let resp = SendResp {
@@ -15788,6 +15977,9 @@ async fn wallet_submit(
                     // instead of stacking on top of the already-reduced balance.
                     e.db.note_pending_outflow(accepted.as_bytes(), amount.saturating_add(fee));
                     e.forget_stale_outflow_previews();
+                    if let Some(k) = known.clone() {
+                        e.db.note_known(KnownDetails { learned_daa: now_daa, ..k });
+                    }
                     log::info!("submit: parked {} spent note(s) for tx {}", positions.len(), accepted);
                     // Evicted since `/prepare`: this entry is no longer what the daemon serves, so
                     // its parked notes would be lost with it. Write them now; the next load reads
@@ -15820,6 +16012,9 @@ async fn wallet_submit(
                             uniform::unreserve(&mut c, &positions);
                             c.db.note_pending_outflow(accepted.as_bytes(), amount.saturating_add(fee));
                             c.forget_stale_outflow_previews();
+                            if let Some(k) = known.clone() {
+                                c.db.note_known(KnownDetails { learned_daa: now_daa, ..k });
+                            }
                             c.force_checkpoint = true;
                         }
                     }

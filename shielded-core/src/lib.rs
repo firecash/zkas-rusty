@@ -30,6 +30,7 @@ pub mod attestation;
 pub mod bundle;
 pub mod burn;
 pub mod coinbase;
+pub mod details;
 pub mod commitment;
 pub mod engine;
 pub mod engine_store;
