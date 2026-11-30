@@ -15823,7 +15823,7 @@ async fn vote_carrier(
         let now = std::time::Instant::now();
         let mut map = state.prepared.lock().await;
         map.retain(|_, s| now.duration_since(s.created) < PREPARED_TTL);
-        map.insert(session.clone(), PreparedSession { payment, amount: 0, fee, created: now, token: Some(token), wallet: Some(w), positions: vec![position], request_key: None });
+        map.insert(session.clone(), PreparedSession { payment, amount: 0, fee, created: now, token: Some(token), wallet: Some(w), positions: vec![position], request_key: None, payees: Vec::new() });
     }
     Ok(Json(serde_json::json!({
         "session": session,
