@@ -710,6 +710,11 @@ pub async fn export(node: &str, out_dir: &std::path::Path, max_new: usize) -> Re
         Ok(n) => log::info!("chain details: {n} segment(s) published"),
         Err(e) => log::warn!("chain details: {e}"),
     }
+    // The finished hours of the segment still being filled, so a memo is readable within the
+    // hour rather than with its segment, up to ~14 hours later.
+    if let Err(e) = crate::chain_details::export_tail_details(&client, out_dir, &manifest, &genesis, key.as_ref(), tip).await {
+        log::warn!("chain details: {e}");
+    }
     Ok(written)
 }
 
@@ -841,8 +846,9 @@ pub struct ChainFiles {
     detail_chunks: Mutex<VecDeque<HeldChunk>>,
 }
 
-/// One detail chunk held in memory: its `(segment, chunk)` and its transactions.
-type HeldChunk = ((u64, u32), Arc<Vec<crate::chain_details::DetailTx>>);
+/// One detail chunk held in memory, by its file's SHA-256 (a tail chunk and the chunk that
+/// replaces it when its segment is published share `(segment, chunk)`), and its transactions.
+type HeldChunk = (String, Arc<Vec<crate::chain_details::DetailTx>>);
 
 /// What [`ChainFiles::detail_tx`] found for one transaction.
 pub enum DetailLookup {
@@ -976,21 +982,23 @@ impl ChainFiles {
     /// only that hour.
     pub async fn detail_tx(&self, txid: &[u8; 32], daa: u64) -> DetailLookup {
         let Some(man) = self.details_manifest().await else { return DetailLookup::NotCovered };
-        if !man.covers(daa) {
-            return DetailLookup::NotCovered;
-        }
         let Some(entry) = man.chunk_for(daa).cloned() else { return DetailLookup::NotCovered };
-        let key = (entry.segment, entry.chunk);
+        // A chunk of a segment not yet published (`export_tail_details`) is looked in, but what it
+        // lacks is "not yet", never "failed": the caller may give up on a row only once its
+        // segment is published.
+        let published = man.covers(daa);
+        let miss = if published { DetailLookup::Failed } else { DetailLookup::NotCovered };
+        let key = entry.sha256.clone();
         let cached = self.detail_chunks.lock().unwrap().iter().find(|(k, _)| *k == key).map(|(_, v)| v.clone());
         let txs = match cached {
             Some(t) => t,
             None => {
-                let Some(file) = entry.file.as_deref() else { return DetailLookup::Failed };
+                let Some(file) = entry.file.as_deref() else { return miss };
                 let bytes = match self.fetch_detail_chunk(&entry, file).await {
                     Ok(b) => b,
                     Err(e) => {
                         log::warn!("chain details: chunk {}/{} not read ({e})", entry.segment, entry.chunk);
-                        return DetailLookup::Failed;
+                        return miss;
                     }
                 };
                 match crate::chain_details::decode_chunk(&bytes, &self.genesis.as_bytes(), entry.segment, entry.chunk) {
@@ -1005,14 +1013,14 @@ impl ChainFiles {
                     }
                     Err(e) => {
                         log::warn!("chain details: chunk {}/{} unreadable ({e})", entry.segment, entry.chunk);
-                        return DetailLookup::Failed;
+                        return miss;
                     }
                 }
             }
         };
         match txs.iter().find(|t| &t.txid == txid && t.daa == daa) {
             Some(t) => DetailLookup::Found(Box::new(t.bundle())),
-            None => DetailLookup::Failed,
+            None => miss,
         }
     }
 
@@ -1834,6 +1842,24 @@ mod tests {
         assert!(matches!(cf.detail_tx(&[0xcc; 32], daa).await, DetailLookup::Failed), "covered, but no such transaction");
         assert!(matches!(cf.detail_tx(&[0xaa; 32], daa + 1).await, DetailLookup::Failed), "the DAA must match too");
         assert!(matches!(cf.detail_tx(&[0xaa; 32], (seg + 1) * SEGMENT_DAA + 10).await, DetailLookup::NotCovered), "segment not published");
+
+        // A finished hour of the segment still being filled (a tail chunk): read like any other,
+        // but a transaction it lacks is "not yet" (the segment, once published, may hold it).
+        let tail = seg + 1;
+        let tdaa = tail * SEGMENT_DAA + 30;
+        let tc = chunk_index(tail, tdaa);
+        let ttxs = vec![DetailTx { txid: [0xdd; 32], daa: tdaa, value_balance: 7, actions: vec![act(4)] }];
+        let tbytes = encode_chunk(&g.as_bytes(), tail, tc, &ttxs);
+        std::fs::write(dir.join("det-tail.zkd"), &tbytes).unwrap();
+        let (tf, tt) = chunk_range(tail, tc);
+        let mut m2 = m.clone();
+        m2.chunks.push(ChunkEntry { segment: tail, chunk: tc, from_daa: tf, to_daa: tt, file: Some("det-tail.zkd".into()), sha256: sha256_hex(&tbytes), bytes: tbytes.len() as u64, txs: 1 });
+        std::fs::write(dir.join(DETAILS_MANIFEST_FILE), serde_json::to_vec(&m2).unwrap()).unwrap();
+        let cf3 = ChainFiles::new(&dir.display().to_string(), g);
+        assert!(!cf3.details_cover(tdaa).await, "a tail chunk never counts as covered");
+        assert!(matches!(cf3.detail_tx(&[0xdd; 32], tdaa).await, DetailLookup::Found(_)), "read from the tail chunk");
+        assert!(matches!(cf3.detail_tx(&[0xee; 32], tdaa).await, DetailLookup::NotCovered), "absent from a tail chunk: not yet, not failed");
+        std::fs::write(dir.join(DETAILS_MANIFEST_FILE), serde_json::to_vec(&m).unwrap()).unwrap();
 
         // A chunk that does not match the manifest is refused (fresh client: nothing cached).
         std::fs::write(dir.join(&name), b"tampered").unwrap();
