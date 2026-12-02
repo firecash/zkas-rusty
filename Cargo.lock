@@ -4338,8 +4338,11 @@ dependencies = [
 name = "kaspa-shielded-core"
 version = "2.0.1"
 dependencies = [
+ "aes",
  "blake2b_simd",
  "chacha20 0.9.1",
+ "flate2",
+ "fpe",
  "group",
  "incrementalmerkletree",
  "kaspa-addresses",

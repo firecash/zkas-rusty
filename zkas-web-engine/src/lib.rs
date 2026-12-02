@@ -559,6 +559,50 @@ pub fn verify_details_manifest(json: &str) -> Result<String, JsValue> {
     verify_details_manifest_str(json).map_err(err)
 }
 
+/// Parse and verify the light manifest (`light-v1.json`, see `kaspa_shielded_core::light`):
+/// version, network and the chain-files publisher's signature, as for the segment manifest.
+/// Returns it as JSON. A light file stands in for a segment only when its entry names that
+/// segment's SHA-256 and end blocks (the page checks).
+pub fn verify_light_manifest_str(json: &str) -> Result<String, String> {
+    let m: kaspa_shielded_core::light::LightManifest = serde_json::from_str(json).map_err(|e| e.to_string())?;
+    if m.zkas_light_files != kaspa_shielded_core::light::LIGHT_MANIFEST_VERSION {
+        return Err(format!("unsupported light manifest version {}", m.zkas_light_files));
+    }
+    if h32_hex(&m.genesis)? != genesis() {
+        return Err("light manifest is for another network".into());
+    }
+    let sig = m.signature.as_deref().ok_or("light manifest is not signed")?;
+    let sig = secp256k1::schnorr::Signature::from_slice(&hex::decode(sig).map_err(|_| "signature is not hex")?).map_err(|e| e.to_string())?;
+    let d: [u8; 32] = Sha256::digest(m.signing_payload()).into();
+    let msg = secp256k1::Message::from_digest(d);
+    let secp = secp256k1::Secp256k1::verification_only();
+    if !PUBLISHER_KEYS.iter().filter_map(|k| k.parse::<secp256k1::XOnlyPublicKey>().ok()).any(|pk| secp.verify_schnorr(&sig, &msg, &pk).is_ok()) {
+        return Err("light manifest signature does not match the publisher key".into());
+    }
+    serde_json::to_string(&m).map_err(|e| e.to_string())
+}
+
+/// The page's entry point for [`verify_light_manifest_str`].
+#[wasm_bindgen]
+pub fn verify_light_manifest(json: &str) -> Result<String, JsValue> {
+    verify_light_manifest_str(json).map_err(err)
+}
+
+/// A light block as the segment encoding's [`Block`], with what the light file does not carry
+/// set to zero (see `kaspa_shielded_core::light::LightAction::padded`).
+fn block_of_light(lb: &kaspa_shielded_core::light::LightBlock) -> Block {
+    Block {
+        hash: lb.hash.unwrap_or([0u8; 32]),
+        blue_score: lb.blue_score,
+        daa_score: lb.daa_score,
+        timestamp: lb.timestamp,
+        coinbase_txid: [0u8; 32],
+        outputs: lb.outputs.iter().map(|(r, v, c)| (r.to_vec(), *v, *c)).collect(),
+        actions: lb.txs.iter().map(|(_, a)| a.iter().flat_map(|x| x.padded().to_bytes()).collect()).collect(),
+        txids: lb.txs.iter().map(|(t, _)| *t).collect(),
+    }
+}
+
 /// Does a downloaded segment match its manifest entry (size and SHA-256)?
 #[wasm_bindgen]
 pub fn segment_matches(bytes: &[u8], sha256_hex: &str, size: u64) -> bool {
@@ -733,6 +777,56 @@ impl Engine {
         serde_json::to_string(&Ingested { ingested: n, low: self.low(), scanned: self.scanned, at_margin: false, sink_blue_score: 0 }).map_err(|e| e.to_string())
     }
 
+    /// Ingest a light segment file (`kaspa_shielded_core::light`), or report that this wallet
+    /// needs the full segment: when an action in it may be a note to this wallet (the light
+    /// filter), carries a nullifier prefix of one of its notes, or a coinbase output pays one of
+    /// its addresses, nothing is ingested and the answer is `{"needs_full": true}` — the page then
+    /// fetches the full segment from the same mirrors and calls [`Engine::segment`]. So the
+    /// light path ingests only segments in which this wallet is neither paid nor spends, and the
+    /// mirror learns no more than which segments the wallet downloaded whole.
+    pub fn segment_light(&mut self, bytes: &[u8], index: u64, from_block_hex: &str, to_boundary_json: &str) -> Result<String, String> {
+        use kaspa_shielded_core::light::LightSegment;
+        let seg = LightSegment::parse(bytes, &genesis(), index)?;
+        let from = h32_hex(from_block_hex)?;
+        let to: Boundary = serde_json::from_str(to_boundary_json).map_err(|e| format!("segment end: {e}"))?;
+        let to_block = h32_hex(&to.block)?;
+        // A light file names only every KEEP_EVERY-th block: the cursor must be its start or one
+        // of those (else the full segment, which names every block, continues it).
+        let start = if self.low == from {
+            0
+        } else {
+            match (0..seg.len()).find(|&i| seg.keeps_hash(i) && seg.block(i).and_then(|b| b.hash) == Some(self.low)) {
+                Some(i) => i + 1,
+                None => return Err("this segment does not continue the wallet's cursor".into()),
+            }
+        };
+        let lbs = (start..seg.len()).map(|i| seg.block(i).ok_or_else(|| format!("light block {i} unreadable"))).collect::<Result<Vec<_>, _>>()?;
+        if seg.block(seg.len().saturating_sub(1)).and_then(|b| b.hash) != Some(to_block) {
+            return Err("light segment does not end at the segment's last block".into());
+        }
+        let padded: Vec<CompactActionRecord> = lbs.iter().flat_map(|b| b.padded_records().into_iter().flatten()).collect();
+        let own_payout = lbs.iter().any(|b| b.outputs.iter().any(|(r, _, _)| self.db.is_coinbase_recipient(r)));
+        if own_payout || !self.db.light_hits(&padded, None).is_empty() {
+            return Ok(serde_json::json!({ "needs_full": true }).to_string());
+        }
+        drop(padded);
+        let blocks: Vec<Block> = lbs.iter().map(block_of_light).collect();
+        drop(lbs);
+        let skip = !self.hash_every_leaf && self.db.notes().is_empty() && self.db.pending_spends().is_empty();
+        self.db.set_borrow_tree(skip);
+        let res = self.ingest_with(&blocks, None, true);
+        self.db.set_borrow_tree(false);
+        if !self.db.tree_is_valid() {
+            let adopted = self.low == to_block && to.frontier().is_ok_and(|fs| self.db.adopt_tip_frontier(&fs));
+            if !adopted && !self.db.rebuild_tree_from_leaves() {
+                return Err("the wallet tree could not be rebuilt after a segment".into());
+            }
+            self.db.compact_if_holding_nothing();
+        }
+        let n = res?;
+        serde_json::to_string(&Ingested { ingested: n, low: self.low(), scanned: self.scanned, at_margin: false, sink_blue_score: 0 }).map_err(|e| e.to_string())
+    }
+
     /// Ingest a gateway page fetched with `after=low()`. Stops at the tip margin.
     pub fn page(&mut self, bytes: &[u8]) -> Result<String, String> {
         self.page_until(bytes, None)
@@ -820,6 +914,11 @@ impl Engine {
     }
 
     /// See [`Engine::page`].
+    /// [`Engine::segment_light`]: a light segment, or `{"needs_full": true}`.
+    pub fn ingest_light_segment(&mut self, bytes: &[u8], index: u64, from_block_hex: &str, to_boundary_json: &str) -> Result<String, JsValue> {
+        self.segment_light(bytes, index, from_block_hex, to_boundary_json).map_err(err)
+    }
+
     pub fn ingest_page(&mut self, bytes: &[u8]) -> Result<String, JsValue> {
         self.page(bytes).map_err(err)
     }
@@ -1712,6 +1811,13 @@ impl Engine {
     }
 
     fn ingest(&mut self, blocks: &[Block], blue_limit: Option<u64>) -> Result<usize, String> {
+        self.ingest_with(blocks, blue_limit, false)
+    }
+
+    /// `light`: the blocks come from a light segment in which [`Engine::segment_light`] found
+    /// nothing for this wallet — no action is trial-decrypted (the memo says "no note" for
+    /// each), and only the blocks whose hash the file keeps move the cursor.
+    fn ingest_with(&mut self, blocks: &[Block], blue_limit: Option<u64>, light: bool) -> Result<usize, String> {
         use rayon::prelude::*;
         let take = blocks.iter().take_while(|b| blue_limit.is_none_or(|l| b.blue_score <= l)).count();
         let mut n = 0;
@@ -1724,7 +1830,11 @@ impl Engine {
             let decoded: Vec<(Coinbase, Vec<Vec<CompactActionRecord>>)> =
                 chunk.par_iter().map(|b| decode(b).map_err(|e| format!("block {}: {e}", hex::encode(b.hash)))).collect::<Result<_, _>>()?;
             let all: Vec<CompactActionRecord> = decoded.iter().flat_map(|(_, compact)| compact.iter().flatten().copied()).collect();
-            self.db.predecrypt_page(&all);
+            if light {
+                self.db.install_predecrypted(&all, Vec::new(), 0);
+            } else {
+                self.db.predecrypt_page(&all);
+            }
             for (b, (coinbase, compact)) in chunk.iter().zip(&decoded) {
                 let meta = BlockMeta { coinbase_txid: b.coinbase_txid, txids: b.txids.clone(), timestamp_ms: b.timestamp, daa_score: b.daa_score };
                 self.db.ingest_block_compact_precomputed_with_meta(coinbase, compact, Some(&meta));
@@ -1732,8 +1842,10 @@ impl Engine {
                     self.db.end_page();
                     return Err(format!("block {} repeats a nullifier: inconsistent data", hex::encode(b.hash)));
                 }
-                self.low = b.hash;
-                self.scanned = b.daa_score;
+                if b.hash != [0u8; 32] {
+                    self.low = b.hash;
+                    self.scanned = b.daa_score;
+                }
                 n += 1;
             }
             self.db.end_page();
@@ -2405,5 +2517,102 @@ mod wasm_prover_fixture {
         let sighash = kaspa_shielded_core::verify::sighash(&bundle, &net, &kaspa_shielded_wallet::tx::payment_tx_context());
         kaspa_shielded_core::verify::verify_bundle(&bundle, &sighash).expect("the WASM-built payment verifies");
         std::fs::write(format!("{dir}/VERIFIED"), "ok").unwrap();
+    }
+}
+
+#[cfg(test)]
+mod light_tests {
+    use super::*;
+    use kaspa_shielded_core::light::{encode, LightAction, LightBlock, KEEP_EVERY};
+    use kaspa_shielded_core::wallet::scan::address_bytes_from_seed;
+
+    /// 150 chain blocks, one coinbase output each to `pay(i)`, with the commitment `decode`
+    /// would derive from the full block.
+    fn chain(pay: impl Fn(usize) -> [u8; 43]) -> Vec<Block> {
+        (0..150usize)
+            .map(|i| {
+                let mut hash = [0u8; 32];
+                hash[..8].copy_from_slice(&(i as u64 + 1).to_le_bytes());
+                hash[31] = 0x77;
+                let mut b = Block {
+                    hash,
+                    blue_score: 5_000 + i as u64,
+                    daa_score: 10_000 + 2 * i as u64,
+                    timestamp: 1_700_000_000_000 + 1000 * i as u64,
+                    coinbase_txid: [i as u8; 32],
+                    outputs: Vec::new(),
+                    actions: Vec::new(),
+                    txids: Vec::new(),
+                };
+                let r = pay(i);
+                let desc = derive_coinbase_note_desc(r, &coinbase_note_seed(&b, 0));
+                let cmx = coinbase_note_commitment_vartime(&desc, 1_000 + i as u64).unwrap().to_bytes();
+                b.outputs.push((r.to_vec(), 1_000 + i as u64, Some(cmx)));
+                b
+            })
+            .collect()
+    }
+
+    fn light_file(blocks: &[Block]) -> Vec<u8> {
+        let lbs: Vec<LightBlock> = blocks
+            .iter()
+            .map(|b| LightBlock {
+                hash: Some(b.hash),
+                blue_score: b.blue_score,
+                daa_score: b.daa_score,
+                timestamp: b.timestamp,
+                outputs: b.outputs.iter().map(|(s, v, c)| (s[..43].try_into().unwrap(), *v, *c)).collect(),
+                txs: b.txids.iter().zip(&b.actions).map(|(t, a)| (*t, a.chunks(148).map(|r| LightAction::of(&CompactActionRecord::from_bytes(r).unwrap())).collect())).collect(),
+            })
+            .collect();
+        encode(&genesis(), 9, KEEP_EVERY, &lbs).unwrap()
+    }
+
+    fn engine(sk: [u8; 32], from: [u8; 32]) -> Engine {
+        let db = WalletDb::from_seed(sk).unwrap();
+        let b = Boundary { block: hex::encode(from), daa: 1, size: 0, leaf: hex::encode([0u8; 32]), ommers: vec![] };
+        Engine::create(&hex::encode(db.fvk().to_bytes()), &serde_json::to_string(&b).unwrap(), 1).unwrap()
+    }
+
+    #[test]
+    fn a_light_segment_is_ingested_when_nothing_in_it_concerns_the_wallet() {
+        let me = [3u8; 32];
+        let stranger = address_bytes_from_seed([4u8; 32]).unwrap();
+        let from = [0xaa; 32];
+        let blocks = chain(|_| stranger);
+        let last = blocks.last().unwrap();
+        let to = Boundary { block: hex::encode(last.hash), daa: last.daa_score, size: 150, leaf: hex::encode([0u8; 32]), ommers: vec![] };
+        // The full path, hashing every leaf, for the reference tree.
+        let mut full = engine(me, from);
+        full.set_hash_every_leaf(true);
+        full.ingest(&blocks, None).unwrap();
+        let mut light = engine(me, from);
+        light.set_hash_every_leaf(true);
+        let r: serde_json::Value = serde_json::from_str(&light.segment_light(&light_file(&blocks), 9, &hex::encode(from), &serde_json::to_string(&to).unwrap()).unwrap()).unwrap();
+        assert!(r.get("needs_full").is_none(), "{r}");
+        assert_eq!(r["ingested"], 150);
+        assert_eq!(light.low(), hex::encode(last.hash), "the cursor is the segment's last block");
+        assert_eq!(light.scanned(), last.daa_score);
+        assert_eq!(light.tip_frontier(), full.tip_frontier(), "the same tree as from the full blocks");
+        assert_eq!(light.db.size(), 150);
+    }
+
+    #[test]
+    fn a_light_segment_paying_the_wallet_asks_for_the_full_segment() {
+        let me = [3u8; 32];
+        let mine = address_bytes_from_seed(me).unwrap();
+        let stranger = address_bytes_from_seed([4u8; 32]).unwrap();
+        let from = [0xaa; 32];
+        let blocks = chain(|i| if i == 120 { mine } else { stranger });
+        let last = blocks.last().unwrap();
+        let to = Boundary { block: hex::encode(last.hash), daa: last.daa_score, size: 150, leaf: hex::encode([0u8; 32]), ommers: vec![] };
+        let mut e = engine(me, from);
+        let r: serde_json::Value = serde_json::from_str(&e.segment_light(&light_file(&blocks), 9, &hex::encode(from), &serde_json::to_string(&to).unwrap()).unwrap()).unwrap();
+        assert_eq!(r["needs_full"], true);
+        assert_eq!(e.low(), hex::encode(from), "nothing ingested");
+        assert_eq!(e.db.size(), 0);
+        // The full segment then finds the coin.
+        e.ingest(&blocks, None).unwrap();
+        assert_eq!(e.db.notes().len(), 1);
     }
 }
