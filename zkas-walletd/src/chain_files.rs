@@ -579,6 +579,127 @@ fn light_entry_for<'m>(m: &'m light::LightManifest, entry: &SegmentEntry) -> Opt
     })
 }
 
+/// The leaves one published segment appends, in order, by the leaf rules every wallet runs.
+fn segment_leaves(from: &Boundary, blocks: &[RpcShieldedChainBlock]) -> Result<Vec<[u8; 32]>, String> {
+    let fs = from.frontier_state().ok_or("bad start frontier")?;
+    let mut db = kaspa_shielded_core::walletdb::WalletDb::from_frontier([0x5a; 32], &fs).ok_or("start frontier does not build a tree")?;
+    db.set_leaves_only(true);
+    db.set_borrow_tree(true);
+    for b in blocks {
+        let d = crate::decode_block(b)?;
+        db.ingest_block_compact_precomputed_with_meta(&d.coinbase, &d.compact, None);
+        if db.poisoned() {
+            return Err(format!("block {} repeats a nullifier", b.hash));
+        }
+    }
+    db.end_page();
+    (fs.size..db.size()).map(|p| db.leaf_at(p).ok_or_else(|| format!("leaf {p} missing"))).collect()
+}
+
+/// Check signed slice roots against a signed segment frontier: every ommer of `to` at or above
+/// the slice level must be the fold of the roots it covers, and the roots must cover every
+/// complete slice below `to` they claim. A single frontier binds every root below it.
+pub fn verify_slice_roots(roots: &[[u8; 32]], to: &Boundary) -> Result<(), String> {
+    use kaspa_shielded_core::slices::{check_roots_against_frontier, node_from_bytes, SLICE_LEVEL};
+    if roots.is_empty() {
+        return Ok(());
+    }
+    let fs = to.frontier_state().ok_or("bad frontier")?;
+    if (roots.len() as u64) << SLICE_LEVEL > fs.size {
+        return Err("slice roots past the newest signed frontier".into());
+    }
+    let nodes = roots.iter().map(node_from_bytes).collect::<Option<Vec<_>>>().ok_or("a slice root is not a tree node")?;
+    match check_roots_against_frontier(&nodes, SLICE_LEVEL, &fs) {
+        Ok(0) => Err("no ommer of the newest frontier is covered by the slice roots".into()),
+        Ok(_) => Ok(()),
+        Err(l) => Err(format!("slice roots disagree with the signed frontier at level {l}")),
+    }
+}
+
+/// Publish `slices-v1.json`: the root of every complete slice of `2^SLICE_LEVEL` leaves, cut from
+/// the published segments (no node), checked against the newest segment's signed frontier, and
+/// signed with `key`. Incremental: only slices past those already listed are computed.
+pub fn export_slices(out_dir: &std::path::Path, manifest: &Manifest, genesis: &RpcHash, key: Option<&secp256k1::Keypair>) -> Result<usize, String> {
+    use kaspa_shielded_core::slices::{node_from_bytes, subtree_root, SlicesManifest, SLICES_MANIFEST_FILE, SLICES_MANIFEST_VERSION, SLICE_LEVEL};
+    let path = out_dir.join(SLICES_MANIFEST_FILE);
+    let mut sm = match std::fs::read(&path) {
+        Ok(b) => serde_json::from_slice::<SlicesManifest>(&b).map_err(|e| format!("existing slices manifest: {e}"))?,
+        Err(_) => SlicesManifest { zkas_slices: SLICES_MANIFEST_VERSION, genesis: genesis.to_string(), slice_level: SLICE_LEVEL, roots: Vec::new(), signature: None },
+    };
+    if sm.slice_level != SLICE_LEVEL || sm.genesis.parse::<RpcHash>().ok().as_ref() != Some(genesis) {
+        return Err("existing slices manifest is for another network or slice size".into());
+    }
+    let mut roots = sm.roots().ok_or("existing slices manifest has a bad root")?;
+    let before = roots.len();
+    let per = 1u64 << SLICE_LEVEL;
+    let mut segs: Vec<&SegmentEntry> = manifest.segments.iter().collect();
+    segs.sort_by_key(|s| s.index);
+    let mut buf = Vec::with_capacity(per as usize);
+    let mut next = roots.len() as u64 * per;
+    let mut prev_to: Option<u64> = None;
+    let first = next;
+    for s in segs.iter().filter(|s| s.to.size > first) {
+        if let Some(p) = prev_to
+            && p != s.from.size
+        {
+            return Err(format!("segment {} does not continue the previous one", s.index));
+        }
+        if prev_to.is_none() && s.from.size > next {
+            return Err(format!("no published segment holds leaf {next}"));
+        }
+        prev_to = Some(s.to.size);
+        let file = std::fs::read(out_dir.join(&s.file)).map_err(|e| format!("segment {}: {e}", s.index))?;
+        if file.len() as u64 != s.bytes || sha256_hex(&file) != s.sha256 {
+            return Err(format!("segment {}: the file does not match the manifest", s.index));
+        }
+        let leaves = segment_leaves(&s.from, &decode_segment(&file, genesis, s.index)?)?;
+        if leaves.len() as u64 != s.to.size - s.from.size {
+            return Err(format!("segment {}: {} leaves, the manifest says {}", s.index, leaves.len(), s.to.size - s.from.size));
+        }
+        for (i, leaf) in leaves.iter().enumerate() {
+            if s.from.size + (i as u64) < next {
+                continue;
+            }
+            buf.push(node_from_bytes(leaf).ok_or("a leaf is not a tree node")?);
+            if buf.len() as u64 == per {
+                roots.push(subtree_root(&buf, SLICE_LEVEL).ok_or("slice root")?.to_bytes());
+                buf.clear();
+                next += per;
+            }
+        }
+    }
+    if roots.len() == before {
+        return Ok(0);
+    }
+    let newest = segs.last().ok_or("no segments")?;
+    verify_slice_roots(&roots, &newest.to).map_err(|e| format!("not published: {e}"))?;
+    sm.roots = roots.iter().map(hex::encode).collect();
+    sm.signature = None;
+    sm.signature = key.map(|k| hex::encode(secp256k1::SECP256K1.sign_schnorr(&schnorr_digest(&sm.signing_payload()), k).as_ref()));
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, serde_json::to_vec_pretty(&sm).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+    std::fs::rename(&tmp, &path).map_err(|e| e.to_string())?;
+    log::info!("slices: {} complete slice root(s) published ({} new)", roots.len(), roots.len() - before);
+    Ok(roots.len() - before)
+}
+
+/// [`export_slices`] and [`export_light`] for the segments `out_dir` already holds, signed with
+/// `ZKAS_CHAIN_FILES_KEY` when set. No node.
+pub fn export_offline(out_dir: &std::path::Path) -> Result<(), String> {
+    let genesis = RpcHash::from_bytes(kaspa_consensus_core::config::params::MAINNET_PARAMS.genesis.hash.as_bytes());
+    let manifest: Manifest =
+        serde_json::from_slice(&std::fs::read(out_dir.join(MANIFEST_FILE)).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+    manifest.check(&genesis)?;
+    let key = publisher_key_from_env()?;
+    let t0 = std::time::Instant::now();
+    let n = export_slices(out_dir, &manifest, &genesis, key.as_ref())?;
+    log::info!("slices: {n} new in {:.0} s", t0.elapsed().as_secs_f64());
+    let t0 = std::time::Instant::now();
+    let n = export_light(out_dir, &manifest, &genesis, key.as_ref())?;
+    log::info!("light files: {n} new in {:.0} s", t0.elapsed().as_secs_f64());
+    Ok(())
+}
+
 /// Cut the light file of one published segment and check it reads back as the segment's blocks.
 pub fn light_file_of(genesis: &RpcHash, index: u64, blocks: &[RpcShieldedChainBlock]) -> Result<Vec<u8>, String> {
     let lbs = blocks.iter().map(light_block).collect::<Result<Vec<_>, _>>()?;
@@ -915,6 +1036,12 @@ pub async fn export(node: &str, out_dir: &std::path::Path, max_new: usize) -> Re
     if let Err(e) = crate::chain_details::export_tail_details(&client, out_dir, &manifest, &genesis, key.as_ref(), tip).await {
         log::warn!("chain details: {e}");
     }
+    // The roots of every complete slice (needs no node). Best effort.
+    match export_slices(out_dir, &manifest, &genesis, key.as_ref()) {
+        Ok(0) => {}
+        Ok(n) => log::info!("slices: {n} new root(s) published"),
+        Err(e) => log::warn!("slices: {e}"),
+    }
     // The light form of every segment (needs no node). Best effort, like the details.
     match export_light(out_dir, &manifest, &genesis, key.as_ref()) {
         Ok(0) => {}
@@ -1067,6 +1194,8 @@ pub struct ChainFiles {
     light_failed: Mutex<Option<std::time::Instant>>,
     /// Pages served from light files.
     pub light_pages: AtomicU64,
+    /// The signed slice roots (`slices-v1.json`), checked against the newest signed frontier.
+    slice_roots: tokio::sync::Mutex<Option<(std::time::Instant, Arc<Vec<[u8; 32]>>)>>,
 }
 
 /// One detail chunk held in memory, by its file's SHA-256 (a tail chunk and the chunk that
@@ -1162,6 +1291,7 @@ impl ChainFiles {
             light_manifest: tokio::sync::Mutex::new(None),
             light_failed: Mutex::new(None),
             light_pages: AtomicU64::new(0),
+            slice_roots: tokio::sync::Mutex::new(None),
         })
     }
 
@@ -1241,6 +1371,49 @@ impl ChainFiles {
         }
         *self.light_failed.lock().unwrap() = Some(std::time::Instant::now());
         m.as_ref().map(|(_, man)| man.clone())
+    }
+
+    /// The roots of every complete slice, from the first mirror serving a manifest that is signed
+    /// (over HTTP), for this network, and agrees with the newest signed segment frontier.
+    /// `None` while none is published or the light files are off.
+    pub async fn slice_roots(&self) -> Option<Arc<Vec<[u8; 32]>>> {
+        use kaspa_shielded_core::slices::{SlicesManifest, MAX_SLICES_MANIFEST_BYTES, SLICES_MANIFEST_FILE, SLICES_MANIFEST_VERSION, SLICE_LEVEL};
+        if !self.light_enabled() || self.is_disabled() {
+            return None;
+        }
+        let mut held = self.slice_roots.lock().await;
+        if let Some((at, r)) = held.as_ref()
+            && at.elapsed() < MANIFEST_TTL
+        {
+            return Some(r.clone());
+        }
+        let man = self.manifest().await?;
+        let newest = man.segments.iter().max_by_key(|s| s.index)?.to.clone();
+        for base in &self.bases {
+            let got = async {
+                let b = self.get_from(base, SLICES_MANIFEST_FILE, MAX_SLICES_MANIFEST_BYTES).await?;
+                let m = serde_json::from_slice::<SlicesManifest>(&b).map_err(|e| e.to_string())?;
+                if m.zkas_slices != SLICES_MANIFEST_VERSION || m.slice_level != SLICE_LEVEL || m.genesis.parse::<RpcHash>().ok() != Some(self.genesis) {
+                    return Err("slices manifest for another version, size or network".to_string());
+                }
+                if is_http(base) {
+                    verify_payload(&m.signing_payload(), m.signature.as_deref(), PUBLISHER_KEYS)?;
+                }
+                let roots = m.roots().ok_or("bad root")?;
+                verify_slice_roots(&roots, &newest)?;
+                Ok::<_, String>(roots)
+            }
+            .await;
+            match got {
+                Ok(r) => {
+                    let r = Arc::new(r);
+                    *held = Some((std::time::Instant::now(), r.clone()));
+                    return Some(r);
+                }
+                Err(e) => log::debug!("slices: manifest from {base} not used ({e})"),
+            }
+        }
+        held.as_ref().map(|(_, r)| r.clone())
     }
 
     /// One light file's bytes, matching its manifest entry: disk cache, then the mirrors in order.

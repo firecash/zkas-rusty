@@ -5611,10 +5611,23 @@ impl WalletEntry {
         // are kept until then: a note found mid-segment, or files that stop serving, end the
         // borrowing and the tree is rebuilt from them (at most one segment's worth) just below.
         // No shared tree only: a hosted daemon borrows from that instead.
+        // Slice witnesses (light files with published slice roots): a wallet holding notes needs
+        // no tree of its own through a segment either. Its notes are witnessed from their slices
+        // once its base rolls past them at a segment end (`rebase_freezing_notes`, below); until
+        // then from the leaves it still holds, which borrowing keeps.
+        let slice_mode = shared_tree_covers == 0 && {
+            let files = cache.lock().await.files.clone();
+            match files {
+                Some(f) if f.light_enabled() => match f.slice_roots().await {
+                    Some(r) => self.db.set_slice_roots(r.as_ref().clone()) || self.db.slice_roots_len() > 0,
+                    None => false,
+                },
+                _ => false,
+            }
+        };
         let files_cover = shared_tree_covers == 0
             && !self.db.is_leaves_only()
-            && self.db.notes().is_empty()
-            && self.db.pending_spends().is_empty()
+            && (slice_mode || (self.db.notes().is_empty() && self.db.pending_spends().is_empty()))
             && match cache.lock().await.files.clone() {
                 Some(f) => f.covers(&self.low),
                 None => false,
@@ -6302,6 +6315,17 @@ impl WalletEntry {
                 }
                 if let Some(fs) = fs {
                     self.db.adopt_tip_frontier(&fs);
+                }
+            }
+            // At a signed segment end, a wallet with slice roots drops the leaves behind it,
+            // keeping its notes' in-slice siblings instead (`WalletDb::rebase_freezing_notes`). Its
+            // memory is then about one segment of leaves, however old its oldest coin.
+            if advanced && slice_mode && !self.build_in_flight && self.db.tree_is_valid() {
+                if let Some(fs) = cache.lock().await.files.clone().and_then(|f| f.frontier_at(&self.low)) {
+                    match self.db.rebase_freezing_notes(&fs) {
+                        Ok(n) => log::debug!("wallet {}: base at {} (segment end), {n} note(s) witnessed from their slices", log_pseudonym(token), fs.size),
+                        Err(why) => log::debug!("wallet {}: base not moved at {} ({why})", log_pseudonym(token), fs.size),
+                    }
                 }
             }
             if advanced && !self.build_in_flight {

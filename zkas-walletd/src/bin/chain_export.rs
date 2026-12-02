@@ -33,6 +33,19 @@ async fn main() {
         println!("{}", kp.x_only_public_key().0);
         return;
     }
+    // `chain_export offline <out dir>`: the light files and slice roots of every published
+    // segment, cut from the files alone (no node). For a backfill, or a mirror that has the files.
+    if a.get(1).map(String::as_str) == Some("offline") {
+        let Some(dir) = a.get(2) else {
+            eprintln!("usage: chain_export offline <out dir>");
+            std::process::exit(2);
+        };
+        if let Err(e) = zkas_walletd::chain_files::export_offline(std::path::Path::new(dir)) {
+            log::error!("chain_export offline: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
     if a.len() < 3 {
         eprintln!("usage: chain_export <node host:port> <out dir> [max new segments]");
         std::process::exit(2);
