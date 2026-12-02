@@ -3408,6 +3408,7 @@ impl WalletDb {
                 n.position < self.base_size
                     && !self.witnesses.iter().any(|(p, _)| *p == n.position)
                     && !self.shared_floor.is_some_and(|f| n.position >= f)
+                    && !self.frozen.contains_key(&n.position)
             })
             .collect()
     }
@@ -6500,6 +6501,7 @@ mod tests {
         check(&sliced);
         let restored = WalletDb::from_checkpoint(mine, &sliced.to_checkpoint()).expect("restores");
         assert_eq!(restored.frozen_count(), 3);
+        assert!(restored.stranded_notes().is_empty(), "a note witnessed from its slice is not stranded");
         check(&restored);
         let mut more = WalletDb::from_checkpoint(mine, &sliced.to_checkpoint()).unwrap();
         assert!(more.set_slice_roots(roots.clone()));
