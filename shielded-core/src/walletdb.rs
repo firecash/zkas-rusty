@@ -1987,7 +1987,9 @@ impl WalletDb {
     fn ingest_bundles_compact(&mut self, txs: &[Vec<CompactActionRecord>], meta: Option<&BlockMeta>) {
         let mut pruned_change = false;
         for (bi, records) in txs.iter().enumerate() {
-            if records.iter().any(|a| self.nf_contains(&a.nullifier)) {
+            // A light record's nullifier is a prefix (see `crate::light::is_padded_nullifier`):
+            // not the nullifier, so it is neither checked nor recorded here.
+            if records.iter().any(|a| !crate::light::is_padded_nullifier(&a.nullifier) && self.nf_contains(&a.nullifier)) {
                 self.poisoned = true;
                 continue;
             }
@@ -2028,7 +2030,9 @@ impl WalletDb {
             }
             for (i, rec) in records.iter().enumerate() {
                 self.forget_spent_owned(&rec.nullifier, &mut pruned_change);
-                self.nf_insert(&rec.nullifier);
+                if !crate::light::is_padded_nullifier(&rec.nullifier) {
+                    self.nf_insert(&rec.nullifier);
+                }
 
                 let Some(cmx) = Option::<ExtractedNoteCommitment>::from(ExtractedNoteCommitment::from_bytes(&rec.cmx)) else {
                     continue;
@@ -3628,6 +3632,31 @@ impl WalletDb {
             }
         }
         self.predecrypted = Some(map);
+    }
+
+    /// The actions of a light page (see [`crate::light`]) this wallet must read whole: those the
+    /// light filter cannot rule out as notes to it, and those whose nullifier prefix is one of
+    /// its own notes' (unspent or parked in a pending spend). Ascending indices into `actions`.
+    /// Empty for a leaves-only wallet, which owns nothing.
+    pub fn light_hits(&self, actions: &[CompactActionRecord], epks: Option<&[Option<pasta_curves::pallas::Point>]>) -> Vec<usize> {
+        if self.leaves_only {
+            return Vec::new();
+        }
+        let mut hits = crate::wallet::light_filter(&self.ivk, self.agree_scalar.as_ref(), actions, epks);
+        if !self.owned_nfs.is_empty() {
+            let mine: HashSet<[u8; crate::light::NF_BYTES]> =
+                self.owned_nfs.iter().map(|n| n[..crate::light::NF_BYTES].try_into().expect("8 bytes")).collect();
+            hits.extend(actions.iter().enumerate().filter(|(_, r)| mine.contains(&r.nullifier[..crate::light::NF_BYTES])).map(|(i, _)| i));
+            hits.sort_unstable();
+            hits.dedup();
+        }
+        hits
+    }
+
+    /// Whether a coinbase output to `recipient` would be this wallet's (the address test of
+    /// [`Self::recover_coinbase_note`]): a light page holding one is read whole from the node.
+    pub fn is_coinbase_recipient(&self, recipient: &[u8; 43]) -> bool {
+        !self.leaves_only && (recipient == &self.my_address || self.known_addresses.contains(recipient))
     }
 
     /// A detached copy of what trial-decrypting a page for this wallet needs, so pages can be

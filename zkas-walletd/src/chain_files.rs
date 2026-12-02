@@ -22,10 +22,18 @@
 //! reorder anything. In this first form the wallet still builds its own tree from the leaves,
 //! so its checkpoints and spends are verified against the node exactly as before.
 //!
+//! **Light files.** Beside each segment the exporter publishes its light form
+//! (`kaspa_shielded_core::light`, listed in the signed `light-v1.json`): every commitment and
+//! ephemeral key, nullifiers cut to 8 bytes, ciphertexts to 12, one block hash per 100 blocks;
+//! ~40% of the segment. An engine on a device reads those ([`ChainFiles::set_light`]); a window
+//! of 100 blocks that may pay or spend one of its wallets is read again from the node, whole.
+//!
 //! Everything here is optional: a missing manifest, a bad file, a cursor no segment covers or
 //! a Tor-routed engine (the file fetch must not bypass the proxy) all fall back to the node.
 
 use kaspa_rpc_core::{GetShieldedBlocksResponse, RpcHash, RpcShieldedChainBlock, RpcShieldedCoinbaseOutput};
+use kaspa_shielded_core::light;
+use kaspa_shielded_core::wallet::CompactActionRecord;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -469,6 +477,198 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
     Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// The light form of a chain block (see `kaspa_shielded_core::light`). A coinbase script shorter
+/// than 43 bytes is refused, as `decode_block` refuses it; a longer one keeps its first 43 bytes,
+/// which is all consensus reads.
+pub fn light_block(b: &RpcShieldedChainBlock) -> Result<light::LightBlock, String> {
+    let mut outputs = Vec::with_capacity(b.coinbase_outputs.len());
+    for (i, o) in b.coinbase_outputs.iter().enumerate() {
+        let r: [u8; light::RECIPIENT_LEN] = o
+            .script_public_key
+            .get(..light::RECIPIENT_LEN)
+            .and_then(|s| s.try_into().ok())
+            .ok_or_else(|| format!("block {}: coinbase output {i} has a {}-byte script", b.hash, o.script_public_key.len()))?;
+        outputs.push((r, o.value, o.commitment));
+    }
+    let mut txs = Vec::with_capacity(b.accepted_actions.len());
+    for (i, blob) in b.accepted_actions.iter().enumerate() {
+        if blob.len() % CompactActionRecord::SERIALIZED_LEN != 0 {
+            return Err(format!("block {}: accepted tx {i} carries a malformed action blob", b.hash));
+        }
+        let actions = blob
+            .chunks_exact(CompactActionRecord::SERIALIZED_LEN)
+            .map(|c| CompactActionRecord::from_bytes(c).map(|r| light::LightAction::of(&r)))
+            .collect::<Option<Vec<_>>>()
+            .ok_or_else(|| format!("block {}: accepted tx {i} undecodable", b.hash))?;
+        txs.push((b.accepted_txids.get(i).map(|t| t.as_bytes()).unwrap_or([0u8; 32]), actions));
+    }
+    Ok(light::LightBlock {
+        hash: Some(b.hash.as_bytes()),
+        blue_score: b.blue_score,
+        daa_score: b.daa_score,
+        timestamp: b.timestamp,
+        outputs,
+        txs,
+    })
+}
+
+/// A light block as the node would page it, with what the light file does not carry set to zero:
+/// the hash of a block whose hash is not kept, the coinbase txid, the dropped nullifier and
+/// ciphertext bytes (`LightAction::padded`). Only ever ingested where no wallet can be paid or
+/// spent ([`ChainFiles::page_ext`], `sync_chunk`).
+pub fn rpc_block_of_light(lb: &light::LightBlock) -> RpcShieldedChainBlock {
+    RpcShieldedChainBlock {
+        hash: RpcHash::from_bytes(lb.hash.unwrap_or([0u8; 32])),
+        blue_score: lb.blue_score,
+        daa_score: lb.daa_score,
+        timestamp: lb.timestamp,
+        coinbase_txid: RpcHash::from_bytes([0u8; 32]),
+        coinbase_outputs: lb
+            .outputs
+            .iter()
+            .map(|(r, v, c)| RpcShieldedCoinbaseOutput { script_public_key: r.to_vec(), value: *v, commitment: *c })
+            .collect(),
+        accepted_actions: lb.txs.iter().map(|(_, a)| a.iter().flat_map(|x| x.padded().to_bytes()).collect()).collect(),
+        accepted_txids: lb.txs.iter().map(|(t, _)| RpcHash::from_bytes(*t)).collect(),
+    }
+}
+
+/// `light_block(b).digest()`, or `None` for a block the light form refuses.
+pub fn light_digest(b: &RpcShieldedChainBlock) -> Option<[u8; 32]> {
+    light_block(b).ok().map(|l| l.digest())
+}
+
+fn schnorr_digest(payload: &[u8]) -> secp256k1::Message {
+    let d: [u8; 32] = Sha256::digest(payload).into();
+    secp256k1::Message::from_digest(d)
+}
+
+fn verify_payload(payload: &[u8], sig: Option<&str>, keys: &[&str]) -> Result<(), String> {
+    let sig = sig.ok_or("manifest is not signed")?;
+    let sig = hex::decode(sig).map_err(|_| "manifest signature is not hex".to_string())?;
+    let sig = secp256k1::schnorr::Signature::from_slice(&sig).map_err(|e| format!("manifest signature: {e}"))?;
+    let msg = schnorr_digest(payload);
+    for k in keys {
+        let Ok(pk) = k.parse::<secp256k1::XOnlyPublicKey>() else { continue };
+        if secp256k1::SECP256K1.verify_schnorr(&sig, &msg, &pk).is_ok() {
+            return Ok(());
+        }
+    }
+    Err("manifest signature does not match the publisher key".into())
+}
+
+/// A light manifest a client may use: this network, this version, and — fetched over HTTP —
+/// signed by the publisher.
+pub fn verify_light_manifest(m: &light::LightManifest, genesis: &RpcHash, signed: bool) -> Result<(), String> {
+    if m.zkas_light_files != light::LIGHT_MANIFEST_VERSION {
+        return Err(format!("unsupported light manifest version {}", m.zkas_light_files));
+    }
+    if m.genesis.parse::<RpcHash>().ok().as_ref() != Some(genesis) {
+        return Err("light manifest is for another network".into());
+    }
+    if signed {
+        verify_payload(&m.signing_payload(), m.signature.as_deref(), PUBLISHER_KEYS)?;
+    }
+    Ok(())
+}
+
+/// The light entry that may stand in for `entry`: cut from exactly that segment file.
+fn light_entry_for<'m>(m: &'m light::LightManifest, entry: &SegmentEntry) -> Option<&'m light::LightEntry> {
+    m.entry(entry.index).filter(|l| {
+        l.segment_sha256 == entry.sha256 && l.blocks == entry.blocks && l.to_block == entry.to.block && l.from_block == entry.from.block
+    })
+}
+
+/// Cut the light file of one published segment and check it reads back as the segment's blocks.
+pub fn light_file_of(genesis: &RpcHash, index: u64, blocks: &[RpcShieldedChainBlock]) -> Result<Vec<u8>, String> {
+    let lbs = blocks.iter().map(light_block).collect::<Result<Vec<_>, _>>()?;
+    let bytes = light::encode(&genesis.as_bytes(), index, light::KEEP_EVERY, &lbs)?;
+    let back = light::LightSegment::parse(&bytes, &genesis.as_bytes(), index)?;
+    if back.len() != lbs.len() {
+        return Err("light file reads back with another block count".into());
+    }
+    for (i, l) in lbs.iter().enumerate() {
+        let got = back.block(i).ok_or_else(|| format!("light block {i} does not read back"))?;
+        if got.digest() != l.digest() || (back.keeps_hash(i) && got.hash != l.hash) {
+            return Err(format!("light block {i} reads back differently"));
+        }
+    }
+    Ok(bytes)
+}
+
+/// Publish the light file of every segment in `manifest` that has none yet (or whose segment
+/// changed), signing `light-v1.json` with `key`. Needs no node: each is cut from the published,
+/// verified segment file. Returns how many were written.
+pub fn export_light(out_dir: &std::path::Path, manifest: &Manifest, genesis: &RpcHash, key: Option<&secp256k1::Keypair>) -> Result<usize, String> {
+    let path = out_dir.join(light::LIGHT_MANIFEST_FILE);
+    let mut lm = match std::fs::read(&path) {
+        Ok(b) => serde_json::from_slice::<light::LightManifest>(&b).map_err(|e| format!("existing light manifest: {e}"))?,
+        Err(_) => light::LightManifest { zkas_light_files: light::LIGHT_MANIFEST_VERSION, genesis: genesis.to_string(), segments: Vec::new(), signature: None },
+    };
+    verify_light_manifest(&lm, genesis, false)?;
+    let write = |lm: &mut light::LightManifest| -> Result<(), String> {
+        lm.segments.sort_by_key(|e| e.index);
+        lm.signature = key.map(|k| hex::encode(secp256k1::SECP256K1.sign_schnorr(&schnorr_digest(&lm.signing_payload()), k).as_ref()));
+        let tmp = path.with_extension("json.tmp");
+        std::fs::write(&tmp, serde_json::to_vec_pretty(lm).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+        std::fs::rename(&tmp, &path).map_err(|e| e.to_string())
+    };
+    // Re-sign a manifest another key (or none) signed, as `export` does for the segment manifest.
+    if let Some(k) = key {
+        let pk = k.x_only_public_key().0.to_string();
+        if verify_payload(&lm.signing_payload(), lm.signature.as_deref(), &[pk.as_str()]).is_err() && !lm.segments.is_empty() {
+            write(&mut lm)?;
+        }
+    }
+    let mut written = 0usize;
+    for s in &manifest.segments {
+        if light_entry_for(&lm, s).is_some() {
+            continue;
+        }
+        let t0 = std::time::Instant::now();
+        let file = std::fs::read(out_dir.join(&s.file)).map_err(|e| format!("segment {}: {e}", s.index))?;
+        if file.len() as u64 != s.bytes || sha256_hex(&file) != s.sha256 {
+            return Err(format!("segment {}: the file does not match the manifest", s.index));
+        }
+        let blocks = decode_segment(&file, genesis, s.index)?;
+        let bytes = light_file_of(genesis, s.index, &blocks).map_err(|e| format!("segment {}: {e}", s.index))?;
+        let sha = sha256_hex(&bytes);
+        let name = format!("lgt-{:06}-{}.zkl", s.index, &sha[..16]);
+        let tmp = out_dir.join(format!("{name}.tmp"));
+        std::fs::write(&tmp, &bytes).map_err(|e| e.to_string())?;
+        std::fs::rename(&tmp, out_dir.join(&name)).map_err(|e| e.to_string())?;
+        lm.segments.retain(|e| e.index != s.index);
+        lm.segments.push(light::LightEntry {
+            index: s.index,
+            file: name,
+            sha256: sha,
+            bytes: bytes.len() as u64,
+            blocks: s.blocks,
+            keep_every: light::KEEP_EVERY,
+            segment_sha256: s.sha256.clone(),
+            from_block: s.from.block.clone(),
+            to_block: s.to.block.clone(),
+        });
+        log::info!(
+            "light files: segment {} written: {} KB of {} KB ({:.0}%), {:.1} s",
+            s.index,
+            bytes.len() / 1024,
+            s.bytes / 1024,
+            100.0 * bytes.len() as f64 / s.bytes.max(1) as f64,
+            t0.elapsed().as_secs_f64()
+        );
+        written += 1;
+        // A manifest every few files: a long backfill that stops loses little.
+        if written % 16 == 0 {
+            write(&mut lm)?;
+        }
+    }
+    if written > 0 {
+        write(&mut lm)?;
+    }
+    Ok(written)
+}
+
 /// Re-ingest `blocks` with the wallet's own leaf rules (a leaves-only `WalletDb` started at
 /// `from`) and require the resulting tree to be exactly `to`. This is what makes a segment
 /// publishable: its content reproduces the node's own frontiers under the code every wallet runs.
@@ -715,6 +915,12 @@ pub async fn export(node: &str, out_dir: &std::path::Path, max_new: usize) -> Re
     if let Err(e) = crate::chain_details::export_tail_details(&client, out_dir, &manifest, &genesis, key.as_ref(), tip).await {
         log::warn!("chain details: {e}");
     }
+    // The light form of every segment (needs no node). Best effort, like the details.
+    match export_light(out_dir, &manifest, &genesis, key.as_ref()) {
+        Ok(0) => {}
+        Ok(n) => log::info!("light files: {n} segment(s) published"),
+        Err(e) => log::warn!("light files: {e}"),
+    }
     Ok(written)
 }
 
@@ -777,7 +983,11 @@ struct Loaded {
     index: u64,
     from: RpcHash,
     to: RpcHash,
+    from_daa: u64,
     to_daa: u64,
+    /// The light form, when that is what was loaded (`body` and `offsets` are then empty and
+    /// `pos` holds only the kept hashes).
+    light: Option<light::LightSegment>,
     /// The signed tree frontier after `to` (see [`ChainFiles::frontier_at`]).
     to_frontier: Option<kaspa_shielded_core::tree::FrontierState>,
     body: Vec<u8>,
@@ -791,9 +1001,15 @@ struct Loaded {
 
 impl Loaded {
     fn len(&self) -> usize {
-        self.offsets.len()
+        match &self.light {
+            Some(l) => l.len(),
+            None => self.offsets.len(),
+        }
     }
     fn block(&self, i: usize) -> Option<RpcShieldedChainBlock> {
+        if let Some(l) = &self.light {
+            return l.block(i).map(|b| rpc_block_of_light(&b));
+        }
         let mut r = Reader { b: &self.body, at: *self.offsets.get(i)? };
         read_block(&mut r).ok()
     }
@@ -844,6 +1060,13 @@ pub struct ChainFiles {
     /// The last few detail chunks read, by `(segment, chunk)`: a wallet completing several
     /// rows of one hour reads that hour once.
     detail_chunks: Mutex<VecDeque<HeldChunk>>,
+    /// Read the light form of a segment where one is published ([`Self::set_light`]).
+    light: std::sync::atomic::AtomicBool,
+    /// The signed light manifest, cached like `manifest`.
+    light_manifest: tokio::sync::Mutex<Option<(std::time::Instant, Arc<light::LightManifest>)>>,
+    light_failed: Mutex<Option<std::time::Instant>>,
+    /// Pages served from light files.
+    pub light_pages: AtomicU64,
 }
 
 /// One detail chunk held in memory, by its file's SHA-256 (a tail chunk and the chunk that
@@ -935,6 +1158,10 @@ impl ChainFiles {
             details: tokio::sync::Mutex::new(None),
             details_failed: Mutex::new(None),
             detail_chunks: Mutex::new(VecDeque::new()),
+            light: std::sync::atomic::AtomicBool::new(false),
+            light_manifest: tokio::sync::Mutex::new(None),
+            light_failed: Mutex::new(None),
+            light_pages: AtomicU64::new(0),
         })
     }
 
@@ -970,6 +1197,81 @@ impl ChainFiles {
         }
         *self.details_failed.lock().unwrap() = Some(std::time::Instant::now());
         m.as_ref().map(|(_, man)| man.clone())
+    }
+
+    /// Read light files where they are published (an engine on a device: phone, desktop). Off by
+    /// default: a daemon serving many wallets reads the full segments, whose pages every wallet
+    /// shares, rather than each of them re-reading its own windows from the node.
+    pub fn set_light(&self, on: bool) {
+        self.light.store(on, Ordering::Relaxed);
+    }
+
+    pub fn light_enabled(&self) -> bool {
+        self.light.load(Ordering::Relaxed)
+    }
+
+    /// The light manifest, from the first mirror serving a usable one (signed, over HTTP).
+    async fn light_manifest(&self) -> Option<Arc<light::LightManifest>> {
+        let mut m = self.light_manifest.lock().await;
+        if let Some((at, man)) = m.as_ref()
+            && at.elapsed() < MANIFEST_TTL
+        {
+            return Some(man.clone());
+        }
+        if self.light_failed.lock().unwrap().is_some_and(|at| at.elapsed() < MANIFEST_RETRY) {
+            return m.as_ref().map(|(_, man)| man.clone());
+        }
+        for base in &self.bases {
+            let got = async {
+                let b = self.get_from(base, light::LIGHT_MANIFEST_FILE, light::MAX_LIGHT_MANIFEST_BYTES).await?;
+                let man = serde_json::from_slice::<light::LightManifest>(&b).map_err(|e| e.to_string())?;
+                verify_light_manifest(&man, &self.genesis, is_http(base))?;
+                Ok::<_, String>(man)
+            }
+            .await;
+            match got {
+                Ok(man) => {
+                    let man = Arc::new(man);
+                    *m = Some((std::time::Instant::now(), man.clone()));
+                    *self.light_failed.lock().unwrap() = None;
+                    return Some(man);
+                }
+                Err(e) => log::debug!("light files: manifest from {base} not used ({e})"),
+            }
+        }
+        *self.light_failed.lock().unwrap() = Some(std::time::Instant::now());
+        m.as_ref().map(|(_, man)| man.clone())
+    }
+
+    /// One light file's bytes, matching its manifest entry: disk cache, then the mirrors in order.
+    async fn fetch_light(&self, entry: &light::LightEntry) -> Result<Vec<u8>, String> {
+        let ok = |b: &[u8]| b.len() as u64 == entry.bytes && sha256_hex(b) == entry.sha256;
+        if let Some(dir) = self.cache_dir.as_ref()
+            && let Ok(b) = tokio::fs::read(dir.join(&entry.file)).await
+        {
+            if ok(&b) {
+                return Ok(b);
+            }
+            let _ = tokio::fs::remove_file(dir.join(&entry.file)).await;
+        }
+        let mut last = String::from("no mirrors configured");
+        for base in &self.bases {
+            match self.get_from(base, &entry.file, entry.bytes.min(light::MAX_LIGHT_BYTES)).await {
+                Ok(b) if ok(&b) => {
+                    if is_http(base) {
+                        self.bytes_downloaded.fetch_add(b.len() as u64, Ordering::Relaxed);
+                        *self.fetches.lock().unwrap().entry(entry.index).or_insert(0) += 1;
+                    }
+                    return Ok(b);
+                }
+                Ok(b) => {
+                    self.bytes_downloaded.fetch_add(b.len() as u64, Ordering::Relaxed);
+                    last = format!("{base} served a light file that does not match the manifest");
+                }
+                Err(e) => last = e,
+            }
+        }
+        Err(last)
     }
 
     /// Whether published details cover transactions accepted at DAA `daa`.
@@ -1239,6 +1541,15 @@ impl ChainFiles {
     }
 
     pub fn page(&self, low: RpcHash, limit: u64) -> Option<GetShieldedBlocksResponse> {
+        self.page_ext(low, limit).map(|p| p.0)
+    }
+
+    /// [`Self::page`], and whether the page came from a light file. A light page ends at a block
+    /// whose hash the file keeps (every `KEEP_EVERY`-th and the segment's last), so the cursor
+    /// after it is a real block; its other blocks carry the zero hash, and its records only what
+    /// a light file holds (`rpc_block_of_light`). `None` when fewer than `limit` blocks reach a
+    /// kept hash: the node serves that page.
+    pub fn page_ext(&self, low: RpcHash, limit: u64) -> Option<(GetShieldedBlocksResponse, bool)> {
         if self.is_disabled() || self.is_paused() {
             return None;
         }
@@ -1261,9 +1572,14 @@ impl ChainFiles {
         let (mut seg, mut at) = find(&low)?;
         let now_ms = self.now_ms();
         seg.used_ms.store(now_ms, Ordering::Relaxed);
-        let mut blocks = Vec::with_capacity(limit as usize);
+        let mut blocks = Vec::with_capacity(limit.min(4096) as usize);
+        // Index (in `blocks`) of the last block whose hash a light segment keeps.
+        let mut last_kept: Option<usize> = None;
         while (blocks.len() as u64) < limit {
             if at < seg.len() {
+                if seg.light.as_ref().is_some_and(|l| l.keeps_hash(at)) {
+                    last_kept = Some(blocks.len());
+                }
                 blocks.push(seg.block(at)?);
                 at += 1;
                 continue;
@@ -1285,11 +1601,38 @@ impl ChainFiles {
                 None => break,
             }
         }
+        let light = seg.light.is_some();
+        if light {
+            blocks.truncate(last_kept.map_or(0, |k| k + 1));
+        }
         if blocks.is_empty() {
             return None;
         }
         self.pages_served.fetch_add(1, Ordering::Relaxed);
-        Some(GetShieldedBlocksResponse { blocks, reorged: false, sink_blue_score: sink })
+        if light {
+            self.light_pages.fetch_add(1, Ordering::Relaxed);
+        }
+        Some((GetShieldedBlocksResponse { blocks, reorged: false, sink_blue_score: sink }, light))
+    }
+
+    /// A cursor inside a light segment at a block whose hash the file does not keep (a wallet
+    /// that stopped there reading the node): how many blocks the node should page so the page ends
+    /// at the next kept hash, after which the light file serves again. `low_daa` is the cursor's
+    /// DAA score (unique on the selected chain); the node's page confirms the junction, because a
+    /// light page is only served from a kept hash it actually ended at.
+    pub fn align_limit(&self, low: &RpcHash, low_daa: u64) -> Option<u64> {
+        if self.is_disabled() || self.is_paused() {
+            return None;
+        }
+        let loaded = self.loaded.lock().unwrap();
+        if loaded.iter().any(|s| &s.from == low || s.pos.contains_key(low)) {
+            return None;
+        }
+        let s = loaded.iter().find(|s| s.light.is_some() && s.from_daa < low_daa && low_daa < s.to_daa)?;
+        let l = s.light.as_ref()?;
+        let i = l.index_of_daa(low_daa)?;
+        let next = (i + 1..l.len()).find(|&k| l.keeps_hash(k))?;
+        Some((next - i) as u64)
     }
 
     /// Will the next page after `low` come from the files? True when a loaded segment holds
@@ -1329,7 +1672,10 @@ impl ChainFiles {
     /// Decoded segments held right now and their bytes (file bodies plus the per-block index).
     pub fn loaded_bytes(&self) -> (usize, usize) {
         let loaded = self.loaded.lock().unwrap();
-        let bytes = loaded.iter().map(|l| l.body.capacity() + l.offsets.capacity() * 8 + l.pos.capacity() * 48).sum();
+        let bytes = loaded
+            .iter()
+            .map(|l| l.body.capacity() + l.offsets.capacity() * 8 + l.pos.capacity() * 48 + l.light.as_ref().map_or(0, |s| s.heap_bytes()))
+            .sum();
         (loaded.len(), bytes)
     }
 
@@ -1400,6 +1746,13 @@ impl ChainFiles {
     }
 
     async fn load(&self, entry: &SegmentEntry) -> Result<usize, String> {
+        if self.light_enabled() {
+            match self.load_light(entry).await {
+                Ok(Some(n)) => return Ok(n),
+                Ok(None) => {}
+                Err(e) => log::warn!("light files: segment {} not used ({e}); reading the full segment", entry.index),
+            }
+        }
         let bytes = self.fetch_segment(entry).await?;
         let genesis = self.genesis;
         let index = entry.index;
@@ -1420,7 +1773,9 @@ impl ChainFiles {
             index,
             from: entry.from.hash().ok_or("bad start hash")?,
             to: entry.to.hash().ok_or("bad end hash")?,
+            from_daa: entry.from.daa,
             to_daa: entry.to.daa,
+            light: None,
             to_frontier: entry.to.frontier_state(),
             body,
             offsets,
@@ -1432,6 +1787,46 @@ impl ChainFiles {
         insert_bounded(&mut loaded, seg, if self.all_local() { LOCAL_LOADED_SEGMENTS } else { self.remote_cap });
         self.segments_loaded.fetch_add(1, Ordering::Relaxed);
         Ok(n)
+    }
+}
+
+impl ChainFiles {
+    /// Load the light form of `entry` when the light manifest lists one cut from exactly that
+    /// segment. `Ok(None)`: none published; the caller loads the full segment.
+    async fn load_light(&self, entry: &SegmentEntry) -> Result<Option<usize>, String> {
+        let Some(lm) = self.light_manifest().await else { return Ok(None) };
+        let Some(le) = light_entry_for(&lm, entry).cloned() else { return Ok(None) };
+        let bytes = self.fetch_light(&le).await?;
+        let genesis = self.genesis.as_bytes();
+        let index = entry.index;
+        let seg = tokio::task::spawn_blocking(move || light::LightSegment::parse(&bytes, &genesis, index)).await.map_err(|e| e.to_string())??;
+        if seg.len() as u64 != entry.blocks {
+            return Err("light file content does not match the manifest".into());
+        }
+        let last = seg.block(seg.len().saturating_sub(1)).and_then(|b| b.hash).map(RpcHash::from_bytes);
+        if last.map(|h| h.to_string()).as_deref() != Some(entry.to.block.as_str()) {
+            return Err("light file does not end at the segment's last block".into());
+        }
+        let pos = (0..seg.len()).filter(|&i| seg.keeps_hash(i)).filter_map(|i| Some((RpcHash::from_bytes(seg.block(i)?.hash?), i))).collect();
+        let n = seg.len();
+        let loaded = Arc::new(Loaded {
+            index,
+            from: entry.from.hash().ok_or("bad start hash")?,
+            to: entry.to.hash().ok_or("bad end hash")?,
+            from_daa: entry.from.daa,
+            to_daa: entry.to.daa,
+            light: Some(seg),
+            to_frontier: entry.to.frontier_state(),
+            body: Vec::new(),
+            offsets: Vec::new(),
+            pos,
+            used_ms: AtomicU64::new(self.now_ms()),
+        });
+        let mut held = self.loaded.lock().unwrap();
+        held.retain(|s| s.index != index);
+        insert_bounded(&mut held, loaded, if self.all_local() { LOCAL_LOADED_SEGMENTS } else { self.remote_cap });
+        self.segments_loaded.fetch_add(1, Ordering::Relaxed);
+        Ok(Some(n))
     }
 }
 
@@ -1631,7 +2026,7 @@ mod tests {
             let idx = index_body(&body, n).unwrap();
             let pos = idx.iter().enumerate().map(|(i, b)| (b.0, i)).collect();
             let offsets = idx.iter().map(|b| b.2).collect();
-            Arc::new(Loaded { index, from: RpcHash::from_bytes([from; 32]), to, to_daa: u64::MAX, to_frontier: None, body, offsets, pos, used_ms: AtomicU64::new(0) })
+            Arc::new(Loaded { index, from: RpcHash::from_bytes([from; 32]), to, from_daa: 0, to_daa: u64::MAX, light: None, to_frontier: None, body, offsets, pos, used_ms: AtomicU64::new(0) })
         };
         cf.loaded.lock().unwrap().push_back(mk(1, 0, 1..11)); // blocks 1..=10, after block 0
         cf.loaded.lock().unwrap().push_back(mk(2, 10, 11..21)); // blocks 11..=20, after block 10
@@ -1661,6 +2056,87 @@ mod tests {
         assert!(cf.page(RpcHash::from_bytes([0; 32]), 5).is_some(), "the pause ended");
     }
 
+    /// A light segment serves pages that end at a kept hash, carries every commitment and
+    /// ephemeral key exactly, and lets a cursor stranded between kept hashes realign on the node.
+    #[test]
+    fn a_light_segment_pages_only_between_kept_hashes() {
+        let g = RpcHash::from_bytes([9; 32]);
+        let cf = ChainFiles::new("/nonexistent", g);
+        // 250 blocks with hashes 1..=250 (wrapping in a u8 is avoided: the hash is the index).
+        let blocks: Vec<RpcShieldedChainBlock> = (0..250u32)
+            .map(|i| {
+                let mut b = block((i % 7) as u8, (i % 3) as usize, (i % 4) as usize);
+                let mut h = [0u8; 32];
+                h[..4].copy_from_slice(&(i + 1).to_le_bytes());
+                h[31] = 0xee;
+                b.hash = RpcHash::from_bytes(h);
+                b.blue_score = 10_000 + 2 * i as u64;
+                b.daa_score = 20_000 + 3 * i as u64;
+                b
+            })
+            .collect();
+        let file = light_file_of(&g, 4, &blocks).unwrap();
+        let seg = light::LightSegment::parse(&file, &g.as_bytes(), 4).unwrap();
+        let pos = (0..seg.len()).filter(|&i| seg.keeps_hash(i)).map(|i| (blocks[i].hash, i)).collect();
+        let from = RpcHash::from_bytes([0xab; 32]);
+        cf.loaded.lock().unwrap().push_back(Arc::new(Loaded {
+            index: 4,
+            from,
+            to: blocks[249].hash,
+            from_daa: 19_999,
+            to_daa: blocks[249].daa_score,
+            light: Some(seg),
+            to_frontier: None,
+            body: Vec::new(),
+            offsets: Vec::new(),
+            pos,
+            used_ms: AtomicU64::new(0),
+        }));
+        cf.note_sink(1 << 40);
+        // From the segment start, a 150-block request stops at the kept block 99.
+        let (p, light) = cf.page_ext(from, 150).unwrap();
+        assert!(light);
+        assert_eq!(p.blocks.len(), 100);
+        assert_eq!(p.blocks[99].hash, blocks[99].hash, "ends at a kept hash");
+        assert!(p.blocks[..99].iter().all(|b| b.hash.as_bytes() == [0u8; 32]), "interior blocks carry no hash");
+        for (a, b) in p.blocks.iter().zip(&blocks) {
+            assert_eq!(light_digest(a), light_digest(b), "the light form of the node's block");
+            assert_eq!(a.accepted_actions.len(), b.accepted_actions.len());
+            for (x, y) in a.accepted_actions.iter().zip(&b.accepted_actions) {
+                for (rx, ry) in x.chunks(148).zip(y.chunks(148)) {
+                    assert_eq!(&rx[32..96], &ry[32..96], "commitment and ephemeral key exact");
+                    assert!(light::is_padded_nullifier(rx[..32].try_into().unwrap()));
+                }
+            }
+        }
+        // Fewer blocks than reach a kept hash: the node serves it.
+        assert!(cf.page_ext(from, 50).is_none());
+        // From kept block 199 to the end: the segment's last block, kept.
+        let (p, _) = cf.page_ext(blocks[199].hash, 1000).unwrap();
+        assert_eq!(p.blocks.len(), 50);
+        assert_eq!(p.blocks[49].hash, blocks[249].hash);
+        // A cursor at block 130 (not kept): the node pages 69 blocks, to kept block 199.
+        assert_eq!(cf.align_limit(&blocks[130].hash, blocks[130].daa_score), Some(69));
+        assert_eq!(cf.align_limit(&blocks[99].hash, blocks[99].daa_score), None, "a kept cursor needs no alignment");
+        assert_eq!(cf.align_limit(&RpcHash::from_bytes([1; 32]), 1), None, "outside every segment");
+        // A light block read back is the node's block in everything a light file carries.
+        let lb = light_block(&blocks[7]).unwrap();
+        assert_eq!(light_digest(&rpc_block_of_light(&lb)), light_digest(&blocks[7]));
+    }
+
+    /// The light manifest verifies only under the publisher's key and this network.
+    #[test]
+    fn a_light_manifest_must_be_signed_for_this_network() {
+        let g = RpcHash::from_bytes([9; 32]);
+        let mut m = light::LightManifest { zkas_light_files: light::LIGHT_MANIFEST_VERSION, genesis: g.to_string(), segments: Vec::new(), signature: None };
+        assert!(verify_light_manifest(&m, &g, false).is_ok());
+        assert!(verify_light_manifest(&m, &g, true).is_err(), "unsigned over HTTP");
+        let kp = secp256k1::Keypair::from_seckey_slice(secp256k1::SECP256K1, &[7u8; 32]).unwrap();
+        m.signature = Some(hex::encode(secp256k1::SECP256K1.sign_schnorr(&schnorr_digest(&m.signing_payload()), &kp).as_ref()));
+        assert!(verify_light_manifest(&m, &g, true).is_err(), "signed, but not by the publisher");
+        assert!(verify_light_manifest(&m, &RpcHash::from_bytes([8; 32]), false).is_err(), "another network");
+    }
+
     /// Two wallets catching up at different heights share the decoded segments. Each must keep
     /// the segment it is reading while the other loads its own: the shared-cursor version threw
     /// away a lower wallet's segment as soon as it downloaded, and the phone re-fetched it forever.
@@ -1676,7 +2152,9 @@ mod tests {
                 index,
                 from: RpcHash::from_bytes([index as u8; 32]),
                 to,
+                from_daa: 0,
                 to_daa: index * 100,
+                light: None,
                 to_frontier: None,
                 pos: idx.iter().enumerate().map(|(i, b)| (b.0, i)).collect(),
                 offsets: idx.iter().map(|b| b.2).collect(),

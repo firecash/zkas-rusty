@@ -3729,6 +3729,7 @@ const FINAL_PAGE_TTL: std::time::Duration = std::time::Duration::from_secs(3600)
 /// key (a coinbase recipient byte-compare, and trial-decryption of the rare real
 /// payment bundles). `coinbase` holds only the notes that commit successfully, in
 /// coinbase order — exactly what `WalletDb::ingest_block_precomputed` expects.
+#[derive(Clone)]
 struct DecodedBlock {
     hash: RpcHash,
     blue_score: u64,
@@ -3782,6 +3783,13 @@ struct DecodedPage {
     /// blocks that change a wallet can be compared with the node's (`chain_files` rule 2).
     /// Per block, so the check fetches only those blocks, not the whole page again.
     file_digests: Option<Vec<[u8; 32]>>,
+    /// Read from a light file (`chain_files` light files): blocks whose hash the file does not
+    /// keep carry the zero hash, and records only what the file holds. Never ingested as is:
+    /// `WalletEntry::resolve_light_page` first replaces every window that may concern the
+    /// wallet with the node's blocks. `light_digests` (per block, `chain_files::light_digest`)
+    /// is what those blocks are checked against.
+    light: bool,
+    light_digests: Vec<[u8; 32]>,
 }
 
 /// Derive every coinbase commitment instead of taking the supplied one (the old default).
@@ -4670,10 +4678,11 @@ async fn fetch_shielded_page_traced(
     // covers the cursor; everything else, and everything newer than the newest segment, is
     // still the node's. See `chain_files`.
     let files = { cache.lock().await.files.clone() };
-    let from_files = files.as_ref().and_then(|f| f.page(low, limit));
+    let from_files = files.as_ref().and_then(|f| f.page_ext(low, limit));
     let served_by_files = from_files.is_some();
+    let light = from_files.as_ref().is_some_and(|p| p.1);
     let raw = match from_files {
-        Some(raw) => raw,
+        Some((raw, _)) => raw,
         None => match client.get_shielded_blocks(low, limit).await {
             Ok(raw) => raw,
             Err(e) => {
@@ -4684,7 +4693,11 @@ async fn fetch_shielded_page_traced(
             }
         },
     };
-    let file_digests = served_by_files.then(|| raw.blocks.iter().map(|b| chain_files::blocks_digest(std::slice::from_ref(b))).collect::<Vec<_>>());
+    // A light page is checked window by window against the node instead (`resolve_light_page`).
+    let file_digests =
+        (served_by_files && !light).then(|| raw.blocks.iter().map(|b| chain_files::blocks_digest(std::slice::from_ref(b))).collect::<Vec<_>>());
+    let light_digests: Vec<[u8; 32]> =
+        if light { raw.blocks.iter().map(|b| chain_files::light_digest(b).unwrap_or([0u8; 32])).collect() } else { Vec::new() };
     if let Some(f) = files.as_ref() {
         if !served_by_files {
             f.note_sink(raw.sink_blue_score);
@@ -4744,6 +4757,8 @@ async fn fetch_shielded_page_traced(
             limit,
             cohort: std::sync::Mutex::new(HashMap::new()),
             file_digests,
+            light,
+            light_digests,
         });
     let mut c = cache.lock().await;
     // Re-inserting a key must not leave a second copy in the eviction queue. A page
@@ -5383,6 +5398,133 @@ impl WalletEntry {
     /// (own coinbase mint + accepted post-retain bundles, consensus order), and
     /// only once a block is `SYNC_TIP_MARGIN` blue units below the sink (the
     /// append-only tree must not ingest anything a routine reorg could replace).
+    /// Make a light page (`chain_files::ChainFiles::page_ext`) this wallet's: every window (the
+    /// blocks after one kept hash up to the next) holding an action the light filter cannot rule
+    /// out as a note to this wallet, a nullifier prefix of one of its notes, or a coinbase output
+    /// to one of its addresses is replaced by the node's own blocks for it — checked equal to the
+    /// file's in everything the file carries — and the page memo is installed: those windows'
+    /// actions trial-decrypted, every other action decided as no note of this wallet (which is
+    /// what the filter established). `Err` (the page is retried) when the node cannot serve a
+    /// window now; a window that differs from the file disables the files for this process.
+    async fn resolve_light_page(&mut self, client: &GrpcClient, cache: &Mutex<PageCache>, resp: &DecodedPage, token: &str) -> Result<DecodedPage, String> {
+        let t0 = std::time::Instant::now();
+        let all: Vec<CompactActionRecord> = resp.blocks.iter().flat_map(|b| b.compact.iter().flatten().copied()).collect();
+        let epks = (resp.epks.len() == all.len()).then_some(resp.epks.as_slice());
+        let hits = tokio::task::block_in_place(|| scan_pool().install(|| self.db.light_hits(&all, epks)));
+        let mut block_of = Vec::with_capacity(all.len());
+        for (bi, b) in resp.blocks.iter().enumerate() {
+            for t in &b.compact {
+                block_of.extend(std::iter::repeat_n(bi, t.len()));
+            }
+        }
+        let mut wanted: std::collections::BTreeSet<usize> = hits.iter().map(|&i| block_of[i]).collect();
+        for (bi, b) in resp.blocks.iter().enumerate() {
+            if b.coinbase.iter().any(|(d, _, _)| self.db.is_coinbase_recipient(&d.recipient)) {
+                wanted.insert(bi);
+            }
+        }
+        let zero = [0u8; 32];
+        let kept: Vec<usize> = resp.blocks.iter().enumerate().filter(|(_, b)| b.hash.as_bytes() != zero).map(|(i, _)| i).collect();
+        if resp.light_digests.len() != resp.blocks.len() || kept.last() != Some(&(resp.blocks.len() - 1)) {
+            return Err("a light page did not end at a kept block; retrying".into());
+        }
+        // Windows as (first block, last block), the last one kept.
+        let mut windows: Vec<(usize, usize)> = Vec::new();
+        for &bi in &wanted {
+            let end = kept[kept.partition_point(|&k| k < bi)];
+            let start = kept.iter().rev().find(|&&k| k < bi).map_or(0, |&k| k + 1);
+            if windows.last() != Some(&(start, end)) {
+                windows.push((start, end));
+            }
+        }
+        let mut blocks = resp.blocks.clone();
+        let mut from_node = vec![false; blocks.len()];
+        for &(start, end) in &windows {
+            let cursor = if start == 0 { resp.low } else { resp.blocks[start - 1].hash };
+            let len = end + 1 - start;
+            let node = match tokio::time::timeout(SYNC_RPC_TIMEOUT, client.get_shielded_blocks(cursor, len as u64)).await {
+                Ok(Ok(p)) => p,
+                _ => return Err("the node did not serve a block window this wallet needs; retrying".into()),
+            };
+            let same = !node.reorged
+                && node.blocks.len() >= len
+                && node.blocks[len - 1].hash == resp.blocks[end].hash
+                && (0..len).all(|k| chain_files::light_digest(&node.blocks[k]) == Some(resp.light_digests[start + k]));
+            if !same {
+                if let Some(f) = cache.lock().await.files.clone() {
+                    f.disable("a light file window differs from the node's blocks");
+                }
+                log::error!(
+                    "wallet {token_p}: the node's blocks after {cursor} differ from the light file's; chain files disabled, the node serves every page",
+                    token_p = log_pseudonym(token)
+                );
+                return Err("published chain data disagreed with the node; reading from the node".into());
+            }
+            for k in 0..len {
+                blocks[start + k] = decode_block(&node.blocks[k])?;
+                from_node[start + k] = true;
+            }
+        }
+        // The memo: trial-decrypt the node's windows; everything else is no note of this wallet.
+        let mut sub_idx = Vec::new();
+        let mut i = 0usize;
+        for (bi, b) in blocks.iter().enumerate() {
+            for r in b.compact.iter().flatten() {
+                let _ = r;
+                if from_node[bi] {
+                    sub_idx.push(i);
+                }
+                i += 1;
+            }
+        }
+        let patched: Vec<CompactActionRecord> = blocks.iter().flat_map(|b| b.compact.iter().flatten().copied()).collect();
+        if patched.len() != all.len() || resp.epks.len() != all.len() {
+            return Err("a light window changed the page's action count; retrying".into());
+        }
+        if let Some(dec) = self.db.page_decryptor() {
+            let td = std::time::Instant::now();
+            let sub: Vec<CompactActionRecord> = sub_idx.iter().map(|&k| patched[k]).collect();
+            let sub_epks: Vec<_> = sub_idx.iter().map(|&k| resp.epks[k]).collect();
+            let found = tokio::task::block_in_place(|| scan_pool().install(|| dec.decrypt(&sub, Some(&sub_epks))));
+            let found = found
+                .into_iter()
+                .map(|mut n| {
+                    n.action_index = sub_idx[n.action_index];
+                    n
+                })
+                .collect();
+            self.db.install_predecrypted(&patched, found, td.elapsed().as_nanos());
+        }
+        self.stats.light_pages += 1;
+        self.stats.light_windows += windows.len() as u64;
+        if !windows.is_empty() {
+            log::debug!(
+                "wallet {token_p}: light page after {}: {} of {} blocks re-read from the node ({} windows, {} filter hits), {} ms",
+                resp.low,
+                from_node.iter().filter(|x| **x).count(),
+                blocks.len(),
+                windows.len(),
+                hits.len(),
+                t0.elapsed().as_millis(),
+                token_p = log_pseudonym(token)
+            );
+        }
+        Ok(DecodedPage {
+            reorged: false,
+            sink_blue_score: resp.sink_blue_score,
+            blocks,
+            epks: resp.epks.clone(),
+            rpc_ns: resp.rpc_ns,
+            decode_ns: resp.decode_ns,
+            low: resp.low,
+            limit: resp.limit,
+            cohort: std::sync::Mutex::new(HashMap::new()),
+            file_digests: None,
+            light: true,
+            light_digests: Vec::new(),
+        })
+    }
+
     async fn sync_chunk(
         &mut self,
         client: &GrpcClient,
@@ -5527,6 +5669,12 @@ impl WalletEntry {
             // preview roll → only the newest few blocks (the roll already covers
             // the unsettled window, hash-verified); anything else → a full page.
             let page_limit = if !need_full_page && !self.preview_roll.is_empty() { CAUGHT_UP_PAGE } else { SHIELDED_PAGE };
+            // A cursor inside a light segment at a block whose hash the file does not keep: the node
+            // pages exactly to the next kept hash, where the file takes over again.
+            let page_limit = match cache.lock().await.files.as_ref().and_then(|f| f.align_limit(&self.low, self.scanned as u64)) {
+                Some(n) if page_limit == SHIELDED_PAGE => n.min(SHIELDED_PAGE),
+                _ => page_limit,
+            };
             // Time the FETCH separately from the ingest below.
             //
             // The `scan cost so far` counters measure trial decryption and the tree, and
@@ -5622,6 +5770,18 @@ impl WalletEntry {
             self.reorged_strikes = 0;
             self.sink_blue = resp.sink_blue_score;
             self.sink_live = true;
+            // A light page is this wallet's only once every window that may concern it is the node's.
+            let resp = if resp.light {
+                match self.resolve_light_page(client, cache, &resp, token).await {
+                    Ok(p) => Arc::new(p),
+                    Err(why) => {
+                        self.error = Some(why);
+                        return;
+                    }
+                }
+            } else {
+                resp
+            };
             // Rule 3 of `chain_files`: the tree built from published files must equal the node's
             // own. Checked at this page's cursor whenever the node can place a frontier there.
             // "Cannot be checked" — the node keeps no frontier that far back, the RPC timed out,
@@ -5764,7 +5924,7 @@ impl WalletEntry {
                         if !self.decrypt_ahead.contains_key(&low) {
                             let Some((at, ttl, page)) = c.map.get(&(low, SHIELDED_PAGE)) else { break };
                             let fully_settled = page.blocks.iter().all(|b| b.blue_score <= page.sink_blue_score.saturating_sub(SYNC_TIP_MARGIN));
-                            if at.elapsed() >= *ttl || page.reorged || !fully_settled {
+                            if at.elapsed() >= *ttl || page.reorged || !fully_settled || page.light {
                                 break;
                             }
                             let page = page.clone();
@@ -5783,7 +5943,9 @@ impl WalletEntry {
                     }
                 }
             }
-            let ahead = if page_limit == SHIELDED_PAGE { self.decrypt_ahead.remove(&self.low) } else { None };
+            let ahead = if page_limit == SHIELDED_PAGE && !resp.light { self.decrypt_ahead.remove(&self.low) } else { None };
+            // A resolved light page installed its own memo (`resolve_light_page`).
+            let light_memo = resp.light;
             // This section is synchronous trial-decryption/tree work. Mark it as
             // blocking so Tokio starts replacement workers for HTTP and RPC tasks
             // while up to three wallets continue ingesting in parallel.
@@ -5814,7 +5976,7 @@ impl WalletEntry {
                     }
                     _ => false,
                 };
-                if !ahead_installed {
+                if !ahead_installed && !light_memo {
                     // Only the SETTLED blocks: the memo is read by ingest alone, and the loop
                     // below previews every block past `settled` with its own decryption (and
                     // reuses the roll for blocks it already previewed). A caught-up page is
@@ -5987,6 +6149,11 @@ impl WalletEntry {
                         // Leaves the blocking section; the pass returns right after it.
                         break;
                     }
+                    // A light page's blocks between kept hashes have no hash: neither a cursor nor
+                    // an anchor can name them. The page ends at a kept one.
+                    if b.hash.as_bytes() == [0u8; 32] {
+                        continue;
+                    }
                     self.low = b.hash;
                     self.scanned = b.daa_score as usize;
                     note_chain_block(b.daa_score, b.blue_score);
@@ -6109,6 +6276,9 @@ impl WalletEntry {
                 if advanced {
                     self.files_unverified = true;
                 }
+            }
+            if resp.light && advanced {
+                self.files_unverified = true;
             }
             // A wallet holding no note keeps no leaves. The near-tip warm below is the only other
             // place the base rolls, so a long catch-up of an empty wallet held every leaf since its
@@ -10110,6 +10280,9 @@ struct ScanStats {
     pass_ns: u64,
     relock_ns: u64,
     first_lock_ns: u64,
+    /// Light pages ingested, and the windows of them re-read from the node.
+    light_pages: u64,
+    light_windows: u64,
 }
 
 /// Minimum spacing of one wallet's `scan_stats` lines.
@@ -17638,12 +17811,26 @@ pub async fn serve(cfg: Config, mut shutdown: tokio::sync::oneshot::Receiver<()>
                     // once. A device engine or a one-wallet self-host keeps a phone's four and no
                     // disk cache: its one wallet reads each segment once, and 1.9 GB of files on
                     // a phone would be a surprise.
+                    // A device engine (one wallet, a phone's or a desktop's) reads the light form
+                    // of each segment where published: ~40% of the bytes; the windows that may
+                    // concern its wallet come from the node. A daemon serving many wallets shares
+                    // full pages instead. Off with ZKAS_WALLETD_LIGHT_FILES=0, and whenever every
+                    // coinbase commitment is derived (a light block has no coinbase txid to derive from).
+                    let light = !resources.shared_leaf_store
+                        && std::env::var("ZKAS_WALLETD_LIGHT_FILES").as_deref() != Ok("0")
+                        && !derive_all_cmx();
                     pc.files = Some(if resources.shared_leaf_store {
                         let remote_cap = resident_budget_bytes(&resources).map(|b| (b / (64 << 20)).clamp(4, 16) as usize).unwrap_or(12);
                         chain_files::ChainFiles::with_cache_dir(base, genesis, remote_cap, Some(&chain_files_cache))
                     } else {
                         chain_files::ChainFiles::new(base, genesis)
                     });
+                    if let Some(f) = pc.files.as_ref() {
+                        f.set_light(light && !f.all_local());
+                        if f.light_enabled() {
+                            log::info!("chain files: light files where published (a window that may concern a wallet is read from the node)");
+                        }
+                    }
                 }
             }
             pc

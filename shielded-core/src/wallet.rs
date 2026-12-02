@@ -444,6 +444,86 @@ pub mod scan {
         out
     }
 
+    /// The light-file filter (see [`crate::light`]): the indices of `actions` that may be notes
+    /// to `ivk`, judged from the first 12 bytes of each ciphertext, which is all a light record
+    /// carries. Decrypted, those bytes are the note version and the diversifier `d`; a note to
+    /// this key has version 2 and `d = FF1-AES256_dk(j)` for an index `j` the wallet issued, so an
+    /// action survives only if `FF1⁻¹(d) < 2^64`. Every address this software derives has an
+    /// index far below that (`address_at` takes a u32/u64; coinbase uses 0..256). A foreign action
+    /// survives with probability 2^-8 * 2^-24.
+    ///
+    /// Same front half as [`scan_compact_gpu_inner`] (agreement, KDF, ChaCha20 from byte 64),
+    /// over the cohort's decompressed keys when the caller has them. What survives is NOT decided
+    /// here: the caller reads those actions whole and orchard decides.
+    pub fn light_filter(
+        ivk: &IncomingViewingKey,
+        agree_scalar: Option<&pallas::Scalar>,
+        actions: &[CompactActionRecord],
+        epks: Option<&[Option<pallas::Point>]>,
+    ) -> Vec<usize> {
+        use aes::Aes256;
+        use blake2b_simd::Params;
+        use chacha20::cipher::{KeyIvInit, StreamCipher, StreamCipherSeek};
+        use fpe::ff1::{BinaryNumeralString, FF1};
+        use rayon::prelude::*;
+
+        if actions.is_empty() {
+            return Vec::new();
+        }
+        let ivk_bytes = ivk.to_bytes();
+        let mut dk = [0u8; 32];
+        dk.copy_from_slice(&ivk_bytes[..32]);
+        // Without the scalar nothing can be ruled out: every action is a candidate (never a
+        // miss; the caller then reads everything whole).
+        let Some(sc) = agree_scalar.copied().or_else(|| ivk_agreement_scalar(ivk)) else {
+            return (0..actions.len()).collect();
+        };
+        let owned: Vec<Option<pallas::Point>>;
+        let epks: &[Option<pallas::Point>] = match epks {
+            Some(e) if e.len() == actions.len() => e,
+            _ => {
+                owned = actions.par_iter().map(|r| decompress_epk(&r.ephemeral_key)).collect();
+                &owned
+            }
+        };
+        const CHUNK: usize = 256;
+        actions
+            .par_chunks(CHUNK)
+            .zip(epks.par_chunks(CHUNK))
+            .enumerate()
+            .flat_map_iter(|(ci, (part, ep))| {
+                let secrets = cpu_agree_points(&sc, ep);
+                let ff = FF1::<Aes256>::new(&dk, 2).expect("radix 2 is valid");
+                let hits: Vec<usize> = part
+                    .iter()
+                    .zip(secrets)
+                    .enumerate()
+                    .filter_map(|(i, (rec, secret))| {
+                        let secret = secret?;
+                        let key = Params::new()
+                            .hash_length(32)
+                            .personal(b"Zcash_OrchardKDF")
+                            .to_state()
+                            .update(&secret.to_bytes())
+                            .update(&rec.ephemeral_key)
+                            .finalize();
+                        let mut pt = [0u8; 12];
+                        pt.copy_from_slice(&rec.enc_ciphertext[..12]);
+                        let mut cipher = chacha20::ChaCha20::new(key.as_bytes().into(), &[0u8; 12].into());
+                        cipher.seek(64u32);
+                        cipher.apply_keystream(&mut pt);
+                        if pt[0] != 0x02 {
+                            return None;
+                        }
+                        let j = ff.decrypt(&[], &BinaryNumeralString::from_bytes_le(&pt[1..12])).ok()?.to_bytes_le();
+                        (j.len() == 11 && j[8..].iter().all(|&b| b == 0)).then_some(ci * CHUNK + i)
+                    })
+                    .collect();
+                hits
+            })
+            .collect()
+    }
+
     /// The CPU path: orchard's batch API, unchanged. Also what the GPU filter uses to
     /// confirm its candidates, which is why it is separate — calling the public entry
     /// point there would recurse.
@@ -913,7 +993,7 @@ pub use scan::{
     decompress_epk, scan_bundle, scan_bundle_prepared, scan_compact, scan_compact_auto, scan_compact_auto_cached, scan_compact_cpu, scan_compact_gpu, scan_compact_gpu_cached,
     scan_compact_prepared, trim_memo,
     PreparedEpks, gpu_filter_enabled, install_gpu_filter, prepare_epks, scan_compact_auto_prepared, scan_compact_gpu_filter,
-    cpu_agree_points, cpu_epk_reuse_enabled,
+    cpu_agree_points, cpu_epk_reuse_enabled, light_filter,
 };
 
 #[cfg(feature = "circuit-core")]
@@ -3140,6 +3220,60 @@ mod epk_reuse_tests {
             let want = e.and_then(|p| (!bool::from(p.is_identity())).then(|| (p * sc).to_affine()));
             assert_eq!(*a, want, "agreement at {i}");
         }
+    }
+
+    /// The light filter keeps every note to an address this software issues (index below 2^64),
+    /// judging from the first 12 bytes of ciphertext alone, and drops foreign actions.
+    #[test]
+    fn the_light_filter_keeps_notes_to_issued_addresses_and_drops_foreign_ones() {
+        let f = fvk(5);
+        let ivk = f.to_ivk(Scope::External);
+        let sc = ivk_agreement_scalar(&ivk);
+        let at = |j: u64| f.address_at(j, Scope::External);
+        let mut v = page(600, &[], at(0));
+        let planted = [(5usize, at(0)), (100, at(255)), (300, at(9_000)), (450, at(1u64 << 40)), (590, at(u64::MAX))];
+        for (k, (pos, addr)) in planted.iter().enumerate() {
+            v.insert(*pos, plant(*addr, 50 + k as u64, 30_000 + k as u32).expect("plant"));
+        }
+        let want: Vec<usize> = planted.iter().map(|p| p.0).collect();
+        assert_eq!(light_filter(&ivk, sc.as_ref(), &v, None), want);
+        // From light records: nothing but the first 12 ciphertext bytes is read.
+        let light: Vec<CompactActionRecord> = v.iter().map(|r| crate::light::LightAction::of(r).padded()).collect();
+        let epks: Vec<_> = light.iter().map(|r| decompress_epk(&r.ephemeral_key)).collect();
+        assert_eq!(light_filter(&ivk, sc.as_ref(), &light, Some(&epks)), want);
+        // An index past 2^64 is none this software issues: the filter drops it, though orchard
+        // decrypts it from the whole record. That is the documented limit of light files.
+        let mut far = [0u8; 11];
+        far[9] = 1;
+        let far_rec = plant(f.address_at(far, Scope::External), 1, 31_000).expect("plant");
+        assert!(light_filter(&ivk, sc.as_ref(), &[far_rec], None).is_empty());
+        assert_eq!(scan_compact_cpu(&ivk.prepare(), &[far_rec]).len(), 1);
+    }
+
+    /// A wallet's own spend is found in a light page by its nullifier's 8-byte prefix, and padded
+    /// nullifiers are neither recorded nor checked as applied (a repeated prefix is no repeat).
+    #[test]
+    fn a_light_page_finds_own_spends_and_leaves_padded_nullifiers_out_of_the_applied_set() {
+        let f = fvk(5);
+        let mut db = crate::walletdb::WalletDb::from_fvk(&f.to_bytes()).expect("wallet");
+        let mine = plant(f.address_at(0u32, Scope::External), 1234, 40_000).expect("plant");
+        db.ingest_block_compact_with_meta(&[], &[vec![mine]], None);
+        db.end_page();
+        assert_eq!(db.notes().len(), 1);
+        let nf = db.notes()[0].nullifier();
+        let mut spend = plant(fvk(77).address_at(1u32, Scope::External), 5, 40_001).expect("plant");
+        spend.nullifier = nf;
+        let other = plant(fvk(77).address_at(2u32, Scope::External), 6, 40_002).expect("plant");
+        let light: Vec<CompactActionRecord> = [other, spend].iter().map(|r| crate::light::LightAction::of(r).padded()).collect();
+        assert_eq!(db.light_hits(&light, None), vec![1], "the own spend, by prefix; not the foreign output");
+        db.ingest_block_compact_with_meta(&[], &[vec![light[0]]], None);
+        db.ingest_block_compact_with_meta(&[], &[vec![light[0]]], None);
+        db.end_page();
+        assert!(!db.poisoned(), "a repeated prefix is not a repeated nullifier");
+        assert!(!db.applied_nullifier(&light[0].nullifier));
+        assert!(db.applied_nullifier(&mine.nullifier), "a whole record's nullifier is recorded as before");
+        assert_eq!(db.size(), 3);
+        assert_eq!(db.notes().len(), 1, "a padded record never decrypts to a note");
     }
 
     #[test]

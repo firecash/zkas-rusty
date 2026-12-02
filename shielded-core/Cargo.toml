@@ -47,6 +47,12 @@ pasta_curves = { package = "zakura-pasta-curves", version = "=2.2.0", features =
 # Shielded-transaction sighash.
 blake2b_simd = { workspace = true }
 chacha20 = "0.9"
+# Light segment files (`light`): gzip, the signed manifest's JSON, and the diversifier-index
+# test (FF1-AES256, the same construction and versions orchard links for `DiversifierKey`).
+flate2.workspace = true
+serde_json.workspace = true
+fpe = { version = "0.6", default-features = false, features = ["alloc"] }
+aes = "0.8"
 # Trial decryption is ~99% of a scan and is per-action independent, so a page batch
 # is split across cores. Needed by the library now, not only the benches.
 rayon.workspace = true

@@ -34,6 +34,7 @@ pub mod details;
 pub mod commitment;
 pub mod engine;
 pub mod engine_store;
+pub mod light;
 pub mod message;
 pub mod nullifier;
 pub mod payment_check;
