@@ -1002,6 +1002,18 @@ pub struct WalletDb {
     leaves: Vec<MerkleHashOrchard>,
     /// Owned, unspent notes (absolute position + note only; witnesses are built lazily).
     notes: Vec<OwnedNote>,
+    /// Slice witnesses (see [`crate::slices`]): for each held note below `base_size` whose
+    /// slice was complete when the base passed it, the note's siblings inside its slice. With
+    /// the slice roots and the anchor frontier they witness the note without any leaf around
+    /// it ([`Self::rebase_freezing_notes`]). Persisted: without them such a note could not be
+    /// spent until a rescan.
+    frozen: std::collections::BTreeMap<u64, Vec<[u8; 32]>>,
+    /// Roots of complete slices from position 0 (`slices-v1.json`, set by the caller and
+    /// persisted beside `frozen`), and the slice height (16; smaller in tests).
+    slice_roots: Vec<[u8; 32]>,
+    slice_level: u8,
+    /// Roots of slices computed from leaves this wallet holds (when no published root is).
+    held_slice_roots: std::sync::Mutex<HashMap<u64, MerkleHashOrchard>>,
     /// Number of leaves ingested so far, absolute (`base_size + leaves.len()`) — the
     /// next leaf's position.
     size: u64,
@@ -1546,6 +1558,10 @@ impl WalletDb {
             base_size: 0,
             leaves: Vec::new(),
             notes: Vec::new(),
+            frozen: std::collections::BTreeMap::new(),
+            slice_roots: Vec::new(),
+            slice_level: crate::slices::SLICE_LEVEL,
+            held_slice_roots: std::sync::Mutex::new(HashMap::new()),
             size: 0,
             witnesses: Vec::new(),
             witness_budget: MAX_LIVE_WITNESSES,
@@ -3228,11 +3244,13 @@ impl WalletDb {
     /// note or note parked in a pending spend, else its size. A base can roll up to here.
     pub fn earliest_held_position(&self) -> u64 {
         let floor = self.base_floor_value;
+        // A note witnessed from its slice needs no leaf of its own (`frozen`).
         self.notes
             .iter()
             .filter(|n| n.value() > floor)
             .map(|n| n.position)
             .chain(self.pending_spends.iter().map(|p| p.note.position))
+            .filter(|p| !self.frozen.contains_key(p))
             .min()
             .unwrap_or(self.size)
     }
@@ -3634,6 +3652,147 @@ impl WalletDb {
         self.predecrypted = Some(map);
     }
 
+    /// Use these roots of complete slices from position 0 (`slices-v1.json`, already checked
+    /// by the caller): witnesses for notes below the base fold them (see [`crate::slices`]).
+    /// Only ever extended: a list shorter than the one held, or one disagreeing with it, is
+    /// refused (returns false) — published roots never change.
+    pub fn set_slice_roots(&mut self, roots: Vec<[u8; 32]>) -> bool {
+        let n = self.slice_roots.len().min(roots.len());
+        if roots.len() < self.slice_roots.len() || self.slice_roots[..n] != roots[..n] {
+            return false;
+        }
+        self.slice_roots = roots;
+        true
+    }
+
+    pub fn slice_roots_len(&self) -> usize {
+        self.slice_roots.len()
+    }
+
+    /// How many held notes are witnessed from their slice.
+    pub fn frozen_count(&self) -> usize {
+        self.frozen.len()
+    }
+
+    /// Tests: a smaller slice than 2^16 leaves.
+    #[doc(hidden)]
+    pub fn set_slice_level_for_tests(&mut self, level: u8) {
+        self.slice_level = level;
+    }
+
+    /// The root of slice `k`: published, or computed from leaves this wallet holds.
+    fn slice_root_of(&self, k: u64) -> Option<MerkleHashOrchard> {
+        if let Some(r) = self.slice_roots.get(k as usize) {
+            return crate::slices::node_from_bytes(r);
+        }
+        let l = self.slice_level;
+        let (start, end) = (k << l, (k + 1) << l);
+        if start < self.base_size || end > self.base_size + self.leaves.len() as u64 {
+            return None;
+        }
+        let mut cache = self.held_slice_roots.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(r) = cache.get(&k) {
+            return Some(*r);
+        }
+        let leaves = &self.leaves[(start - self.base_size) as usize..(end - self.base_size) as usize];
+        let r = crate::slices::subtree_root(leaves, l)?;
+        cache.insert(k, r);
+        Some(r)
+    }
+
+    /// The tree state at `n` leaves: the lag tree when the sync loop holds it there (the matured
+    /// anchor, where a spend roots), else from the base frontier and the leaves held up to `n`.
+    fn state_at(&self, n: u64) -> Option<FrontierState> {
+        if n < self.base_size || n > self.size {
+            return None;
+        }
+        let f = if self.witnessed_upto == n {
+            self.lag_tree.to_frontier()
+        } else {
+            let mut f = self.base_frontier.clone();
+            for leaf in &self.leaves[..(n - self.base_size) as usize] {
+                f.append(*leaf);
+            }
+            f
+        };
+        Some(match f.value() {
+            None => FrontierState { size: 0, leaf: None, ommers: Vec::new() },
+            Some(nef) => FrontierState { size: n, leaf: Some(nef.leaf().to_bytes()), ommers: nef.ommers().iter().map(|h| h.to_bytes()).collect() },
+        })
+    }
+
+    /// The witness of a held note below the base, from its frozen in-slice siblings, slice
+    /// roots and the tree state at `matured_leaves` — checked against that state's root.
+    fn frozen_path_at(&self, position: u64, matured_leaves: u64) -> Option<MerklePath> {
+        let in_slice = self.frozen.get(&position)?;
+        let note = self
+            .notes
+            .iter()
+            .find(|n| n.position == position)
+            .map(|n| &n.note)
+            .or_else(|| self.pending_spends.iter().find(|p| p.note.position == position).map(|p| &p.note.note))?;
+        let leaf = MerkleHashOrchard::from_cmx(&ExtractedNoteCommitment::from(note.commitment()));
+        let anchor = self.state_at(matured_leaves)?;
+        crate::slices::path_from_slices(position, leaf, in_slice, self.slice_level, &mut |k| self.slice_root_of(k), &anchor)
+    }
+
+    /// Roll the base up to the signed frontier `fs` (one of this wallet's own leaf counts, from
+    /// the chain files) PAST held notes, keeping each such note's siblings inside its slice
+    /// instead of the leaves around it. The leaves since the oldest held note were a phone
+    /// wallet's largest memory (all of them, months of chain, for one old coin).
+    ///
+    /// Refuses (Err, nothing changed) unless: `fs` lies in the stream this wallet holds and is
+    /// its own leaf there; `fs` does not pass the end of the published slice roots (so every
+    /// complete slice a later witness needs is published or held); and every held note below
+    /// `fs` sits in a slice already complete in what this wallet holds. Returns how many notes
+    /// are witnessed from their slice afterwards.
+    pub fn rebase_freezing_notes(&mut self, fs: &FrontierState) -> Result<usize, &'static str> {
+        if self.leaves_only {
+            return Err("a shared tree keeps every leaf");
+        }
+        if fs.size <= self.base_size || fs.size > self.size {
+            return Err("the frontier is not inside this wallet's leaves");
+        }
+        if fs.size > (self.slice_roots.len() as u64) << self.slice_level {
+            return Err("past the published slice roots");
+        }
+        let l = self.slice_level;
+        let mut add = Vec::new();
+        for p in self.held_positions() {
+            if p >= fs.size || self.frozen.contains_key(&p) {
+                continue;
+            }
+            let end = crate::slices::slice_end(p, l);
+            if end > self.size {
+                return Err("a held note's slice is not complete yet");
+            }
+            let path = self.witness_path_at(p, end).ok_or("no witness for a held note")?;
+            add.push((p, crate::slices::in_slice_path(&path, l)));
+        }
+        let before = self.frozen.clone();
+        self.frozen.extend(add);
+        if !self.rebase_to_inner(fs, true) {
+            self.frozen = before;
+            return Err("the frontier is not this wallet's own");
+        }
+        // Their witnesses come from the slices now: no live witness to advance.
+        let base = self.base_size;
+        self.witnesses.retain(|(p, _)| *p >= base);
+        self.subtree = SubtreeCache::default();
+        self.held_slice_roots.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.prune_frozen();
+        Ok(self.frozen.len())
+    }
+
+    /// Forget the slice siblings of notes no longer held (spent, or returned and spent).
+    fn prune_frozen(&mut self) {
+        if self.frozen.is_empty() {
+            return;
+        }
+        let held: HashSet<u64> = self.held_positions().into_iter().collect();
+        self.frozen.retain(|p, _| held.contains(p));
+    }
+
     /// The actions of a light page (see [`crate::light`]) this wallet must read whole: those the
     /// light filter cannot rule out as notes to it, and those whose nullifier prefix is one of
     /// its own notes' (unspent or parked in a pending spend). Ascending indices into `actions`.
@@ -3861,6 +4020,10 @@ impl WalletDb {
     /// has ingested. The resulting path's root equals the tree root at that matured
     /// block, which consensus accepts as a finalized anchor (`is_shielded_anchor_final`).
     pub fn witness_path_at(&self, position: u64, matured_leaves: u64) -> Option<MerklePath> {
+        // A note below the base is witnessed from its slice, or not at all here.
+        if position < self.base_size {
+            return self.frozen_path_at(position, matured_leaves);
+        }
         // Fast path: the sync loop already advanced a live witness to this exact
         // matured cutoff, so the path is a lookup rather than a full replay.
         if let Some(path) = self.live_witness_path(position, matured_leaves) {
@@ -4311,6 +4474,16 @@ impl WalletDb {
     /// Returns paths in the same order as `positions`; `None` for a warm-miss the caller
     /// should rebuild, or a position outside `[base_size, matured_leaves)`.
     pub fn witness_paths_at(&self, positions: &[u64], matured_leaves: u64) -> Vec<Option<MerklePath>> {
+        let mut out = self.witness_paths_at_held(positions, matured_leaves);
+        for (o, &p) in out.iter_mut().zip(positions) {
+            if o.is_none() && p < self.base_size {
+                *o = self.frozen_path_at(p, matured_leaves);
+            }
+        }
+        out
+    }
+
+    fn witness_paths_at_held(&self, positions: &[u64], matured_leaves: u64) -> Vec<Option<MerklePath>> {
         let n = positions.len();
         // Fastest path: complete subtree roots already retained, so every sibling is a
         // lookup (see `SubtreeCache`). Serve only if it covers EVERY requested note —
@@ -4977,6 +5150,29 @@ impl WalletDb {
         write_subtree_section(&mut ssec, &self.subtree);
         out.extend_from_slice(&(ssec.len() as u64).to_le_bytes());
         out.extend_from_slice(&ssec);
+        // Slice witnesses (`frozen`), written only when a note is witnessed from its slice: they
+        // are load-bearing (such a note has no leaf here), so a reader that does not know them
+        // must refuse the whole checkpoint (it does: trailing bytes) and rescan, never load the
+        // wallet without them. Layout: [len:u64] [1:u8] [level:u8] [n:u64] (position:u64,
+        // level x 32)* [roots:u64] (root:32)*.
+        let held: HashSet<u64> = self.held_positions().into_iter().collect();
+        let frozen: Vec<(&u64, &Vec<[u8; 32]>)> = self.frozen.iter().filter(|(p, _)| held.contains(p)).collect();
+        if !frozen.is_empty() {
+            let mut fsec = vec![1u8, self.slice_level];
+            fsec.extend_from_slice(&(frozen.len() as u64).to_le_bytes());
+            for (p, sibs) in frozen {
+                fsec.extend_from_slice(&p.to_le_bytes());
+                for s in sibs {
+                    fsec.extend_from_slice(s);
+                }
+            }
+            fsec.extend_from_slice(&(self.slice_roots.len() as u64).to_le_bytes());
+            for r in &self.slice_roots {
+                fsec.extend_from_slice(r);
+            }
+            out.extend_from_slice(&(fsec.len() as u64).to_le_bytes());
+            out.extend_from_slice(&fsec);
+        }
         CheckpointEncoding { prefix, inline_leaves: inline, suffix: out }
     }
 
@@ -5242,10 +5438,43 @@ impl WalletDb {
                 }
             }
         }
+        // Slice witnesses: load-bearing, so any trouble refuses the checkpoint (a rescan).
+        if !r.done() {
+            let flen = r.u64()? as usize;
+            let fbuf = r.take(flen)?;
+            Self::read_frozen_section(&mut db, fbuf)?;
+        }
         if !r.done() {
             return None;
         }
         Some(db)
+    }
+
+    fn read_frozen_section(db: &mut Self, buf: &[u8]) -> Option<()> {
+        let mut r = Cursor { buf, pos: 0 };
+        if r.u8()? != 1 {
+            return None;
+        }
+        let level = r.u8()?;
+        if level == 0 || level >= TREE_DEPTH {
+            return None;
+        }
+        let n = r.u64()? as usize;
+        let mut frozen = std::collections::BTreeMap::new();
+        for _ in 0..n {
+            let p = r.u64()?;
+            let sibs = (0..level).map(|_| r.take(32).map(|b| <[u8; 32]>::try_from(b).expect("32 bytes"))).collect::<Option<Vec<_>>>()?;
+            frozen.insert(p, sibs);
+        }
+        let nr = r.u64()? as usize;
+        let roots = (0..nr).map(|_| r.take(32).map(|b| <[u8; 32]>::try_from(b).expect("32 bytes"))).collect::<Option<Vec<_>>>()?;
+        if !r.done() {
+            return None;
+        }
+        db.slice_level = level;
+        db.frozen = frozen;
+        db.slice_roots = roots;
+        Some(())
     }
 
     fn read_subtree_section(db: &mut Self, buf: &[u8]) {
@@ -6208,6 +6437,75 @@ mod tests {
             self.notes = notes;
             self.pending_spends = pending;
         }
+    }
+
+    /// The frontier after the first `n` leaves `db` holds from position 0.
+    fn frontier_after(db: &WalletDb, n: u64) -> FrontierState {
+        let mut f = Frontier::<MerkleHashOrchard, TREE_DEPTH>::empty();
+        for i in 0..n {
+            f.append(Option::from(MerkleHashOrchard::from_bytes(&db.leaf_at(i).unwrap())).unwrap());
+        }
+        let nef = f.value().unwrap();
+        FrontierState { size: n, leaf: Some(nef.leaf().to_bytes()), ommers: nef.ommers().iter().map(|h| h.to_bytes()).collect() }
+    }
+
+    /// A wallet that rolls its base past its own notes, keeping their in-slice siblings, gives
+    /// every witness a wallet holding all the leaves gives, and still after a checkpoint.
+    #[test]
+    fn notes_witnessed_from_their_slices_match_a_wallet_holding_every_leaf() {
+        let mine = [21u8; 32];
+        let stranger = address_of([22u8; 32]);
+        let blocks: Vec<Vec<(CoinbaseNoteDesc, u64)>> = (0..70u64)
+            .map(|i| {
+                let to = if [5, 20, 41, 66].contains(&i) { address_of(mine) } else { stranger };
+                vec![coinbase_for(to, format!("slice-test||{i}").as_bytes(), 1_000 + i)]
+            })
+            .collect();
+        let mut held = WalletDb::from_seed(mine).unwrap();
+        let mut sliced = WalletDb::from_seed(mine).unwrap();
+        for b in &blocks {
+            held.ingest_block(b, &[]);
+            sliced.ingest_block(b, &[]);
+        }
+        assert_eq!(sliced.held_positions(), vec![5, 20, 41, 66]);
+        sliced.set_slice_level_for_tests(3);
+        let roots: Vec<[u8; 32]> = (0..8u64)
+            .map(|k| {
+                let leaves: Vec<MerkleHashOrchard> = (k * 8..k * 8 + 8).map(|i| Option::from(MerkleHashOrchard::from_bytes(&held.leaf_at(i).unwrap())).unwrap()).collect();
+                crate::slices::subtree_root(&leaves, 3).unwrap().to_bytes()
+            })
+            .collect();
+        assert!(sliced.set_slice_roots(roots[..6].to_vec()));
+        assert_eq!(sliced.rebase_freezing_notes(&frontier_after(&held, 56)), Err("past the published slice roots"));
+        assert_eq!(sliced.rebase_freezing_notes(&frontier_after(&held, 48)), Ok(3), "notes 5, 20, 41 frozen; 66 held with its leaves");
+        assert_eq!(sliced.leaf_span(), (48, 70));
+        assert!(!sliced.set_slice_roots(roots[..5].to_vec()), "published roots are only ever extended");
+        let check = |db: &WalletDb| {
+            // Anchors at or past the base: a spend roots near the tip, far past it.
+            for s in [48u64, 50, 56, 64, 69, 70].into_iter().filter(|&s| s >= db.leaf_span().0) {
+                for p in [5u64, 20, 41, 66] {
+                    if p >= s {
+                        continue;
+                    }
+                    let want = held.witness_path_at(p, s).map(|w| w.auth_path().to_vec());
+                    let got = db.witness_path_at(p, s).map(|w| w.auth_path().to_vec());
+                    assert!(got.is_some(), "position {p}, anchor {s}");
+                    assert_eq!(got, want, "position {p}, anchor {s}");
+                }
+                let want: Vec<_> = held.witness_paths_at(&[5, 20, 41], s).into_iter().map(|w| w.map(|w| w.auth_path().to_vec())).collect();
+                let got: Vec<_> = db.witness_paths_at(&[5, 20, 41], s).into_iter().map(|w| w.map(|w| w.auth_path().to_vec())).collect();
+                assert_eq!(got, want, "batch at {s}");
+            }
+        };
+        check(&sliced);
+        let restored = WalletDb::from_checkpoint(mine, &sliced.to_checkpoint()).expect("restores");
+        assert_eq!(restored.frozen_count(), 3);
+        check(&restored);
+        let mut more = WalletDb::from_checkpoint(mine, &sliced.to_checkpoint()).unwrap();
+        assert!(more.set_slice_roots(roots.clone()));
+        assert_eq!(more.rebase_freezing_notes(&frontier_after(&held, 69)), Err("past the published slice roots"));
+        assert_eq!(more.rebase_freezing_notes(&frontier_after(&held, 64)), Ok(3));
+        check(&more);
     }
 
     /// A witness may declare at most one filled ommer per tree level. The count is read from
