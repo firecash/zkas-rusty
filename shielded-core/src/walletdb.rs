@@ -3806,6 +3806,48 @@ impl WalletDb {
         }
     }
 
+    /// Whether a probe file finds nothing for this wallet in its segment: no action the light
+    /// filter keeps or carrying one of its notes' nullifier prefixes, no coinbase to its address.
+    pub fn probe_is_clean(&self, probe: &crate::light::Probe) -> bool {
+        !self.leaves_only && !probe.recipients.iter().any(|r| self.is_coinbase_recipient(r)) && self.light_hits(&probe.actions, None).is_empty()
+    }
+
+    /// Skip a segment that holds nothing for this wallet ([`Self::probe_is_clean`]): adopt its
+    /// signed end frontier `fs` (`leaves` past this wallet's size, by the probe's count) without
+    /// any of its leaves. Refused unless every note held is witnessed from its slice (none needs
+    /// a leaf) and `fs` does not pass the published slice roots (every complete slice a later
+    /// witness needs stays published or held).
+    pub fn jump_to_frontier(&mut self, fs: &FrontierState, leaves: u64, daa: u64) -> Result<(), &'static str> {
+        if self.leaves_only {
+            return Err("a shared tree keeps every leaf");
+        }
+        if self.size.checked_add(leaves) != Some(fs.size) {
+            return Err("the frontier is not this wallet's size plus the segment's leaves");
+        }
+        if fs.size > (self.slice_roots.len() as u64) << self.slice_level {
+            return Err("past the published slice roots");
+        }
+        if self.held_positions().iter().any(|p| !self.frozen.contains_key(p)) {
+            return Err("a held note still needs its leaves");
+        }
+        let t = GlobalTree::from_state(fs).map_err(|_| "the frontier does not build a tree")?;
+        self.base_frontier = t.frontier().clone();
+        self.base_size = fs.size;
+        self.size = fs.size;
+        self.leaves.clear();
+        self.release_dropped_leaves();
+        self.mirror_pending.clear();
+        self.tree = CommitmentTree::from_frontier(&self.base_frontier);
+        self.tree_valid = true;
+        self.witnessed_upto = fs.size;
+        self.lag_tree = CommitmentTree::from_frontier(&self.base_frontier);
+        self.witnesses.clear();
+        self.subtree = SubtreeCache::default();
+        self.held_slice_roots.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.last_daa = self.last_daa.max(daa);
+        Ok(())
+    }
+
     /// Forget the slice siblings of notes no longer held (spent, or returned and spent).
     fn prune_frozen(&mut self) {
         if self.frozen.is_empty() {
@@ -6535,6 +6577,32 @@ mod tests {
         assert_eq!(more.rebase_freezing_notes(&frontier_after(&held, 69)), Err("past the published slice roots"));
         assert_eq!(more.rebase_freezing_notes(&frontier_after(&held, 64)), Ok(3));
         check(&more);
+        // A jump over leaves 48..64 for a wallet whose every note is a slice note.
+        let mut jumper = WalletDb::from_checkpoint(mine, &sliced.to_checkpoint()).unwrap();
+        assert!(jumper.set_slice_roots(roots.clone()));
+        assert_eq!(jumper.jump_to_frontier(&frontier_after(&held, 64), 16, 0), Err("the frontier is not this wallet's size plus the segment's leaves"));
+        let mut lean = WalletDb::from_seed(mine).unwrap();
+        lean.set_slice_level_for_tests(3);
+        for b in &blocks[..48] {
+            lean.ingest_block(b, &[]);
+        }
+        assert!(lean.set_slice_roots(roots.clone()));
+        assert_eq!(lean.rebase_freezing_notes(&frontier_after(&held, 48)), Ok(3));
+        assert_eq!(lean.jump_to_frontier(&frontier_after(&held, 64), 16, 0), Ok(()));
+        assert_eq!(lean.size(), 64);
+        assert_eq!(lean.tip_frontier_state(), Some(frontier_after(&held, 64)));
+        for b in &blocks[64..] {
+            lean.ingest_block(b, &[]);
+        }
+        assert_eq!(lean.held_positions(), vec![5, 20, 41, 66], "the note after the jump is found at its position");
+        for s in [64u64, 69, 70] {
+            for p in [5u64, 20, 41] {
+                assert_eq!(lean.witness_path_at(p, s).map(|w| w.auth_path().to_vec()), held.witness_path_at(p, s).map(|w| w.auth_path().to_vec()), "{p} at {s}");
+            }
+        }
+        assert_eq!(lean.witness_path_at(66, 70).map(|w| w.auth_path().to_vec()), held.witness_path_at(66, 70).map(|w| w.auth_path().to_vec()));
+        // Not with a note that still needs its leaves.
+        assert_eq!(lean.jump_to_frontier(&frontier_after(&held, 70), 0, 0).is_err(), true);
     }
 
     /// A witness may declare at most one filled ommer per tree level. The count is read from

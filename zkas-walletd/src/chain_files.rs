@@ -700,6 +700,18 @@ pub fn export_offline(out_dir: &std::path::Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Cut the probe file of one published segment and check it reads back: leaf count equal to the
+/// segment's signed frontiers, last block the segment's end.
+pub fn probe_file_of(genesis: &RpcHash, index: u64, blocks: &[RpcShieldedChainBlock], to: &Boundary) -> Result<Vec<u8>, String> {
+    let lbs = blocks.iter().map(light_block).collect::<Result<Vec<_>, _>>()?;
+    let bytes = light::encode_probe(&genesis.as_bytes(), index, &lbs)?;
+    let p = light::Probe::parse(&bytes, &genesis.as_bytes(), index)?;
+    if p.blocks != blocks.len() as u64 || RpcHash::from_bytes(p.last_hash).to_string() != to.block || p.last_daa != to.daa {
+        return Err("probe does not end at the segment's end".into());
+    }
+    Ok(bytes)
+}
+
 /// Cut the light file of one published segment and check it reads back as the segment's blocks.
 pub fn light_file_of(genesis: &RpcHash, index: u64, blocks: &[RpcShieldedChainBlock]) -> Result<Vec<u8>, String> {
     let lbs = blocks.iter().map(light_block).collect::<Result<Vec<_>, _>>()?;
@@ -743,7 +755,7 @@ pub fn export_light(out_dir: &std::path::Path, manifest: &Manifest, genesis: &Rp
     }
     let mut written = 0usize;
     for s in &manifest.segments {
-        if light_entry_for(&lm, s).is_some() {
+        if light_entry_for(&lm, s).is_some_and(|e| e.probe_file.is_some()) {
             continue;
         }
         let t0 = std::time::Instant::now();
@@ -753,6 +765,12 @@ pub fn export_light(out_dir: &std::path::Path, manifest: &Manifest, genesis: &Rp
         }
         let blocks = decode_segment(&file, genesis, s.index)?;
         let bytes = light_file_of(genesis, s.index, &blocks).map_err(|e| format!("segment {}: {e}", s.index))?;
+        let probe = probe_file_of(genesis, s.index, &blocks, &s.to).map_err(|e| format!("segment {}: {e}", s.index))?;
+        let probe_sha = sha256_hex(&probe);
+        let probe_name = format!("prb-{:06}-{}.zkp", s.index, &probe_sha[..16]);
+        let ptmp = out_dir.join(format!("{probe_name}.tmp"));
+        std::fs::write(&ptmp, &probe).map_err(|e| e.to_string())?;
+        std::fs::rename(&ptmp, out_dir.join(&probe_name)).map_err(|e| e.to_string())?;
         let sha = sha256_hex(&bytes);
         let name = format!("lgt-{:06}-{}.zkl", s.index, &sha[..16]);
         let tmp = out_dir.join(format!("{name}.tmp"));
@@ -769,13 +787,18 @@ pub fn export_light(out_dir: &std::path::Path, manifest: &Manifest, genesis: &Rp
             segment_sha256: s.sha256.clone(),
             from_block: s.from.block.clone(),
             to_block: s.to.block.clone(),
+            probe_file: Some(probe_name),
+            probe_sha256: Some(probe_sha),
+            probe_bytes: Some(probe.len() as u64),
         });
         log::info!(
-            "light files: segment {} written: {} KB of {} KB ({:.0}%), {:.1} s",
+            "light files: segment {} written: {} KB ({:.0}%), probe {} KB ({:.0}%), of {} KB, {:.1} s",
             s.index,
             bytes.len() / 1024,
-            s.bytes / 1024,
             100.0 * bytes.len() as f64 / s.bytes.max(1) as f64,
+            probe.len() / 1024,
+            100.0 * probe.len() as f64 / s.bytes.max(1) as f64,
+            s.bytes / 1024,
             t0.elapsed().as_secs_f64()
         );
         written += 1;
@@ -1196,6 +1219,9 @@ pub struct ChainFiles {
     pub light_pages: AtomicU64,
     /// The signed slice roots (`slices-v1.json`), checked against the newest signed frontier.
     slice_roots: tokio::sync::Mutex<Option<(std::time::Instant, Arc<Vec<[u8; 32]>>)>>,
+    /// The last probes read, by segment index.
+    probes: Mutex<VecDeque<(u64, Arc<light::Probe>)>>,
+    pub probes_jumped: AtomicU64,
 }
 
 /// One detail chunk held in memory, by its file's SHA-256 (a tail chunk and the chunk that
@@ -1292,6 +1318,8 @@ impl ChainFiles {
             light_failed: Mutex::new(None),
             light_pages: AtomicU64::new(0),
             slice_roots: tokio::sync::Mutex::new(None),
+            probes: Mutex::new(VecDeque::new()),
+            probes_jumped: AtomicU64::new(0),
         })
     }
 
@@ -1414,6 +1442,58 @@ impl ChainFiles {
             }
         }
         held.as_ref().map(|(_, r)| r.clone())
+    }
+
+    /// The probe of the published segment that starts right after block `low`, with the segment's
+    /// entry: what a wallet whose notes are all slice notes reads to skip the segment whole.
+    pub async fn probe_after(&self, low: &RpcHash) -> Option<(SegmentEntry, Arc<light::Probe>)> {
+        if !self.light_enabled() || self.is_disabled() || self.is_paused() {
+            return None;
+        }
+        let man = self.manifest().await?;
+        let entry = man.segments.iter().find(|s| s.from.hash().as_ref() == Some(low))?.clone();
+        if let Some(p) = self.probes.lock().unwrap().iter().find(|(i, _)| *i == entry.index).map(|(_, p)| p.clone()) {
+            return Some((entry, p));
+        }
+        let lm = self.light_manifest().await?;
+        let le = light_entry_for(&lm, &entry)?.clone();
+        let (file, sha, bytes) = (le.probe_file?, le.probe_sha256?, le.probe_bytes?);
+        let ok = |b: &[u8]| b.len() as u64 == bytes && sha256_hex(b) == sha;
+        let mut got = None;
+        if let Some(dir) = self.cache_dir.as_ref()
+            && let Ok(b) = tokio::fs::read(dir.join(&file)).await
+            && ok(&b)
+        {
+            got = Some(b);
+        }
+        if got.is_none() {
+            for base in &self.bases {
+                if let Ok(b) = self.get_from(base, &file, bytes.min(light::MAX_LIGHT_BYTES)).await {
+                    if is_http(base) {
+                        self.bytes_downloaded.fetch_add(b.len() as u64, Ordering::Relaxed);
+                    }
+                    if ok(&b) {
+                        got = Some(b);
+                        break;
+                    }
+                }
+            }
+        }
+        let b = got?;
+        let genesis = self.genesis.as_bytes();
+        let index = entry.index;
+        let p = tokio::task::spawn_blocking(move || light::Probe::parse(&b, &genesis, index)).await.ok()?.ok()?;
+        if p.blocks != entry.blocks || RpcHash::from_bytes(p.last_hash).to_string() != entry.to.block || p.last_daa != entry.to.daa || entry.from.size + p.leaves != entry.to.size {
+            log::warn!("light files: probe {} does not match its segment; not used", entry.index);
+            return None;
+        }
+        let p = Arc::new(p);
+        let mut held = self.probes.lock().unwrap();
+        held.push_back((entry.index, p.clone()));
+        while held.len() > 2 {
+            held.pop_front();
+        }
+        Some((entry, p))
     }
 
     /// One light file's bytes, matching its manifest entry: disk cache, then the mirrors in order.

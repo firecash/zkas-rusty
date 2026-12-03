@@ -394,6 +394,119 @@ impl LightSegment {
     }
 }
 
+/// Probe files: what a wallet whose coins are all witnessed from their slices needs to decide
+/// that a segment holds nothing for it — every action's nullifier prefix, ephemeral key and 12
+/// ciphertext bytes, every coinbase recipient, and the leaf count — without the commitments (a
+/// third of a light file). A segment it finds clean is skipped whole: the wallet adopts the
+/// segment's signed end frontier ([`crate::walletdb::WalletDb::jump_to_frontier`]).
+///
+/// File: `gzip( PROBE_MAGIC | genesis 32 | segment u64 | blocks u32 | leaves u64 |
+/// last hash 32 | last blue u64 | last daa u64 | recipients u32 { 43 } | actions u32 {
+/// nullifier 8 | epk 32 | ciphertext 12 } )`.
+pub const PROBE_MAGIC: &[u8; 8] = b"ZKASPB01";
+pub const PROBE_ACTION_LEN: usize = NF_BYTES + 32 + ENC_BYTES;
+
+/// A decoded probe file.
+pub struct Probe {
+    pub segment: u64,
+    pub blocks: u64,
+    /// Leaves the segment appends (coinbase outputs that commit, plus actions).
+    pub leaves: u64,
+    pub last_hash: [u8; 32],
+    pub last_blue: u64,
+    pub last_daa: u64,
+    /// Every distinct coinbase recipient in the segment.
+    pub recipients: Vec<[u8; RECIPIENT_LEN]>,
+    /// Every action, padded as [`LightAction::padded`] with a zero commitment.
+    pub actions: Vec<CompactActionRecord>,
+}
+
+/// Cut a probe file from a segment's light blocks (every block's hash set).
+pub fn encode_probe(genesis: &[u8; 32], segment: u64, blocks: &[LightBlock]) -> Result<Vec<u8>, String> {
+    let last = blocks.last().ok_or("an empty segment")?;
+    let mut recipients: Vec<[u8; RECIPIENT_LEN]> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut leaves = 0u64;
+    let mut actions = 0u32;
+    for b in blocks {
+        for (r, _, c) in &b.outputs {
+            if seen.insert(*r) {
+                recipients.push(*r);
+            }
+            leaves += c.is_some() as u64;
+        }
+        for (_, a) in &b.txs {
+            leaves += a.len() as u64;
+            actions += a.len() as u32;
+        }
+    }
+    let mut w = Vec::with_capacity(64 + actions as usize * PROBE_ACTION_LEN);
+    w.extend_from_slice(PROBE_MAGIC);
+    w.extend_from_slice(genesis);
+    w.extend_from_slice(&segment.to_le_bytes());
+    w.extend_from_slice(&(blocks.len() as u32).to_le_bytes());
+    w.extend_from_slice(&leaves.to_le_bytes());
+    w.extend_from_slice(&last.hash.ok_or("the last block has no hash")?);
+    w.extend_from_slice(&last.blue_score.to_le_bytes());
+    w.extend_from_slice(&last.daa_score.to_le_bytes());
+    w.extend_from_slice(&(recipients.len() as u32).to_le_bytes());
+    for r in &recipients {
+        w.extend_from_slice(r);
+    }
+    w.extend_from_slice(&actions.to_le_bytes());
+    for b in blocks {
+        for (_, a) in &b.txs {
+            for x in a {
+                w.extend_from_slice(&x.nf);
+                w.extend_from_slice(&x.epk);
+                w.extend_from_slice(&x.enc);
+            }
+        }
+    }
+    let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::new(9));
+    gz.write_all(&w).map_err(|e| e.to_string())?;
+    gz.finish().map_err(|e| e.to_string())
+}
+
+impl Probe {
+    pub fn parse(file: &[u8], genesis: &[u8; 32], segment: u64) -> Result<Self, String> {
+        let mut raw = Vec::new();
+        flate2::read::GzDecoder::new(file).take(256 * 1024 * 1024).read_to_end(&mut raw).map_err(|e| format!("gzip: {e}"))?;
+        let mut r = Reader { b: &raw, at: 0 };
+        if r.take(8)? != PROBE_MAGIC {
+            return Err("not a probe file".into());
+        }
+        if &r.arr::<32>()? != genesis {
+            return Err("probe file is for another network".into());
+        }
+        if u64::from_le_bytes(r.arr()?) != segment {
+            return Err("probe file index does not match the manifest".into());
+        }
+        let blocks = u32::from_le_bytes(r.arr()?) as u64;
+        let leaves = u64::from_le_bytes(r.arr()?);
+        let last_hash = r.arr::<32>()?;
+        let last_blue = u64::from_le_bytes(r.arr()?);
+        let last_daa = u64::from_le_bytes(r.arr()?);
+        let nr = u32::from_le_bytes(r.arr()?) as usize;
+        if nr * RECIPIENT_LEN > raw.len() {
+            return Err("probe recipients run past the end".into());
+        }
+        let recipients = (0..nr).map(|_| r.arr::<RECIPIENT_LEN>()).collect::<Result<Vec<_>, _>>()?;
+        let na = u32::from_le_bytes(r.arr()?) as usize;
+        if na.checked_mul(PROBE_ACTION_LEN).is_none_or(|n| n != raw.len() - r.at) {
+            return Err("probe actions do not fill the file".into());
+        }
+        let mut actions = Vec::with_capacity(na);
+        for _ in 0..na {
+            let nf: [u8; NF_BYTES] = r.arr()?;
+            let epk: [u8; 32] = r.arr()?;
+            let enc: [u8; ENC_BYTES] = r.arr()?;
+            actions.push(LightAction { nf, cmx: [0u8; 32], epk, enc }.padded());
+        }
+        Ok(Self { segment, blocks, leaves, last_hash, last_blue, last_daa, recipients, actions })
+    }
+}
+
 /// One light file, as the light manifest lists it.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 pub struct LightEntry {
@@ -408,6 +521,13 @@ pub struct LightEntry {
     pub segment_sha256: String,
     pub from_block: String,
     pub to_block: String,
+    /// The segment's probe file (no commitments), when published.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub probe_file: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub probe_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub probe_bytes: Option<u64>,
 }
 
 /// `light-v1.json`, signed by the chain-files publisher like `manifest-v2.json`.
@@ -475,6 +595,25 @@ mod tests {
         assert_eq!(seg.index_of_daa(5001), None);
         assert!(LightSegment::parse(&file, &[0u8; 32], 7).is_err(), "another network");
         assert!(LightSegment::parse(&file, &g, 8).is_err(), "another segment");
+    }
+
+    #[test]
+    fn a_probe_file_carries_recipients_leaf_count_and_detection_bytes() {
+        let g = [9u8; 32];
+        let src = blocks(250);
+        let p = Probe::parse(&encode_probe(&g, 7, &src).unwrap(), &g, 7).unwrap();
+        let leaves: u64 = src.iter().map(|b| b.outputs.iter().filter(|o| o.2.is_some()).count() as u64 + b.txs.iter().map(|t| t.1.len() as u64).sum::<u64>()).sum();
+        assert_eq!(p.leaves, leaves);
+        assert_eq!(p.blocks, 250);
+        assert_eq!(p.last_hash, src[249].hash.unwrap());
+        assert_eq!(p.last_daa, src[249].daa_score);
+        let acts: Vec<CompactActionRecord> = src.iter().flat_map(|b| b.txs.iter().flat_map(|t| t.1.iter().map(|a| a.padded()))).collect();
+        assert_eq!(p.actions.len(), acts.len());
+        for (a, b) in p.actions.iter().zip(&acts) {
+            assert_eq!((a.nullifier, a.ephemeral_key, a.enc_ciphertext), (b.nullifier, b.ephemeral_key, b.enc_ciphertext));
+        }
+        assert_eq!(p.recipients.len(), 2);
+        assert!(Probe::parse(&encode_probe(&g, 7, &src).unwrap(), &g, 8).is_err());
     }
 
     #[test]

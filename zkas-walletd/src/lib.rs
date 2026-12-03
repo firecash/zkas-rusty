@@ -5670,6 +5670,38 @@ impl WalletEntry {
         // the lock released between pages, for the same page count per pass.
         let pages = if token == CHAIN_TREE_TOKEN { 1 } else { PAGES_PER_CHUNK };
         for _ in 0..pages {
+            // A wallet whose notes are all slice notes skips a published segment that holds
+            // nothing for it: its probe (no commitments, ~a quarter of the segment) is checked with
+            // this wallet's key, and the segment's signed end frontier adopted. Only up to the
+            // published slice roots (`WalletDb::jump_to_frontier`); the rest is read as pages.
+            if slice_mode {
+                let files = cache.lock().await.files.clone();
+                if let Some(f) = files
+                    && let Some((entry, probe)) = f.probe_after(&self.low).await
+                    && let (Some(fs), Some(to)) = (entry.to.frontier_state(), entry.to.hash())
+                {
+                    let clean = tokio::task::block_in_place(|| scan_pool().install(|| self.db.probe_is_clean(&probe)));
+                    let jumped = clean && self.db.jump_to_frontier(&fs, probe.leaves, probe.last_daa).is_ok();
+                    if jumped {
+                        f.probes_jumped.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        log::debug!("wallet {}: segment {} skipped by its probe (nothing for this wallet)", log_pseudonym(token), entry.index);
+                        self.low = to;
+                        self.scanned = probe.last_daa as usize;
+                        note_chain_block(probe.last_daa, probe.last_blue);
+                        self.boundaries.push_back((probe.last_blue, self.db.size()));
+                        self.boundary_blocks.insert(probe.last_blue, to.as_bytes());
+                        while self.boundaries.len() > matured_ring() {
+                            self.boundaries.pop_front();
+                        }
+                        if let Some(&(oldest_blue, _)) = self.boundaries.front() {
+                            self.boundary_blocks.retain(|blue, _| *blue >= oldest_blue);
+                        }
+                        self.files_unverified = true;
+                        self.mempool_cache.clear();
+                        continue;
+                    }
+                }
+            }
             // HARD TIMEOUT. There is ONE sync loop for every wallet, and it advances them
             // sequentially — so an await here that never returns does not stall one wallet,
             // it stalls ALL of them, forever. That was a live outage: a hung page fetch
