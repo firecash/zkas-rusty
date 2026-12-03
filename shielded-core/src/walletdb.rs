@@ -1012,6 +1012,9 @@ pub struct WalletDb {
     /// persisted beside `frozen`), and the slice height (16; smaller in tests).
     slice_roots: Vec<[u8; 32]>,
     slice_level: u8,
+    /// Tree states at anchors below the base (a poll's snapshot), handed in by the caller from
+    /// the node after checking their root ([`Self::remember_anchor`]); a few, not persisted.
+    older_anchors: Vec<FrontierState>,
     /// Roots of slices computed from leaves this wallet holds (when no published root is).
     held_slice_roots: std::sync::Mutex<HashMap<u64, MerkleHashOrchard>>,
     /// Number of leaves ingested so far, absolute (`base_size + leaves.len()`) — the
@@ -1562,6 +1565,7 @@ impl WalletDb {
             slice_roots: Vec::new(),
             slice_level: crate::slices::SLICE_LEVEL,
             held_slice_roots: std::sync::Mutex::new(HashMap::new()),
+            older_anchors: Vec::new(),
             size: 0,
             witnesses: Vec::new(),
             witness_budget: MAX_LIVE_WITNESSES,
@@ -3704,7 +3708,10 @@ impl WalletDb {
     /// The tree state at `n` leaves: the lag tree when the sync loop holds it there (the matured
     /// anchor, where a spend roots), else from the base frontier and the leaves held up to `n`.
     fn state_at(&self, n: u64) -> Option<FrontierState> {
-        if n < self.base_size || n > self.size {
+        if n < self.base_size {
+            return self.older_anchors.iter().find(|f| f.size == n).cloned();
+        }
+        if n > self.size {
             return None;
         }
         let f = if self.witnessed_upto == n {
@@ -3783,6 +3790,20 @@ impl WalletDb {
         self.held_slice_roots.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.prune_frozen();
         Ok(self.frozen.len())
+    }
+
+    /// The tree state at an anchor below this wallet's base (a poll's snapshot), so notes
+    /// witnessed from their slices can still be witnessed there. The caller checks `fs` against
+    /// the anchor's known root; a wrong one only makes those witnesses fail their own root check.
+    pub fn remember_anchor(&mut self, fs: FrontierState) {
+        if fs.size >= self.base_size || self.frozen.is_empty() {
+            return;
+        }
+        self.older_anchors.retain(|f| f.size != fs.size);
+        self.older_anchors.push(fs);
+        if self.older_anchors.len() > 8 {
+            self.older_anchors.remove(0);
+        }
     }
 
     /// Forget the slice siblings of notes no longer held (spent, or returned and spent).
@@ -6502,6 +6523,12 @@ mod tests {
         let restored = WalletDb::from_checkpoint(mine, &sliced.to_checkpoint()).expect("restores");
         assert_eq!(restored.frozen_count(), 3);
         assert!(restored.stranded_notes().is_empty(), "a note witnessed from its slice is not stranded");
+        // A poll snapshot below the base (40): no witness until its tree state is handed in.
+        let mut voter = WalletDb::from_checkpoint(mine, &sliced.to_checkpoint()).unwrap();
+        assert!(voter.witness_path_at(20, 40).is_none());
+        voter.remember_anchor(frontier_after(&held, 40));
+        assert_eq!(voter.witness_path_at(20, 40).map(|w| w.auth_path().to_vec()), held.witness_path_at(20, 40).map(|w| w.auth_path().to_vec()));
+        assert!(voter.witness_path_at(41, 40).is_none(), "a note after the snapshot has no witness there");
         check(&restored);
         let mut more = WalletDb::from_checkpoint(mine, &sliced.to_checkpoint()).unwrap();
         assert!(more.set_slice_roots(roots.clone()));

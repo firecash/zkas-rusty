@@ -259,6 +259,16 @@ async fn check_snapshot(state: &AppState, poll: &Poll) -> Result<(), ApiError> {
     Ok(())
 }
 
+/// The node's tree state at `at`'s block, when it is exactly `at` (leaf count and root).
+async fn snapshot_state(state: &AppState, at: &At) -> Option<FrontierState> {
+    let client = state.request_client().await?;
+    let hash = RpcHash::from_bytes(at.block);
+    let ts = tokio::time::timeout(SYNC_RPC_TIMEOUT, client.get_shielded_tree_state(Some(hash))).await.ok()?.ok()?;
+    let fs = FrontierState { size: ts.size, leaf: (ts.size > 0).then(|| ts.leaf.as_bytes()), ommers: ts.ommers.iter().map(|h| h.as_bytes()).collect() };
+    let root = GlobalTree::from_state(&fs).ok().map(|t| t.anchor().to_bytes());
+    (ts.block_hash == hash && ts.size == at.leaves && root == Some(at.root)).then_some(fs)
+}
+
 /// What a wallet can vote with, read under its lock.
 struct Selection {
     /// The chosen notes with their witnesses at the snapshot (empty when none were asked for).
@@ -280,7 +290,13 @@ async fn select(state: &Arc<AppState>, w: &Wallet, at: &At, positions: &[u64]) -
     if positions.iter().enumerate().any(|(i, p)| positions[..i].contains(p)) {
         return Err(err(StatusCode::BAD_REQUEST, "a note position is named twice"));
     }
-    let e = w.lock().await;
+    // A wallet whose base passed the snapshot witnesses its notes there from their slices, with
+    // the node's tree state at the snapshot block (checked against the snapshot root).
+    let older = if w.lock().await.db.base_size() > at.leaves { snapshot_state(state, at).await } else { None };
+    let mut e = w.lock().await;
+    if let Some(fs) = older {
+        e.db.remember_anchor(fs);
+    }
     if e.db.poisoned() {
         return Err(err(StatusCode::CONFLICT, "this wallet received inconsistent data from its node and is being rebuilt"));
     }
