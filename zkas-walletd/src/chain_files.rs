@@ -1222,6 +1222,8 @@ pub struct ChainFiles {
     /// The last probes read, by segment index.
     probes: Mutex<VecDeque<(u64, Arc<light::Probe>)>>,
     pub probes_jumped: AtomicU64,
+    /// Its wallet decides each segment start by a probe ([`Self::set_probe_mode`]).
+    probe_mode: std::sync::atomic::AtomicBool,
 }
 
 /// One detail chunk held in memory, by its file's SHA-256 (a tail chunk and the chunk that
@@ -1320,6 +1322,7 @@ impl ChainFiles {
             slice_roots: tokio::sync::Mutex::new(None),
             probes: Mutex::new(VecDeque::new()),
             probes_jumped: AtomicU64::new(0),
+            probe_mode: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -1494,6 +1497,13 @@ impl ChainFiles {
             held.pop_front();
         }
         Some((entry, p))
+    }
+
+    /// A device engine whose wallet skips clean segments by their probes: read-ahead then loads
+    /// only the segment a page is inside, never one that starts where the page ended (the probe
+    /// decides that one, and loading it downloaded light files the probe then skipped).
+    pub fn set_probe_mode(&self, on: bool) {
+        self.probe_mode.store(on, Ordering::Relaxed);
     }
 
     /// One light file's bytes, matching its manifest entry: disk cache, then the mirrors in order.
@@ -1966,7 +1976,10 @@ impl ChainFiles {
         let me = self.clone();
         tokio::spawn(async move {
             let Some(man) = me.manifest().await else { return };
-            let wanted = segments_within_reach(&man.segments, daa);
+            let mut wanted = segments_within_reach(&man.segments, daa);
+            if me.probe_mode.load(Ordering::Relaxed) {
+                wanted.retain(|s| s.from.daa < daa);
+            }
             // (the bound above also caps how many downloads run at once)
             for entry in wanted {
                 let skip = {

@@ -3674,6 +3674,11 @@ impl WalletDb {
         self.slice_roots.len()
     }
 
+    /// Whether the held note at `position` is witnessed from its slice.
+    pub fn is_frozen(&self, position: u64) -> bool {
+        self.frozen.contains_key(&position)
+    }
+
     /// How many held notes are witnessed from their slice.
     pub fn frozen_count(&self) -> usize {
         self.frozen.len()

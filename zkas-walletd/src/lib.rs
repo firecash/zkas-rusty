@@ -5619,7 +5619,11 @@ impl WalletEntry {
             let files = cache.lock().await.files.clone();
             match files {
                 Some(f) if f.light_enabled() => match f.slice_roots().await {
-                    Some(r) => self.db.set_slice_roots(r.as_ref().clone()) || self.db.slice_roots_len() > 0,
+                    Some(r) => {
+                        let on = self.db.set_slice_roots(r.as_ref().clone()) || self.db.slice_roots_len() > 0;
+                        f.set_probe_mode(on);
+                        on
+                    }
                     None => false,
                 },
                 _ => false,
@@ -5656,7 +5660,16 @@ impl WalletEntry {
         // this wallet is not caught up, so `page_limit` below is a full SHIELDED_PAGE
         // and the loop is fetch-bound; warm `prefetch_depth` pages at once so the
         // cores are not idle between round-trips. Fire-and-forget and cache-only.
-        if state.resources.prefetch_depth > 1 && self.preview_roll.is_empty() {
+        // Not where a probe decides next (a segment start, for a wallet whose notes are all slice
+        // notes): reading ahead from there downloads the light file of every segment the probe
+        // then skips (measured on mainnet: 70 MB for 20 segments, all of them skipped but two).
+        let probe_next = slice_mode
+            && self.db.held_positions().iter().all(|p| self.db.is_frozen(*p))
+            && match cache.lock().await.files.clone() {
+                Some(f) => f.probe_after(&self.low).await.is_some(),
+                None => false,
+            };
+        if state.resources.prefetch_depth > 1 && self.preview_roll.is_empty() && !probe_next {
             let depth = state.resources.prefetch_depth;
             tokio::spawn(deep_prefetch(state.clone(), client.clone(), self.low, depth));
         }
