@@ -1083,6 +1083,7 @@ impl Engine {
                     "feeKnown": h.fee_known,
                     "recipient": h.recipient.map(|r| addr_string(&r)),
                     "memo": (!h.memo.is_empty()).then(|| String::from_utf8_lossy(&h.memo).into_owned()),
+                    "vote": kaspa_shielded_core::vote::chunk_label(&h.memo).map(|(k, p)| serde_json::json!({ "kind": k.name(), "poll": hex::encode(p) })),
                     "credits": h.credits.iter().map(|c| serde_json::json!({
                         "recipient": addr_string(&c.recipient),
                         "amountSompi": c.value,

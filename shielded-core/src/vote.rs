@@ -737,6 +737,40 @@ impl BoxKind {
     }
 }
 
+impl BoxKind {
+    /// The kind's name as the wallet API reports it (`history` rows' `vote.kind`).
+    pub fn name(self) -> &'static str {
+        match self {
+            BoxKind::Ballot => "ballot",
+            BoxKind::Poll => "poll",
+            BoxKind::Intent => "intent",
+            BoxKind::Reveal => "reveal",
+            BoxKind::Roll => "roll",
+            BoxKind::Registration => "registration",
+            BoxKind::Transfer => "transfer",
+            BoxKind::Text => "text",
+        }
+    }
+}
+
+/// What a memo is when it is one chunk of a ballot-box message: its kind and the first 8 bytes of
+/// the poll (or roll) id it is for. `None` for any other memo, a typed one starting "ZKV1"
+/// included: the header must hold a chunk index below a count of at most [`MAX_CHUNKS`] and a
+/// payload length that fits. How a wallet's history names what a vote transaction did, and for
+/// which poll, instead of showing the chunk as text.
+pub fn chunk_label(memo: &[u8]) -> Option<(BoxKind, [u8; 8])> {
+    if memo.len() < CHUNK_HEADER_LEN || memo.len() > MEMO_LEN {
+        return None;
+    }
+    let kind = BoxKind::from_magic(&memo[..4])?;
+    let (i, n) = (memo[12] as usize, memo[13] as usize);
+    let len = u16::from_le_bytes([memo[14], memo[15]]) as usize;
+    if n == 0 || i >= n || n > MAX_CHUNKS || len == 0 || len > CHUNK_PAYLOAD_LEN {
+        return None;
+    }
+    Some((kind, memo[4..12].try_into().expect("8 bytes")))
+}
+
 /// A message read from, or to be sent to, the ballot box.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BoxMessage {
@@ -1735,6 +1769,31 @@ mod build {
             .map(|(i, alpha)| sign_spend_auth(&ask, *alpha, sighash).map(|s| (*i, s)).ok_or(VoteBuildError::BadSeed))
             .collect::<Result<Vec<_>, _>>()?;
         finalize_ballot_with(prepared, poll, choice, salt, signatures)
+    }
+}
+
+#[cfg(test)]
+mod chunk_label_tests {
+    use super::*;
+
+    #[test]
+    fn a_chunk_is_named_with_its_poll_and_a_typed_memo_is_not() {
+        let msg = BoxMessage { kind: BoxKind::Ballot, poll_prefix: [7u8; 8], body: vec![1u8; 700] };
+        let chunks = msg.chunks().unwrap();
+        assert!(chunks.len() > 1);
+        for c in &chunks {
+            let (k, p) = chunk_label(c).expect("a chunk");
+            assert_eq!(k.name(), "ballot");
+            assert_eq!(p, [7u8; 8]);
+            // Trailing zeros stripped, as history may hold them.
+            let end = c.iter().rposition(|&b| b != 0).map_or(0, |i| i + 1).max(CHUNK_HEADER_LEN);
+            assert_eq!(chunk_label(&c[..end]).map(|x| x.0), Some(BoxKind::Ballot));
+        }
+        assert_eq!(chunk_label(b"ZKV1 thanks for the coffee, see you at the vote"), None);
+        assert_eq!(chunk_label(b"hello"), None);
+        let mut bad = chunks[0];
+        bad[13] = 0;
+        assert_eq!(chunk_label(&bad), None);
     }
 }
 

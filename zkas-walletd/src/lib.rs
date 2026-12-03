@@ -13006,6 +13006,7 @@ fn history_json(prefix: Prefix, e: &WalletEntry, limit: Option<usize>, offset: O
                     // attributes each part.
                     "recipient": row_recipient(h).map(|r| String::from(&Address::new(prefix, Version::ShieldedOrchard, &r))),
                     "memo": (!h.memo.is_empty()).then(|| String::from_utf8_lossy(&h.memo).into_owned()),
+                    "vote": kaspa_shielded_core::vote::chunk_label(&h.memo).map(|(k, p)| serde_json::json!({ "kind": k.name(), "poll": hex::encode(p) })),
                     // Per-output breakdown. `recipient`/`amountSompi` stay exactly
                     // as they were for every existing client; a caller that must
                     // attribute a payment to one of its own addresses reads this
