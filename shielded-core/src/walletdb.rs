@@ -4084,14 +4084,15 @@ impl WalletDb {
     /// has ingested. The resulting path's root equals the tree root at that matured
     /// block, which consensus accepts as a finalized anchor (`is_shielded_anchor_final`).
     pub fn witness_path_at(&self, position: u64, matured_leaves: u64) -> Option<MerklePath> {
-        // A note below the base is witnessed from its slice, or not at all here.
-        if position < self.base_size {
-            return self.frozen_path_at(position, matured_leaves);
-        }
         // Fast path: the sync loop already advanced a live witness to this exact
         // matured cutoff, so the path is a lookup rather than a full replay.
         if let Some(path) = self.live_witness_path(position, matured_leaves) {
             return Some(path);
+        }
+        // A note below the base without a live witness (the notes of an adopted scan receipt have
+        // one) is witnessed from its slice, or not at all here.
+        if position < self.base_size {
+            return self.frozen_path_at(position, matured_leaves);
         }
         // Both absolute; the wallet only stores leaves after `base_size`.
         let rel = position.checked_sub(self.base_size)? as usize;

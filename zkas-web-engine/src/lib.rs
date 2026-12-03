@@ -762,7 +762,7 @@ impl Engine {
         // `to` frontier IS the tree there: skip hashing (~60% of a scan) and adopt it. The leaves
         // are kept, so a note found inside the segment — or a segment not ingested to its end —
         // rebuilds the tree from them instead.
-        let skip = !self.hash_every_leaf && self.db.notes().is_empty() && self.db.pending_spends().is_empty();
+        let skip = !self.hash_every_leaf && (self.db.slice_roots_len() > 0 || (self.db.notes().is_empty() && self.db.pending_spends().is_empty()));
         self.db.set_borrow_tree(skip);
         let res = self.ingest(&blocks[start..], None);
         self.db.set_borrow_tree(false);
@@ -774,6 +774,7 @@ impl Engine {
             self.db.compact_if_holding_nothing();
         }
         let n = res?;
+        self.roll_base_at(&to, &to_block);
         serde_json::to_string(&Ingested { ingested: n, low: self.low(), scanned: self.scanned, at_margin: false, sink_blue_score: 0 }).map_err(|e| e.to_string())
     }
 
@@ -812,7 +813,7 @@ impl Engine {
         drop(padded);
         let blocks: Vec<Block> = lbs.iter().map(block_of_light).collect();
         drop(lbs);
-        let skip = !self.hash_every_leaf && self.db.notes().is_empty() && self.db.pending_spends().is_empty();
+        let skip = !self.hash_every_leaf && (self.db.slice_roots_len() > 0 || (self.db.notes().is_empty() && self.db.pending_spends().is_empty()));
         self.db.set_borrow_tree(skip);
         let res = self.ingest_with(&blocks, None, true);
         self.db.set_borrow_tree(false);
@@ -824,7 +825,101 @@ impl Engine {
             self.db.compact_if_holding_nothing();
         }
         let n = res?;
+        self.roll_base_at(&to, &to_block);
         serde_json::to_string(&Ingested { ingested: n, low: self.low(), scanned: self.scanned, at_margin: false, sink_blue_score: 0 }).map_err(|e| e.to_string())
+    }
+
+    /// At a signed segment end, with slice roots: drop the leaves behind, keeping the notes'
+    /// in-slice siblings (`WalletDb::rebase_freezing_notes`). Refusals leave the wallet as it was.
+    fn roll_base_at(&mut self, to: &Boundary, to_block: &[u8; 32]) {
+        if self.db.slice_roots_len() == 0 || &self.low != to_block || !self.db.tree_is_valid() {
+            return;
+        }
+        if let Ok(fs) = to.frontier() {
+            let _ = self.db.rebase_freezing_notes(&fs);
+        }
+    }
+
+    /// Skip a published segment with its probe file (`kaspa_shielded_core::light::Probe`): when
+    /// nothing in it is for this wallet and every note it holds is witnessed from its slice, adopt
+    /// the segment's signed end frontier and answer `{"jumped": true, ...}`; otherwise change
+    /// nothing and answer `{"needs_light": true}` (the page reads the light or full segment).
+    pub fn probe_segment(&mut self, bytes: &[u8], index: u64, from_block_hex: &str, to_boundary_json: &str) -> Result<String, String> {
+        let probe = kaspa_shielded_core::light::Probe::parse(bytes, &genesis(), index)?;
+        let from = h32_hex(from_block_hex)?;
+        let to: Boundary = serde_json::from_str(to_boundary_json).map_err(|e| format!("segment end: {e}"))?;
+        let to_block = h32_hex(&to.block)?;
+        if self.low != from || probe.last_hash != to_block || probe.last_daa != to.daa {
+            return Ok(serde_json::json!({ "needs_light": true }).to_string());
+        }
+        if !self.db.probe_is_clean(&probe) {
+            return Ok(serde_json::json!({ "needs_light": true }).to_string());
+        }
+        let fs = to.frontier()?;
+        if let Err(why) = self.db.jump_to_frontier(&fs, probe.leaves, probe.last_daa) {
+            return Ok(serde_json::json!({ "needs_light": true, "why": why }).to_string());
+        }
+        self.low = to_block;
+        self.scanned = probe.last_daa;
+        Ok(serde_json::json!({ "jumped": true, "low": self.low(), "scanned": self.scanned }).to_string())
+    }
+
+    /// Take the signed slice roots (`slices-v1.json`), checked against the newest signed segment
+    /// frontier `newest_to_json`. Returns how many roots the wallet now uses.
+    pub fn slice_roots_from(&mut self, manifest_json: &str, newest_to_json: &str) -> Result<u32, String> {
+        use kaspa_shielded_core::slices::{check_roots_against_frontier, node_from_bytes, SlicesManifest, SLICES_MANIFEST_VERSION, SLICE_LEVEL};
+        let m: SlicesManifest = serde_json::from_str(manifest_json).map_err(|e| e.to_string())?;
+        if m.zkas_slices != SLICES_MANIFEST_VERSION || m.slice_level != SLICE_LEVEL || h32_hex(&m.genesis)? != genesis() {
+            return Err("slices manifest for another version, size or network".into());
+        }
+        let sig = m.signature.as_deref().ok_or("slices manifest is not signed")?;
+        let sig = secp256k1::schnorr::Signature::from_slice(&hex::decode(sig).map_err(|_| "signature is not hex")?).map_err(|e| e.to_string())?;
+        let d: [u8; 32] = Sha256::digest(m.signing_payload()).into();
+        let msg = secp256k1::Message::from_digest(d);
+        let secp = secp256k1::Secp256k1::verification_only();
+        if !PUBLISHER_KEYS.iter().filter_map(|k| k.parse::<secp256k1::XOnlyPublicKey>().ok()).any(|pk| secp.verify_schnorr(&sig, &msg, &pk).is_ok()) {
+            return Err("slices manifest signature does not match the publisher key".into());
+        }
+        let roots = m.roots().ok_or("a slice root is not hex")?;
+        let to: Boundary = serde_json::from_str(newest_to_json).map_err(|e| e.to_string())?;
+        let fs = to.frontier()?;
+        if (roots.len() as u64) << SLICE_LEVEL > fs.size {
+            return Err("slice roots past the newest signed frontier".into());
+        }
+        let nodes = roots.iter().map(node_from_bytes).collect::<Option<Vec<_>>>().ok_or("a slice root is not a tree node")?;
+        match check_roots_against_frontier(&nodes, SLICE_LEVEL, &fs) {
+            Ok(n) if n > 0 || roots.is_empty() => {}
+            _ => return Err("slice roots disagree with the signed frontier".into()),
+        }
+        if !self.db.set_slice_roots(roots) {
+            return Err("these roots do not extend the ones this wallet holds".into());
+        }
+        Ok(self.db.slice_roots_len() as u32)
+    }
+
+    /// The snapshot block (hex) of a poll or roll definition when this wallet must be handed the
+    /// tree state there ([`Engine::remember_anchor`]): its base has passed the snapshot and some of
+    /// its notes are witnessed from their slices. `None` otherwise.
+    pub fn snapshot_block_needed(&self, def_hex: &str) -> Option<String> {
+        if self.db.frozen_count() == 0 {
+            return None;
+        }
+        let (block, leaves) = match self.vote_poll(def_hex) {
+            Ok(p) => (p.snapshot_block, p.snapshot_leaves),
+            Err(_) => {
+                let r = self.vote_roll(def_hex).ok()?;
+                (r.snapshot_block, r.snapshot_leaves)
+            }
+        };
+        (leaves < self.db.leaf_span().0).then(|| hex::encode(block))
+    }
+
+    /// The tree state at an older anchor (the gateway's `/tree?block=` answer), for witnesses of
+    /// notes kept as slices there. A wrong one only fails those witnesses' root checks.
+    pub fn remember_anchor_json(&mut self, boundary_json: &str) -> Result<(), String> {
+        let b: Boundary = serde_json::from_str(boundary_json).map_err(|e| e.to_string())?;
+        self.db.remember_anchor(b.frontier()?);
+        Ok(())
     }
 
     /// Ingest a gateway page fetched with `after=low()`. Stops at the tip margin.
@@ -914,6 +1009,26 @@ impl Engine {
     }
 
     /// See [`Engine::page`].
+    /// [`Engine::probe_segment`].
+    pub fn ingest_probe_segment(&mut self, bytes: &[u8], index: u64, from_block_hex: &str, to_boundary_json: &str) -> Result<String, JsValue> {
+        self.probe_segment(bytes, index, from_block_hex, to_boundary_json).map_err(err)
+    }
+
+    /// [`Engine::slice_roots_from`].
+    pub fn set_slice_roots(&mut self, manifest_json: &str, newest_to_json: &str) -> Result<u32, JsValue> {
+        self.slice_roots_from(manifest_json, newest_to_json).map_err(err)
+    }
+
+    /// [`Engine::snapshot_block_needed`].
+    pub fn snapshot_needs_state(&self, def_hex: &str) -> Option<String> {
+        self.snapshot_block_needed(def_hex)
+    }
+
+    /// [`Engine::remember_anchor_json`].
+    pub fn remember_anchor(&mut self, boundary_json: &str) -> Result<(), JsValue> {
+        self.remember_anchor_json(boundary_json).map_err(err)
+    }
+
     /// [`Engine::segment_light`]: a light segment, or `{"needs_full": true}`.
     pub fn ingest_light_segment(&mut self, bytes: &[u8], index: u64, from_block_hex: &str, to_boundary_json: &str) -> Result<String, JsValue> {
         self.segment_light(bytes, index, from_block_hex, to_boundary_json).map_err(err)
@@ -2595,6 +2710,80 @@ mod light_tests {
         assert_eq!(light.scanned(), last.daa_score);
         assert_eq!(light.tip_frontier(), full.tip_frontier(), "the same tree as from the full blocks");
         assert_eq!(light.db.size(), 150);
+    }
+
+    /// A wallet whose coins are kept as slices skips a segment that holds nothing for it by its
+    /// probe file, ends on the same tree as a wallet reading every block, and still witnesses its
+    /// coins identically.
+    #[test]
+    fn a_probe_skips_a_segment_that_holds_nothing_for_the_wallet() {
+        use kaspa_shielded_core::light::encode_probe;
+        use kaspa_shielded_core::slices::subtree_root;
+        let me = [3u8; 32];
+        let mine = address_bytes_from_seed(me).unwrap();
+        let stranger = address_bytes_from_seed([4u8; 32]).unwrap();
+        let from = [0xaa; 32];
+        let blocks = chain(|i| if i == 5 || i == 20 { mine } else { stranger });
+        let mut full = engine(me, from);
+        full.set_hash_every_leaf(true);
+        full.ingest(&blocks, None).unwrap();
+        let roots: Vec<[u8; 32]> = (0..18u64)
+            .map(|k| {
+                let leaves: Vec<_> = (k * 8..k * 8 + 8).map(|i| kaspa_shielded_core::slices::node_from_bytes(&full.db.leaf_at(i).unwrap()).unwrap()).collect();
+                subtree_root(&leaves, 3).unwrap().to_bytes()
+            })
+            .collect();
+        // The light wallet reads blocks 0..64, rolls its base to 64 keeping its two coins as slices.
+        let mut e = engine(me, from);
+        e.db.set_slice_level_for_tests(3);
+        assert!(e.db.set_slice_roots(roots.clone()));
+        e.ingest(&blocks[..64], None).unwrap();
+        let mut at64 = engine(me, from);
+        at64.set_hash_every_leaf(true);
+        at64.ingest(&blocks[..64], None).unwrap();
+        let fs64 = at64.db.tip_frontier_state().unwrap();
+        assert_eq!(e.db.rebase_freezing_notes(&fs64), Ok(2));
+        // The probe of blocks 64..144 (to a slice boundary: the published roots end at 144).
+        let lbs: Vec<LightBlock> = blocks[64..144]
+            .iter()
+            .map(|b| LightBlock {
+                hash: Some(b.hash),
+                blue_score: b.blue_score,
+                daa_score: b.daa_score,
+                timestamp: b.timestamp,
+                outputs: b.outputs.iter().map(|(sc, v, c)| (sc[..43].try_into().unwrap(), *v, *c)).collect(),
+                txs: Vec::new(),
+            })
+            .collect();
+        let probe = encode_probe(&genesis(), 9, &lbs).unwrap();
+        let mut at144 = engine(me, from);
+        at144.set_hash_every_leaf(true);
+        at144.ingest(&blocks[..144], None).unwrap();
+        let fs = at144.db.tip_frontier_state().unwrap();
+        let last = &blocks[143];
+        let to = Boundary { block: hex::encode(last.hash), daa: last.daa_score, size: fs.size, leaf: hex::encode(fs.leaf.unwrap()), ommers: fs.ommers.iter().map(hex::encode).collect() };
+        let r: serde_json::Value = serde_json::from_str(&e.probe_segment(&probe, 9, &hex::encode(blocks[63].hash), &serde_json::to_string(&to).unwrap()).unwrap()).unwrap();
+        assert_eq!(r["jumped"], true, "{r}");
+        assert_eq!(e.low(), hex::encode(last.hash));
+        assert_eq!(e.db.tip_frontier_state(), Some(fs));
+        // The rest read normally; the same tree and the same witnesses as the full wallet.
+        e.ingest(&blocks[144..], None).unwrap();
+        assert_eq!(e.tip_frontier(), full.tip_frontier());
+        for p in [5u64, 20] {
+            assert_eq!(e.db.witness_path_at(p, 150).map(|w| w.auth_path().to_vec()), full.db.witness_path_at(p, 150).map(|w| w.auth_path().to_vec()));
+        }
+        // A probe naming a payout to this wallet is not skipped.
+        let mut paid = lbs.clone();
+        paid[3].outputs[0].0 = mine;
+        let probe = encode_probe(&genesis(), 9, &paid).unwrap();
+        let mut f = engine(me, from);
+        f.db.set_slice_level_for_tests(3);
+        assert!(f.db.set_slice_roots(roots));
+        f.ingest(&blocks[..64], None).unwrap();
+        assert_eq!(f.db.rebase_freezing_notes(&fs64), Ok(2));
+        let r: serde_json::Value = serde_json::from_str(&f.probe_segment(&probe, 9, &hex::encode(blocks[63].hash), &serde_json::to_string(&to).unwrap()).unwrap()).unwrap();
+        assert_eq!(r["needs_light"], true);
+        assert_eq!(f.low(), hex::encode(blocks[63].hash));
     }
 
     #[test]
