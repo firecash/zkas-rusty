@@ -440,9 +440,9 @@ async fn run(cli: Cli) {
                 std::process::exit(2);
             };
             match zkas_walletd::graft_wallet(&dir, token, older, admin_secret.as_deref()) {
-                Ok(report) => println!("{token}: {report}"),
+                Ok(report) => println!("{}: {report}", zkas_walletd::log_pseudonym(token)),
                 Err(e) => {
-                    eprintln!("{token}: graft refused: {e}");
+                    eprintln!("{}: graft refused: {e}", zkas_walletd::log_pseudonym(token));
                     std::process::exit(1);
                 }
             }

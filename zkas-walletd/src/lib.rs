@@ -830,7 +830,7 @@ async fn submit_guarded(state: &AppState, client: &GrpcClient, tx: &Transaction)
                     (&fresh, SUBMIT_RESEND_DEADLINE)
                 }
                 None => {
-                    log::warn!("submit: transaction {txid_text}: no node connection for resend {attempt}");
+                    log::warn!("submit: no node connection for resend {attempt}");
                     continue;
                 }
             }
@@ -841,11 +841,11 @@ async fn submit_guarded(state: &AppState, client: &GrpcClient, tx: &Transaction)
         match sent {
             Ok(id) => return Ok(Submitted { id, presumed: false }),
             Err(e) if submit_already_in(&e, &txid_text) => {
-                log::info!("submit: transaction {txid_text} is already with the node (attempt {}); an earlier send got through", attempt + 1);
+                log::info!("submit: the transaction is already with the node (attempt {}); an earlier send got through", attempt + 1);
                 return Ok(Submitted { id: txid, presumed: false });
             }
             Err(e) if submit_transport_unknown(&e) => {
-                log::warn!("submit: transaction {txid_text}: transport failure on attempt {} ({e}); sending the same transaction again", attempt + 1);
+                log::warn!("submit: transport failure on attempt {} ({e}); sending the same transaction again", attempt + 1);
                 unknown = Some(e.to_string());
             }
             // A refusal of the very first send is the node's verdict. After a failed attempt it
@@ -854,13 +854,13 @@ async fn submit_guarded(state: &AppState, client: &GrpcClient, tx: &Transaction)
             Err(e) => match unknown {
                 None => return Err(e),
                 Some(first) => {
-                    log::error!("submit: transaction {txid_text}: OUTCOME UNKNOWN — first attempt failed in transport ({first}), a resend was refused ({e})");
+                    log::error!("submit: OUTCOME UNKNOWN — first attempt failed in transport ({first}), a resend was refused");
                     return Ok(Submitted { id: txid, presumed: true });
                 }
             },
         }
     }
-    log::error!("submit: transaction {txid_text}: OUTCOME UNKNOWN after {} sends ({})", SUBMIT_REBROADCASTS + 1, unknown.unwrap_or_default());
+    log::error!("submit: OUTCOME UNKNOWN after {} sends ({})", SUBMIT_REBROADCASTS + 1, unknown.unwrap_or_default());
     Ok(Submitted { id: txid, presumed: true })
 }
 
@@ -1229,7 +1229,7 @@ fn shared_leaf_upto(dir: &str, token: &str, db: &WalletDb) -> u64 {
             (Some(mine), Some(theirs)) if mine == theirs => {}
             _ => {
                 log::warn!(
-                    "wallet {}: leaf {pos} differs from the shared chain tree file (or is unreadable); writing the full checkpoint",
+                    "wallet {}: a leaf differs from the shared chain tree file (or is unreadable); writing the full checkpoint",
                     log_pseudonym(token)
                 );
                 return 0;
@@ -3570,9 +3570,7 @@ fn parse_scan_bytes_why(
         if db.size() != fs.size {
             *why = CheckpointReject::Unverifiable;
             log::warn!(
-                "cannot verify wallet checkpoint at cursor {low} against the node yet: wallet {} leaves, node {} leaves{} — keeping the checkpoint and retrying",
-                db.size(),
-                fs.size,
+                "cannot verify a wallet checkpoint against the node yet: leaf counts differ{} — keeping the checkpoint and retrying",
                 if fs.size == 0 { " (node holds no shielded state for this block)" } else { "" },
             );
             return None;
@@ -3581,11 +3579,7 @@ fn parse_scan_bytes_why(
         if db.anchor() != expected {
             *why = CheckpointReject::Divergent;
             log::warn!(
-                "rejecting divergent wallet checkpoint at cursor {low}: wallet size/root {}/{}, node size/root {}/{}",
-                db.size(),
-                hex(&db.anchor()),
-                fs.size,
-                hex(&expected),
+                "rejecting a divergent wallet checkpoint: its root differs from the node's at its cursor",
             );
             return None;
         }
@@ -3774,9 +3768,11 @@ fn build_fvk_index(dir: &str, secret: Option<&str>) -> HashMap<[u8; 96], HashSet
 // Offline admin tooling (`--diagnose` / `--graft`). Run with the daemon STOPPED:
 // both operate on the same scan files the sync loop rewrites.
 
-/// Report every wallet in `dir`: note count, compaction base, and — the reason
-/// this exists — **stranded** notes (below the base with no witness; the
-/// note@564934 incident). One line per wallet.
+/// Report every wallet in `dir`: note count, tree size, and — the reason this
+/// exists — the count of **stranded** notes (below the base with no witness; the
+/// 2026 stranded-note incident). One line per wallet, named by its log pseudonym:
+/// no token, balance, value, position or sync point, so the report can be pasted
+/// into a ticket without identifying a wallet or its on-chain activity.
 pub fn diagnose_wallets(dir: &str, secret: Option<&str>) -> String {
     let mut out = String::new();
     let Ok(entries) = std::fs::read_dir(dir) else {
@@ -3790,34 +3786,24 @@ pub fn diagnose_wallets(dir: &str, secret: Option<&str>) -> String {
     tokens.sort();
     for token in tokens {
         let Some((key, ..)) = load_wallet_meta(dir, &token, secret) else {
-            out.push_str(&format!("{token}: wallet file missing/undecryptable (need --wallet-secret?)\n"));
+            out.push_str(&format!("{}: wallet file missing/undecryptable (need --wallet-secret?)\n", log_pseudonym(&token)));
             continue;
         };
         let Ok(buf) = std::fs::read(scan_path(dir, &token)) else {
-            out.push_str(&format!("{token}: scan file unreadable\n"));
+            out.push_str(&format!("{}: scan file unreadable\n", log_pseudonym(&token)));
             continue;
         };
-        let Some((_, (db, _, scanned, ..))) = parse_scan_bytes(&buf, key, None, Some(dir)) else {
-            out.push_str(&format!("{token}: scan checkpoint does not parse\n"));
+        let Some((_, (db, ..))) = parse_scan_bytes(&buf, key, None, Some(dir)) else {
+            out.push_str(&format!("{}: scan checkpoint does not parse\n", log_pseudonym(&token)));
             continue;
         };
         let stranded = db.stranded_notes();
-        // Summed in u128 like `balance()`: a report over a corrupt file must not overflow.
-        let stranded_value: u128 = stranded.iter().map(|n| n.value() as u128).sum();
         out.push_str(&format!(
-            "{token}: notes={} balance={} scanned={} base={} size={} stranded={} stranded_value={}{}\n",
+            "{}: notes={} size={} stranded={}\n",
+            log_pseudonym(&token),
             db.notes().len(),
-            fmt_fc(db.balance()),
-            scanned,
-            db.base_size(),
             db.size(),
             stranded.len(),
-            fmt_fc(stranded_value),
-            if stranded.is_empty() {
-                String::new()
-            } else {
-                format!(" positions={:?}", stranded.iter().map(|n| n.position).collect::<Vec<_>>())
-            },
         ));
     }
     out
@@ -3842,7 +3828,7 @@ pub fn graft_wallet(dir: &str, token: &str, older_scan: &str, secret: Option<&st
     let after = db.stranded_notes().len();
     save_checkpoint(dir, token, &genesis, &low, scanned as u64, &db, &boundaries, &load_anchor_blocks(dir, token), sink_blue, blind_below)
         .map_err(|e| format!("write repaired checkpoint: {e}"))?;
-    Ok(format!("grafted {restored} leaves back (base now {}); stranded notes {before} -> {after}", db.base_size()))
+    Ok(format!("grafted {restored} leaves back; stranded notes {before} -> {after}"))
 }
 
 // ---------------------------------------------------------------------------
@@ -5410,7 +5396,7 @@ impl WalletEntry {
             done += 1;
             if receipt {
                 if self.db.recover_received_from_bundle(&txid, &bundle) {
-                    log::info!("history: receipt {} at daa {daa} — memo recovered from the full transaction", hex(&txid[..8]));
+                    log::info!("history: receipt memo recovered from the full transaction");
                 }
                 // Whether or not a memo was found: the row is now fully read, and a ledger
                 // waiting on `memoKnown` must learn that an empty memo is final.
@@ -5418,8 +5404,7 @@ impl WalletEntry {
             } else {
                 let recovered = self.db.recover_sent_from_bundle(&txid, &bundle);
                 log::info!(
-                    "history: own send {} at daa {daa} — {}",
-                    hex(&txid[..8]),
+                    "history: own send — {}",
                     if recovered { "recipient/amount/memo/fee recovered from the full transaction" } else { "fee recovered; no recipient (sent without this wallet's OVK)" }
                 );
             }
@@ -5597,7 +5582,7 @@ impl WalletEntry {
                     f.disable("a light file window differs from the node's blocks");
                 }
                 log::error!(
-                    "wallet {token_p}: the node's blocks after {cursor} differ from the light file's; chain files disabled, the node serves every page",
+                    "wallet {token_p}: the node's blocks differ from the light file's; chain files disabled, the node serves every page",
                     token_p = log_pseudonym(token)
                 );
                 return Err("published chain data disagreed with the node; reading from the node".into());
@@ -5641,12 +5626,7 @@ impl WalletEntry {
         self.stats.light_windows += windows.len() as u64;
         if !windows.is_empty() {
             log::debug!(
-                "wallet {token_p}: light page after {}: {} of {} blocks re-read from the node ({} windows, {} filter hits), {} ms",
-                resp.low,
-                from_node.iter().filter(|x| **x).count(),
-                blocks.len(),
-                windows.len(),
-                hits.len(),
+                "wallet {token_p}: light page: blocks re-read from the node, {} ms",
                 t0.elapsed().as_millis(),
                 token_p = log_pseudonym(token)
             );
@@ -5785,8 +5765,7 @@ impl WalletEntry {
             let t0 = std::time::Instant::now();
             let ok = tokio::task::block_in_place(|| self.db.rebuild_tree_from_leaves());
             log::info!(
-                "wallet {token_p}: rebuilt its own tree from {} leaves in {:.1} s ({}); it had skipped hashing while borrowing a frontier it can no longer adopt (a note found mid-segment, the chain files ended, or a shared tree this engine does not build)",
-                self.db.size(),
+                "wallet {token_p}: rebuilt its own tree in {:.1} s ({}); it had skipped hashing while borrowing a frontier it can no longer adopt (a note found mid-segment, the chain files ended, or a shared tree this engine does not build)",
                 t0.elapsed().as_secs_f64(),
                 if ok { "ok" } else { "FAILED: leaves do not reach the tip" },
                 token_p = log_pseudonym(&token)
@@ -5839,7 +5818,7 @@ impl WalletEntry {
                     let jumped = clean && self.db.jump_to_frontier(&fs, probe.leaves, probe.last_daa).is_ok();
                     if jumped {
                         f.probes_jumped.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        log::debug!("wallet {}: segment {} skipped by its probe (nothing for this wallet)", log_pseudonym(token), entry.index);
+                        log::debug!("wallet {}: a segment skipped by its probe (nothing for this wallet)", log_pseudonym(token));
                         self.low = to;
                         self.scanned = probe.last_daa as usize;
                         note_chain_block(probe.last_daa, probe.last_blue);
@@ -5942,12 +5921,11 @@ impl WalletEntry {
                             Ok(()) => {
                                 self.reorged_strikes += 1;
                                 self.error = Some("wallet cursor no longer usable on the node; rescanning".into());
-                                log::info!("wallet cursor unusable (strike {}/{REORG_STRIKES}): {e}", self.reorged_strikes);
+                                log::info!("wallet cursor unusable (strike {}/{REORG_STRIKES})", self.reorged_strikes);
                             }
                             Err(why) => {
                                 log::debug!(
-                                    "wallet cursor {} reported unusable ({e}) but the node has not reached it ({why}); checkpoint kept, no strike",
-                                    self.low
+                                    "wallet cursor reported unusable but the node has not reached it; checkpoint kept, no strike"
                                 );
                                 self.error = Some(format!("node is behind the wallet cursor ({why}); waiting"));
                             }
@@ -6219,7 +6197,7 @@ impl WalletEntry {
                                     Some(own) if !same_hits(&own, &found) => {
                                         DETECT_MISMATCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                                         log::error!(
-                                            "wallet {token_p}: cohort detection DIFFERS from plain decryption on page {page_low} ({} vs {} hits); using the plain answer",
+                                            "wallet {token_p}: cohort detection DIFFERS from plain decryption on a page ({} vs {} hits); using the plain answer",
                                             found.len(),
                                             own.len(),
                                             token_p = log_pseudonym(token)
@@ -6333,17 +6311,17 @@ impl WalletEntry {
                         // halts for the operator.
                         if poison_rebuild_allowed(token) {
                             log::error!(
-                                "wallet {token_p}: the node served block {} with a nullifier this wallet already saw; \
+                                "wallet {token_p}: the node served a block with a nullifier this wallet already saw; \
                                  retiring the checkpoint and rebuilding the wallet",
-                                b.hash, token_p = log_pseudonym(&token));
+                                token_p = log_pseudonym(&token));
                             self.audit_retire = true;
                             self.journal_rebuild(&state.wallet_dir, token);
                             self.error = Some("inconsistent shielded data (repeated nullifier); rebuilding the wallet".into());
                         } else {
                             log::error!(
-                                "wallet {token_p}: the node served block {} with a nullifier this wallet already saw, again after \
+                                "wallet {token_p}: the node served a block with a nullifier this wallet already saw, again after \
                                  a rebuild; refusing to continue from inconsistent data (point walletd at another node)",
-                                b.hash, token_p = log_pseudonym(&token));
+                                token_p = log_pseudonym(&token));
                             self.error = Some("inconsistent shielded data from the node (repeated nullifier); sync halted".into());
                         }
                         // Leaves the blocking section; the pass returns right after it.
@@ -6431,7 +6409,7 @@ impl WalletEntry {
                             f.pause(chain_files::UNCONFIRMED_PAUSE);
                         }
                         log::warn!(
-                            "wallet {token_p}: a chain-files page after block {page_low} changed this wallet but the node could not confirm it now; resuming from the last checkpoint",
+                            "wallet {token_p}: a chain-files page changed this wallet but the node could not confirm it now; resuming from the last checkpoint",
                             token_p = log_pseudonym(&token)
                         );
                         self.reload_from_checkpoint = true;
@@ -6448,7 +6426,7 @@ impl WalletEntry {
                             // The node's page differs from the file's, and the node differs from the
                             // signed files at a segment end as well: the file stands, the node is suspect.
                             log::error!(
-                                "wallet {token_p}: a chain-files page after block {page_low} changed this wallet and was NOT the node's page, and the node ALSO differs from the signed chain files at block {at}; keeping the page and the files — the node is suspect",
+                                "wallet {token_p}: a chain-files page changed this wallet and was NOT the node's page, and the node ALSO differs from the signed chain files at block {at}; keeping the page and the files — the node is suspect",
                                 token_p = log_pseudonym(&token)
                             );
                             self.error = Some("the node disagrees with the signed chain files; waiting".into());
@@ -6460,7 +6438,7 @@ impl WalletEntry {
                             }
                         }
                         log::error!(
-                            "wallet {token_p}: a chain-files page after block {page_low} changed this wallet and was NOT the node's page; rebuilding from the node",
+                            "wallet {token_p}: a chain-files page changed this wallet and was NOT the node's page; rebuilding from the node",
                             token_p = log_pseudonym(&token)
                         );
                         self.audit_retire = true;
@@ -6469,7 +6447,7 @@ impl WalletEntry {
                         return;
                     }
                     log::info!(
-                        "wallet {token_p}: chain-files page after block {page_low} changed this wallet; confirmed identical to the node's",
+                        "wallet {token_p}: a chain-files page changed this wallet; confirmed identical to the node's",
                         token_p = log_pseudonym(&token)
                     );
                 }
@@ -6510,8 +6488,8 @@ impl WalletEntry {
             if advanced && slice_mode && !self.build_in_flight && self.db.tree_is_valid() {
                 if let Some(fs) = cache.lock().await.files.clone().and_then(|f| f.frontier_at(&self.low)) {
                     match self.db.rebase_freezing_notes(&fs) {
-                        Ok(n) => log::debug!("wallet {}: base at {} (segment end), {n} note(s) witnessed from their slices", log_pseudonym(token), fs.size),
-                        Err(why) => log::debug!("wallet {}: base not moved at {} ({why})", log_pseudonym(token), fs.size),
+                        Ok(_) => log::debug!("wallet {}: base moved to a segment end, notes witnessed from their slices", log_pseudonym(token)),
+                        Err(why) => log::debug!("wallet {}: base not moved ({why})", log_pseudonym(token)),
                     }
                 }
             }
@@ -6743,7 +6721,7 @@ impl WalletEntry {
                                 if self.subtree_low_mem_logged.is_none_or(|at| at.elapsed() >= SUBTREE_LOW_MEM_RELOG) {
                                     self.subtree_low_mem_logged = Some(std::time::Instant::now());
                                     log::warn!(
-                                        "subtree cache deferred ({span} leaves): only {free} MB free, floor is {floor} MB; this wallet keeps the replay path for now (a send will build it off-lock instead)"
+                                        "subtree cache deferred: only {free} MB free, floor is {floor} MB; this wallet keeps the replay path for now (a send will build it off-lock instead)"
                                     );
                                 }
                             }
@@ -6811,8 +6789,7 @@ impl WalletEntry {
                     if !self.witnesses_warm {
                         self.force_checkpoint = true;
                         log::info!(
-                            "wallet spend-ready from the subtree cache (notes={note_count}, matured={matured}) — skipping a {}-leaf witness climb it would never read",
-                            matured.saturating_sub(self.db.witnessed_upto())
+                            "wallet spend-ready from the subtree cache (matured={matured}) — skipping a witness climb it would never read"
                         );
                     }
                     self.witnesses_warm = true;
@@ -6842,12 +6819,11 @@ impl WalletEntry {
                     let idle = self.db.notes().is_empty() || climb == 0;
                     if idle {
                         log::debug!(
-                            "subtree cache not serving at matured={matured}, but nothing to climb (notes={}, climb={climb})",
-                            self.db.notes().len()
+                            "subtree cache not serving at matured={matured}, but nothing to climb"
                         );
                     } else {
                         log::warn!(
-                            "subtree cache unavailable at matured={matured} (failed={}); resuming a {climb}-leaf witness climb for this wallet",
+                            "subtree cache unavailable at matured={matured} (failed={}); resuming a witness climb for this wallet",
                             self.db.subtree_cache_failed()
                         );
                     }
@@ -6928,7 +6904,7 @@ impl WalletEntry {
                         let ok = tokio::task::block_in_place(|| self.db.install_witness(pos, matured));
                         adopted += 1;
                         log::info!(
-                            "adopted witness for note@{pos} in {:.1?} (ok={ok}, {}/{} slots warm) — this note no longer replays at spend time",
+                            "adopted a note witness in {:.1?} (ok={ok}, {}/{} slots warm) — this note no longer replays at spend time",
                             t.elapsed(),
                             self.db.live_witness_count(),
                             budget,
@@ -6957,26 +6933,18 @@ impl WalletEntry {
                     }
                     if self.witnesses_warm {
                         log::info!(
-                            "witnesses warmed for wallet (notes={}, witness_budget={}, warm={}, adopted {} this tick, base_size={}, witnessed_upto={} == matured {})",
-                            note_count,
+                            "witnesses warmed for wallet (witness_budget={}, adopted {} this tick, matured {})",
                             budget,
-                            self.db.live_witness_count(),
                             adopted,
-                            self.db.base_size(),
-                            self.db.witnessed_upto(),
                             matured,
                         );
                     } else {
                         log::info!(
-                            "warming wallet: {:.1?} this tick (notes={}, warm={}/{}, adopted {}, witnessed_upto={} of matured {}, {} leaves to go)",
+                            "warming wallet: {:.1?} this tick (witness_budget={}, adopted {}, matured {})",
                             t_tick.elapsed(),
-                            note_count,
-                            self.db.live_witness_count(),
                             budget,
                             adopted,
-                            self.db.witnessed_upto(),
                             matured,
-                            matured.saturating_sub(self.db.witnessed_upto()),
                         );
                     }
                 } else {
@@ -7176,7 +7144,7 @@ impl WalletEntry {
     /// slower first witness build; an uncapped one costs the user the whole payment.
     fn advance_spend_witnesses_bounded(&mut self, shared_tree_covers: u64, shared_tree_base: u64) {
         let Some(matured) = self.matured_leaves() else { return };
-        let note_count = self.db.notes().len() as u64;
+        let _note_count = self.db.notes().len() as u64;
         // `subtree_paths`' preconditions: if it can serve, the climb is pure waste.
         //
         // The SHARED tree counts too, and forgetting it was expensive. Sync deliberately
@@ -7221,9 +7189,8 @@ impl WalletEntry {
         // every core, with progress in `/api/status`. By the time this runs the cache is
         // ready (and returned above), or the build was rejected / did not install and
         // this one send takes the batch replay once. Never fold O(chain) under the lock.
-        let span = matured.saturating_sub(self.db.base_size());
         log::info!(
-            "send: skipping inline witness climb of {climb} leaves (notes={note_count}, span={span}, cache_failed={}, build_in_flight={}); selected notes come from the batch builder, or rebuild on demand",
+            "send: skipping inline witness climb (cache_failed={}, build_in_flight={}); selected notes come from the batch builder, or rebuild on demand",
             self.db.subtree_cache_failed(),
             self.build_in_flight,
         );
@@ -7454,12 +7421,9 @@ async fn run_subtree_build(
         tokio::select! {
             r = &mut fold => break r.ok().flatten(),
             _ = tokio::time::sleep(std::time::Duration::from_secs(BUILD_PROGRESS_LOG_SECS)) => {
-                let (done, _, _, _) = progress.snapshot();
-                let secs = progress.started.elapsed().as_secs_f64().max(1.0);
                 log::info!(
-                    "subtree cache build for {who_p}: {} — {:.0} leaves/s across {} threads",
-                    progress.describe(),
-                    done as f64 / secs,
+                    "subtree cache build for {who_p}: {:.1}% across {} threads",
+                    progress.snapshot().2,
                     rayon::current_num_threads(), who_p = log_pseudonym(&who));
             }
         }
@@ -7480,8 +7444,8 @@ fn spawn_subtree_build(state: &Arc<AppState>, token: &str, w: &Wallet, job: kasp
     let w2 = w.clone();
     let who = token.to_string();
     tokio::spawn(async move {
-        let leaves = job.leaves();
-        log::info!("subtree cache build started for {who_p} ({leaves} leaves, off the wallet lock, asked by {origin})", who_p = log_pseudonym(&who));
+        let _leaves = job.leaves();
+        log::info!("subtree cache build started for {who_p} (off the wallet lock, asked by {origin})", who_p = log_pseudonym(&who));
         let t = std::time::Instant::now();
         let built = run_subtree_build(&state, &who, &who, job).await;
         let mut e = w2.lock().await;
@@ -7499,11 +7463,11 @@ fn spawn_subtree_build(state: &Arc<AppState>, token: &str, w: &Wallet, job: kasp
             // Persist at once: this was expensive and a restart must not repeat it.
             e.force_checkpoint = true;
             log::info!(
-                "subtree cache complete for {who_p} in {:.1?} ({leaves} leaves, built OFF the wallet lock, asked by {origin}) — spends now witness in O(depth)",
+                "subtree cache complete for {who_p} in {:.1?} (built OFF the wallet lock, asked by {origin}) — spends now witness in O(depth)",
                 t.elapsed(), who_p = log_pseudonym(&who));
         } else {
             log::warn!(
-                "subtree cache build for {who_p} did not install after {:.1?} ({leaves} leaves, asked by {origin}) — {why}; keeping the replay path and retrying",
+                "subtree cache build for {who_p} did not install after {:.1?} (asked by {origin}) — {why}; keeping the replay path and retrying",
                 t.elapsed(), who_p = log_pseudonym(&who));
         }
     });
@@ -7879,13 +7843,8 @@ fn snap_from_entry(address: String, e: &WalletEntry, daa_score: u64) -> StatusSn
     // RUST_LOG=zkas_walletd=debug when actually investigating a stuck balance.
     if total > 0 && spendable == 0 {
         log::debug!(
-            "spendable=0 with balance {total}: sink_blue={} cutoff_blue={cutoff_blue} boundaries={} (oldest_blue={:?} newest_blue={:?}) matured_leaves={:?} note_positions={:?}",
-            e.sink_blue,
+            "spendable=0 with a nonzero balance: boundaries={}",
             e.boundaries.len(),
-            e.boundaries.front().map(|b| b.0),
-            e.boundaries.back().map(|b| b.0),
-            matured_leaves,
-            e.db.notes().iter().map(|n| n.position).collect::<Vec<_>>(),
         );
     }
     StatusSnap {
@@ -8545,9 +8504,8 @@ impl AppState {
                     // compacts), so any decline here is why a consolidation fell to the
                     // O(chain) climb. Record which branch, once, with the numbers.
                     log::warn!(
-                        "chain_tree_paths DECLINE=lock_timeout for {} position(s) (min={:?})",
+                        "chain_tree_paths DECLINE=lock_timeout for {} position(s)",
                         positions.len(),
-                        positions.iter().min()
                     );
                     return None;
                 }
@@ -8556,30 +8514,25 @@ impl AppState {
         };
         if !e.db.is_leaves_only() || e.db.size() < matured {
             log::warn!(
-                "chain_tree_paths DECLINE=size (leaves_only={}, shared_size={}, matured={}) for {} position(s) min={:?}",
+                "chain_tree_paths DECLINE=size (leaves_only={}, shared_size={}, matured={}) for {} position(s)",
                 e.db.is_leaves_only(),
                 e.db.size(),
                 matured,
                 positions.len(),
-                positions.iter().min()
             );
             return None;
         }
         let paths = e.db.witness_paths_at(positions, matured);
         let served = paths.iter().filter(|p| p.is_some()).count();
         if served < positions.len() {
-            let mut unserved: Vec<u64> =
-                positions.iter().zip(paths.iter()).filter(|(_, p)| p.is_none()).map(|(pos, _)| *pos).collect();
-            unserved.sort_unstable();
             log::warn!(
-                "chain_tree_paths DECLINE=unserved {}/{} (shared base_size={}, upto={}, cache_ready={}, matured={}); first unserved positions={:?}",
+                "chain_tree_paths DECLINE=unserved {}/{} (shared base_size={}, upto={}, cache_ready={}, matured={})",
                 positions.len() - served,
                 positions.len(),
                 e.db.base_size(),
                 e.db.subtree_build_upto(),
                 e.db.subtree_cache_ready(matured),
                 matured,
-                &unserved[..unserved.len().min(6)]
             );
         }
         paths.iter().all(|p| p.is_some()).then_some(paths)
@@ -8624,9 +8577,8 @@ impl AppState {
                     let (Some(a), Some(b)) = (a, b) else { continue };
                     if a.position() != b.position() || a.auth_path() != b.auth_path() {
                         log::error!(
-                            "SHARED TREE DISAGREES with the wallet's own tree at position {} (matured={matured}, \
+                            "SHARED TREE DISAGREES with the wallet's own tree (matured={matured}, \
                              note {i} of {}) — using the wallet's own path; the shared stream must not be trusted",
-                            positions.get(i).copied().unwrap_or_default(),
                             positions.len()
                         );
                         return own;
@@ -8749,7 +8701,7 @@ impl AppState {
                 // genesis one after up to WALK_PAGES_ARCHIVE pages read through the archive.
                 // Go straight to the full scan, which sees every leaf.
                 log::info!(
-                    "wallet birthday {birthday}: the node serves no frontier below it (older than the history it vouches for); full scan without the futile walk"
+                    "wallet birthday: the node serves no frontier below it (older than the history it vouches for); full scan without the futile walk"
                 );
             }
             if w.is_none() && !refused {
@@ -8776,8 +8728,7 @@ impl AppState {
         };
         if older_than_checkpoint && walked.is_none() {
             log::info!(
-                "wallet birthday {birthday} precedes fast-sync checkpoint (daa {}) and this node cannot walk the chain back to it; full scan required",
-                cp.daa_score
+                "wallet birthday precedes the fast-sync checkpoint and this node cannot walk the chain back to it; full scan required"
             );
             return None;
         }
@@ -8795,15 +8746,12 @@ impl AppState {
         };
         if older_than_checkpoint {
             log::info!(
-                "fast-sync from birthday block daa {start_daa} via the archival frontier walk (finality checkpoint daa {}) — no genesis scan",
-                cp.daa_score
+                "fast-sync from the birthday block via the archival frontier walk — no genesis scan"
             );
         }
         if start_daa > cp.daa_score {
             log::info!(
-                "fast-sync from birthday block daa {start_daa} (checkpoint daa {}) — skipped {} blocks of replay",
-                cp.daa_score,
-                start_daa - cp.daa_score
+                "fast-sync from the birthday block — skipped the replay before it"
             );
         }
         let fs = FrontierState {
@@ -8840,7 +8788,7 @@ impl AppState {
         }
         let earlier = two_back?;
         let ts = self.request_client().await?.get_shielded_tree_state(Some(earlier)).await.ok()?;
-        log::info!("birthday below the node's retained headers: starting from frontier checkpoint at daa {} (block {})", ts.daa_score, ts.block_hash);
+        log::info!("birthday below the node's retained headers: starting from an earlier frontier checkpoint");
         Some((ts.block_hash, ts.daa_score, ts.size, ts.leaf, ts.ommers))
     }
 
@@ -8860,18 +8808,17 @@ impl AppState {
         match self.request_client().await?.get_shielded_block_metadata(start.0, 1).await {
             Ok(page) if !page.reorged => {}
             Ok(_) => {
-                log::warn!("frontier almanac start {} (daa {}) is off this node's selected chain; not using it", start.0, start.1);
+                log::warn!("frontier almanac start is off this node's selected chain; not using it");
                 return None;
             }
             Err(e) => {
-                log::warn!("frontier almanac start {} (daa {}) not confirmed by the node ({e}); not using it", start.0, start.1);
+                log::warn!("frontier almanac start not confirmed by the node; not using it");
+                let _ = e;
                 return None;
             }
         }
         log::info!(
-            "wallet birthday {birthday}: the node cannot place it; starting from the frontier almanac at daa {} (tree position {}) instead of genesis",
-            start.1,
-            start.2
+            "wallet birthday: the node cannot place it; starting from the frontier almanac instead of genesis"
         );
         Some(start)
     }
@@ -8893,7 +8840,7 @@ impl AppState {
         if ts.daa_score >= birthday {
             return BirthdayPlacement::Unknown;
         }
-        log::info!("node placed birthday {birthday} at frontier daa {} (block {}) in one call", ts.daa_score, ts.block_hash);
+        log::info!("node placed a birthday at a frontier in one call");
         BirthdayPlacement::Placed((ts.block_hash, ts.daa_score, ts.size, ts.leaf, ts.ommers))
     }
 
@@ -8915,16 +8862,17 @@ impl AppState {
             let page = match self.request_client().await?.get_shielded_block_metadata(cursor, WALK_PAGE).await {
                 Ok(p) => p,
                 Err(e) => {
-                    log::info!("birthday walk stopped after {pages} page(s) at cursor {cursor}: rpc error: {e}");
+                    log::info!("birthday walk stopped: rpc error");
+                    let _ = (e, pages);
                     return None;
                 }
             };
             if page.reorged {
-                log::info!("birthday walk stopped after {pages} page(s) at cursor {cursor}: node reports the cursor reorged off the selected chain");
+                log::info!("birthday walk stopped: node reports the cursor reorged off the selected chain");
                 return None;
             }
             let Some(last) = page.blocks.last() else {
-                log::info!("birthday walk stopped after {pages} page(s) at cursor {cursor}: node returned an empty page");
+                log::info!("birthday walk stopped: node returned an empty page");
                 return None;
             };
             if last.daa_score >= birthday {
@@ -9013,7 +8961,7 @@ impl AppState {
                     "This node holds only partial shielded history (from block {}), so a wallet born at block {birthday} cannot be synced from it — its older notes are not on this node. Wait for your node to finish filling in shielded history (its log says \"shielded history: VERIFIED\"), or connect to a node with complete history.",
                     ts.history_from_daa_score
                 );
-                log::error!("{msg}");
+                log::error!("a wallet cannot be synced: this node holds only partial shielded history (from block {})", ts.history_from_daa_score);
                 let db = key.empty_db()?;
                 let mut e = WalletEntry::from_parts(key, recoverable, db, guard, start, ts.daa_score as usize, VecDeque::new(), 0);
                 e.error = Some(msg);
@@ -9049,7 +8997,7 @@ impl AppState {
                 )
             };
             log::warn!(
-                "wallet rebuilt BLIND below tree position {} (birthday {birthday} predates pruning-point daa {}): \
+                "wallet rebuilt BLIND below tree position {} (its birthday predates pruning-point daa {}): \
                  notes minted before the pruning point cannot be recovered through this node; {why}",
                 ts.size,
                 ts.daa_score
@@ -9360,13 +9308,14 @@ impl AppState {
         let ts = match tokio::time::timeout(std::time::Duration::from_secs(8), c.get_shielded_tree_state(Some(cursor))).await {
             Ok(Ok(ts)) => ts,
             Ok(Err(e)) => {
-                log::info!("wallet {token_p}: quarantined checkpoint {path_p} (DAA {scanned}) is not resumable on this node ({e})", token_p = log_pseudonym(&token), path_p = log_wallet_path(&path));
+                log::info!("wallet {token_p}: quarantined checkpoint {path_p} is not resumable on this node", token_p = log_pseudonym(&token), path_p = log_wallet_path(&path));
+                let _ = e;
                 return None;
             }
             Err(_) => return None,
         };
         if ts.block_hash != cursor {
-            log::info!("wallet {token_p}: node cannot serve the frontier at quarantined cursor {cursor} (served {}); not restoring", ts.block_hash, token_p = log_pseudonym(&token));
+            log::info!("wallet {token_p}: node cannot serve the frontier at the quarantined cursor; not restoring", token_p = log_pseudonym(&token));
             return None;
         }
         let fs = kaspa_shielded_core::tree::FrontierState {
@@ -9408,7 +9357,7 @@ impl AppState {
         // takes a fresh copy of the live file anyway, so nothing is lost by retiring this one.
         let _ = std::fs::rename(&path, format!("{path}.restored"));
         log::warn!(
-            "wallet {token_p}: restored quarantined checkpoint {path_p} (cursor {cursor}, DAA {scanned}) — the node serves its cursor again; the rebuild had reached DAA {mine_scanned}", token_p = log_pseudonym(&token), path_p = log_wallet_path(&path));
+            "wallet {token_p}: restored quarantined checkpoint {path_p} — the node serves its cursor again", token_p = log_pseudonym(&token), path_p = log_wallet_path(&path));
         Some(rest)
     }
 
@@ -9615,7 +9564,7 @@ impl AppState {
                 {
                     Ok(r) => r,
                     Err(_) => {
-                        log::warn!("checkpoint cursor verification timed out ({cursor}); keeping checkpoint and retrying");
+                        log::warn!("checkpoint cursor verification timed out; keeping checkpoint and retrying");
                         set_load_reason(token, "node_slow");
                         return None;
                     }
@@ -9640,8 +9589,7 @@ impl AppState {
                     Ok(ts) if ts.block_hash != cursor => {
                         if let Err(why) = node_reaches(&c, cursor_daa, std::time::Duration::from_secs(8)).await {
                             log::warn!(
-                                "node cannot serve the frontier at the checkpoint cursor {cursor} (served {} instead) and has not reached it ({why}); keeping checkpoint and retrying",
-                                ts.block_hash
+                                "node cannot serve the frontier at a checkpoint cursor and has not reached it ({why}); keeping checkpoint and retrying"
                             );
                             set_load_reason(token, "node_behind");
                             return None;
@@ -9652,8 +9600,8 @@ impl AppState {
                             if std::fs::copy(&scan, &quarantine).is_ok() {
                                 let _ = std::fs::remove_file(&scan);
                                 log::warn!(
-                                    "checkpoint cursor {cursor} (DAA {cursor_daa}) is not on the chain of a synced node that holds history there (served {} instead); quarantined as {quarantine_p} and rebuilding",
-                                    ts.block_hash, quarantine_p = log_wallet_path(&quarantine));
+                                    "a checkpoint cursor is not on the chain of a synced node that holds history there; quarantined as {quarantine_p} and rebuilding",
+                                    quarantine_p = log_wallet_path(&quarantine));
                                 abandoned_checkpoint = true;
                                 None
                             } else {
@@ -9672,7 +9620,11 @@ impl AppState {
                             // write would then replace the kept `.scan` with an empty
                             // wallet at a later cursor. The wallet stays "opening" until
                             // the node's floor passes the cursor or walletd is repointed.
-                            log::warn!("wallet {token_p}: {msg}", token_p = log_pseudonym(&token));
+                            log::warn!(
+                                "wallet {token_p}: the node's shielded history starts above this wallet's checkpoint cursor; paused with its progress kept",
+                                token_p = log_pseudonym(&token)
+                            );
+                            let _ = msg;
                             set_load_reason(token, "node_history_short");
                             return None;
                         }
@@ -9705,7 +9657,7 @@ impl AppState {
                                 Ok(()) => true,
                                 Err(why) => {
                                     log::warn!(
-                                        "checkpoint cursor {cursor} is unservable on the node ({detail}) but the node has not reached it ({why}); keeping checkpoint and retrying"
+                                        "a checkpoint cursor is unservable on the node but the node has not reached it ({why}); keeping checkpoint and retrying"
                                     );
                                     set_load_reason(token, "node_behind");
                                     return None;
@@ -9729,13 +9681,17 @@ impl AppState {
                             let msg = format!(
                                 "This node holds shielded history only from block {history_from}, but this wallet was last synced at block {cursor_daa}, in history the node got from peers. Rebuilding here would show only part of the balance, so the wallet is paused with its progress kept. Wait for the node to finish filling in shielded history (its log says \"shielded history: VERIFIED\"), or connect to a node with complete history."
                             );
-                            log::warn!("wallet {token_p}: {msg}", token_p = log_pseudonym(&token));
+                            log::warn!(
+                                "wallet {token_p}: the node's shielded history from peers does not cover this wallet's checkpoint cursor yet; paused with its progress kept",
+                                token_p = log_pseudonym(&token)
+                            );
+                            let _ = msg;
                             set_load_reason(token, "node_history_short");
                             return None;
                         }
                         if action == UnservableCursor::ResumeWithoutBind {
                             log::info!(
-                                "wallet {token_p}: checkpoint cursor {cursor} (DAA {cursor_daa}) lies in history this node got from peers; its history is complete and verified, so the checkpoint resumes without the node's frontier there",
+                                "wallet {token_p}: its checkpoint cursor lies in history this node got from peers; its history is complete and verified, so the checkpoint resumes without the node's frontier there",
                                 token_p = log_pseudonym(&token)
                             );
                             None
@@ -9745,17 +9701,17 @@ impl AppState {
                             if std::fs::copy(&scan, &quarantine).is_ok() {
                                 let _ = std::fs::remove_file(&scan);
                                 log::warn!(
-                                    "checkpoint cursor {cursor} (DAA {cursor_daa}) cannot be resumed on a synced node that has passed it ({detail}); quarantined as {quarantine_p} and rebuilding", quarantine_p = log_wallet_path(&quarantine));
+                                    "a checkpoint cursor cannot be resumed on a synced node that has passed it; quarantined as {quarantine_p} and rebuilding", quarantine_p = log_wallet_path(&quarantine));
                                 abandoned_checkpoint = true;
                                 None
                             } else {
-                                log::warn!("cannot quarantine stale checkpoint ({detail}); keeping checkpoint and retrying");
+                                log::warn!("cannot quarantine stale checkpoint; keeping checkpoint and retrying");
                                 set_load_reason(token, "checkpoint_io");
                                 return None;
                             }
                         } else {
                             log::warn!(
-                                "cannot verify checkpoint cursor against selected chain ({detail}); keeping checkpoint and retrying"
+                                "cannot verify a checkpoint cursor against the selected chain; keeping checkpoint and retrying"
                             );
                             set_load_reason(token, "node_unverifiable");
                             return None;
@@ -9922,17 +9878,18 @@ impl AppState {
                                 let scan = scan_path(&self.wallet_dir, token);
                                 let _ = std::fs::remove_file(&scan);
                                 log::warn!(
-                                    "wallet {token_p}: could not verify twin {donor_p}'s checkpoint ({e}); declined it{}",
+                                    "wallet {token_p}: could not verify a twin's checkpoint; declined it{}",
                                     if set_aside { " and kept its own" } else { " and scanning clean" },
-                                    token_p = log_pseudonym(&token),
-                                    donor_p = log_pseudonym(&donor));
+                                    token_p = log_pseudonym(&token));
+                                let _ = (e, &donor);
                                 put_back();
                                 mine
                             }
                             Ok(twin_tip) => match load_checkpoint(&self.wallet_dir, token, key, &genesis, twin_tip.as_ref()) {
                                 Some(restored) => {
                                     log::info!(
-                                        "wallet {token_p}: adopted checkpoint from twin token {donor_p} (birthday {keep_birthday}) instead of rescanning from {birthday}", token_p = log_pseudonym(&token), donor_p = log_pseudonym(&donor));
+                                        "wallet {token_p}: adopted a twin's checkpoint instead of rescanning", token_p = log_pseudonym(&token));
+                                    let _ = keep_birthday;
                                     if set_aside {
                                         let _ = std::fs::remove_file(&own_aside);
                                     }
@@ -9960,8 +9917,8 @@ impl AppState {
                                     let scan = scan_path(&self.wallet_dir, token);
                                     if std::fs::remove_file(&scan).is_ok() {
                                         log::warn!(
-                                            "wallet {token_p}: twin {donor_p}'s checkpoint was rejected too (same cursor); discarded it{}",
-                                            if set_aside { " and kept its own" } else { " and scanning clean" }, token_p = log_pseudonym(&token), donor_p = log_pseudonym(&donor));
+                                            "wallet {token_p}: a twin's checkpoint was rejected too (same cursor); discarded it{}",
+                                            if set_aside { " and kept its own" } else { " and scanning clean" }, token_p = log_pseudonym(&token));
                                     }
                                     // Its own checkpoint, if it had one, was verified above and is
                                     // still the best this wallet has.
@@ -10051,7 +10008,7 @@ impl AppState {
         let t_entry = t_load0.elapsed();
         // Cumulative marks; each phase is the gap to the one before it.
         log::info!(
-            "load {token_p} via {load_path}: total {:.1?} = queue {:.1?} + gate {:.1?} + meta {:.1?} + verify {:.1?} + restore {:.1?} + entry {:.1?} + publish {:.1?} ({} notes, {} leaves, scanned {}; decode deferred)",
+            "load {token_p} via {load_path}: total {:.1?} = queue {:.1?} + gate {:.1?} + meta {:.1?} + verify {:.1?} + restore {:.1?} + entry {:.1?} + publish {:.1?} (decode deferred)",
             t_load0.elapsed(),
             t_queued,
             t_permit.saturating_sub(t_queued),
@@ -10060,13 +10017,11 @@ impl AppState {
             t_restore.saturating_sub(t_verify),
             t_entry.saturating_sub(t_restore),
             t_load0.elapsed().saturating_sub(t_entry),
-            entry.db.notes().len(),
-            entry.db.size(),
-            entry.scanned, token_p = log_pseudonym(&token));
+            token_p = log_pseudonym(&token));
         // The same load as one parseable line (see `ScanStats::line` for the conventions):
         // `restore_ms` is the checkpoint READ (file read + parse + any v11 shared-leaf read).
         log::info!(
-            "ckpt_load v=1 tok={} via_checkpoint={} total_ms={} queue_ms={} gate_ms={} verify_ms={} restore_ms={} ckpt_mb={:.1} notes={} leaves={}",
+            "ckpt_load v=2 tok={} via_checkpoint={} total_ms={} queue_ms={} gate_ms={} verify_ms={} restore_ms={}",
             log_pseudonym(token),
             u8::from(load_path == "checkpoint"),
             t_load0.elapsed().as_millis(),
@@ -10074,9 +10029,6 @@ impl AppState {
             t_permit.saturating_sub(t_queued).as_millis(),
             t_verify.saturating_sub(t_meta).as_millis(),
             t_restore.saturating_sub(t_verify).as_millis(),
-            std::fs::metadata(scan_path(&self.wallet_dir, token)).map(|m| m.len()).unwrap_or(0) as f64 / 1e6,
-            entry.db.notes().len(),
-            entry.db.size(),
         );
         let w = Arc::new(Mutex::new(entry));
         self.wallets.lock().await.insert(token.to_string(), w.clone());
@@ -10224,7 +10176,7 @@ async fn acceptance_loop(state: Arc<AppState>) {
             };
             lock_ok(&state.accepted_txs).insert(*txid, (*h, daa, std::time::Instant::now()));
             lock_ok(&state.unseen_upto).remove(txid);
-            log::info!("acceptance: payment {} accepted by chain block {h} (DAA {daa})", RpcHash::from_bytes(*txid));
+            log::info!("acceptance: a payment was accepted by the chain");
         }
         let mut unseen = lock_ok(&state.unseen_upto);
         for (txid, since) in &pending {
@@ -10364,7 +10316,7 @@ async fn consolidate_loop(state: Arc<AppState>) {
             }
             // Cheap pre-check: try_lock so a wallet mid-scan is simply skipped this
             // pass rather than queueing the loop behind it.
-            let (over, notes) = {
+            let (over, _notes) = {
                 let Ok(e) = w.try_lock() else {
                     skip_busy += 1;
                     continue;
@@ -10403,21 +10355,19 @@ async fn consolidate_loop(state: Arc<AppState>) {
                 Ok(r) => {
                     merged_any = true;
                     log::info!(
-                        "auto-consolidate: merged {} notes into one ({} sompi), {} notes left (was {notes}, ceiling {ceiling}) — tx {}",
+                        "auto-consolidate: merged {} notes into one (ceiling {ceiling})",
                         r.consolidated,
-                        r.value_sompi,
-                        r.notes_remaining,
-                        r.txid
                     );
                 }
                 Err((code, body)) => {
                     // Expected and harmless when a wallet is briefly un-mergeable
                     // (still syncing the maturity window, fewer than 2 matured notes).
-                    let reason = body.0.get("error").and_then(|v| v.as_str()).unwrap_or("unknown").to_string();
+                    // The error body can carry amounts: the code only.
+                    let _ = body;
                     if code == StatusCode::CONFLICT {
-                        log::debug!("auto-consolidate: skipping a wallet this pass: {reason}");
+                        log::debug!("auto-consolidate: skipping a wallet this pass ({code})");
                     } else {
-                        log::warn!("auto-consolidate: merge failed ({code}): {reason}");
+                        log::warn!("auto-consolidate: merge failed ({code})");
                     }
                 }
             }
@@ -10549,10 +10499,13 @@ impl ScanStats {
         Some(line)
     }
 
-    /// `scan_stats v=1 tok=<8 hex> window_s=… pages=… fetched=… blocks=… actions=… leaves=…
+    /// `scan_stats v=2 tok=<8 hex> window_s=… pages=… fetched=… blocks=… actions=… leaves=…
     /// wait_ms=… wait_max_ms=… rpc_ms=… decode_ms=… ingest_ms=… decrypt_ms=…
     /// decrypt_us_per_action=… tree_ms=… mirror_ms=… subtree_ms=… witness_ms=… ckpt_writes=…
-    /// ckpt_encode_ms=… ckpt_write_ms=… ckpt_mb=… behind=… deferred=…`
+    /// ckpt_encode_ms=… ckpt_write_ms=… behind=… deferred=…`
+    ///
+    /// v2 dropped `ckpt_mb`: a checkpoint's size follows the wallet's notes and base, which
+    /// would let a log reader recognise one wallet across days under rotating pseudonyms.
     ///
     /// Space-separated `key=value`, keys `[a-z_]+`, values decimal numbers except `tok`; new
     /// keys may be appended, never renamed (`v` bumps if a meaning changes). `tok` is a
@@ -10564,7 +10517,7 @@ impl ScanStats {
         let d = |a: u128, b: u128| a.saturating_sub(b) as f64 / 1e6;
         let decrypt_ms = d(cost.decrypt_ns, self.cost0.decrypt_ns);
         format!(
-            "scan_stats v=1 tok={} window_s={} pages={} fetched={} blocks={} actions={} leaves={} wait_ms={:.0} wait_max_ms={:.0} rpc_ms={:.0} decode_ms={:.0} ingest_ms={:.0} decrypt_ms={:.1} decrypt_us_per_action={:.2} tree_ms={:.1} mirror_ms={:.1} subtree_ms={:.1} witness_ms={:.1} ckpt_writes={} ckpt_encode_ms={:.0} ckpt_write_ms={:.0} ckpt_mb={:.1} behind={} deferred={} passes={} pass_ms={:.0} relock_ms={:.0} first_lock_ms={:.0}",
+            "scan_stats v=2 tok={} window_s={} pages={} fetched={} blocks={} actions={} leaves={} wait_ms={:.0} wait_max_ms={:.0} rpc_ms={:.0} decode_ms={:.0} ingest_ms={:.0} decrypt_ms={:.1} decrypt_us_per_action={:.2} tree_ms={:.1} mirror_ms={:.1} subtree_ms={:.1} witness_ms={:.1} ckpt_writes={} ckpt_encode_ms={:.0} ckpt_write_ms={:.0} behind={} deferred={} passes={} pass_ms={:.0} relock_ms={:.0} first_lock_ms={:.0}",
             log_pseudonym(token),
             window.as_secs(),
             self.pages,
@@ -10586,7 +10539,6 @@ impl ScanStats {
             self.ckpt_writes,
             ms(self.ckpt_encode_ns),
             ms(self.ckpt_write_ns),
-            self.ckpt_bytes as f64 / 1e6,
             behind,
             self.deferred,
             self.passes,
@@ -10623,16 +10575,36 @@ fn log_wallet_path(p: &str) -> String {
     }
 }
 
-/// A stable 8-hex pseudonym for a wallet token in logs: SHA-256 under a fixed domain string,
-/// truncated. The token is the wallet's bearer credential, so neither it nor a prefix of it
-/// belongs in a log meant for diagnostics; the pseudonym still lets lines from one wallet be
-/// followed across a window, a restart, and the daemon's other lines that use it.
-fn log_pseudonym(token: &str) -> String {
-    use sha2::{Digest, Sha256};
+/// An 8-hex pseudonym for a wallet token in logs. The token is the wallet's bearer credential,
+/// so neither it nor a prefix of it belongs in a log. The pseudonym is a keyed hash under a
+/// process-random key (drawn from the OS once, held only in memory, never written anywhere)
+/// and the current UTC day: it is stable within one UTC day of one process run, so the lines
+/// of one wallet can be followed through an incident, and unlinkable across days and
+/// restarts, so a log reader cannot follow a wallet from one day (or run) to the next.
+pub fn log_pseudonym(token: &str) -> String {
     if token == CHAIN_TREE_TOKEN {
         return "chaintree".into();
     }
-    let h = Sha256::new().chain_update(b"zkas-walletd log pseudonym v1\0").chain_update(token.as_bytes()).finalize();
+    static KEY: std::sync::LazyLock<[u8; 32]> = std::sync::LazyLock::new(|| {
+        use rand::RngCore;
+        let mut k = [0u8; 32];
+        rand::rngs::OsRng.fill_bytes(&mut k);
+        k
+    });
+    let day = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0) / 86_400;
+    log_pseudonym_keyed(&KEY, day, token)
+}
+
+/// [`log_pseudonym`] for an explicit key and UTC day (unix seconds / 86400): the first 4 bytes,
+/// hex, of SHA-256("zkas-walletd log pseudonym v2\0" || key || day as u64 LE || token).
+fn log_pseudonym_keyed(key: &[u8; 32], day: u64, token: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let h = Sha256::new()
+        .chain_update(b"zkas-walletd log pseudonym v2\0")
+        .chain_update(key)
+        .chain_update(day.to_le_bytes())
+        .chain_update(token.as_bytes())
+        .finalize();
     hex(&h[..4])
 }
 
@@ -10683,7 +10655,7 @@ fn drop_held_leaves(state: &AppState, token: &str, e: &mut WalletEntry) -> bool 
     if positions.is_empty() {
         if e.db.tree_is_valid() && e.db.compact_if_holding_nothing() {
             HOSTED_LEAF_DROPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            log::debug!("wallet {}: compacted (holds nothing) at {size} leaves", log_pseudonym(token));
+            log::debug!("wallet {}: compacted (holds nothing)", log_pseudonym(token));
             return true;
         }
         return false;
@@ -10693,7 +10665,8 @@ fn drop_held_leaves(state: &AppState, token: &str, e: &mut WalletEntry) -> bool 
     if e.db.witness_index_is_stale() {
         let bytes = e.db.release_reclaimable();
         e.force_checkpoint = true;
-        log::info!("wallet {}: dropped its stale witness index ({} MB); the shared tree witnesses its notes", log_pseudonym(token), bytes >> 20);
+        log::info!("wallet {}: dropped its stale witness index; the shared tree witnesses its notes", log_pseudonym(token));
+        let _ = bytes;
         return true;
     }
     let target = e.db.earliest_held_position();
@@ -10717,15 +10690,15 @@ fn drop_held_leaves(state: &AppState, token: &str, e: &mut WalletEntry) -> bool 
             e.rebase_refused = None;
             HOSTED_LEAF_DROPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             log::info!(
-                "wallet {}: {} leaves dropped; {n} note(s) carry shared-tree witnesses at {size}",
+                "wallet {}: leaves dropped; its notes carry shared-tree witnesses",
                 log_pseudonym(token),
-                size - base
             );
+            let _ = n;
             return true;
         }
         HOSTED_REBASE_REFUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         e.rebase_refused = Some((size, std::time::Instant::now()));
-        log::warn!("wallet {}: shared-tree witnesses at {size} REFUSED; keeping its leaves", log_pseudonym(token));
+        log::warn!("wallet {}: shared-tree witnesses REFUSED; keeping its leaves", log_pseudonym(token));
         return false;
     }
     // More notes than live witnesses are kept for. When the shared tree covers every held
@@ -10745,17 +10718,15 @@ fn drop_held_leaves(state: &AppState, token: &str, e: &mut WalletEntry) -> bool 
         e.rebase_refused = None;
         HOSTED_LEAF_DROPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         log::info!(
-            "wallet {}: base rolled {base} -> {goal} from the shared tree's frontier ({} leaves dropped, {} notes{})",
+            "wallet {}: base rolled forward from the shared tree's frontier{}",
             log_pseudonym(token),
-            goal - base,
-            positions.len(),
             if covered { ", all witnessed by the shared tree" } else { "" }
         );
         return true;
     }
     HOSTED_REBASE_REFUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     e.rebase_refused = Some((size, std::time::Instant::now()));
-    log::warn!("wallet {}: shared frontier at {goal} REFUSED (leaf differs from this wallet's stream); keeping its leaves", log_pseudonym(token));
+    log::warn!("wallet {}: shared frontier REFUSED (leaf differs from this wallet's stream); keeping its leaves", log_pseudonym(token));
     false
 }
 
@@ -10850,7 +10821,7 @@ async fn sync_one_wallet(state: Arc<AppState>, token: String, w: Wallet, chain_l
         let fs = state.chain_tree_frontier.lock().await.clone();
         if let Some(fs) = fs {
             if e.db.adopt_tip_frontier(&fs) {
-                log::debug!("wallet adopted the shared tree's frontier at {} leaves", fs.size);
+                log::debug!("wallet adopted the shared tree's frontier");
             }
         }
     }
@@ -10929,16 +10900,11 @@ async fn sync_one_wallet(state: Arc<AppState>, token: String, w: Wallet, chain_l
         let cost = e.db.scan_cost();
         let behind = chain_len.saturating_sub(e.scanned as u64);
         if let Some(line) = e.stats.take_line(&token, cost, behind, std::time::Instant::now(), scan_stats_limiter()) {
-            // Appended keys (the format allows that): where the memory is. `rss_mb` is the whole
-            // process (VmRSS, which Android exposes too); `heap_mb` this wallet's own estimate;
-            // `leaves_held` / `nfs` its two structures that grow with the chain.
+            // Appended key (the format allows that): `rss_mb` is the whole process (VmRSS,
+            // which Android exposes too). This wallet's own sizes (heap, leaves held,
+            // nullifiers) are not logged: they would fingerprint it across days.
             let rss = self_rss_mb().map_or(-1.0, |v| v as f64);
-            log::info!(
-                "{line} rss_mb={rss:.0} heap_mb={:.0} leaves_held={} nfs={}",
-                e.db.approx_heap_bytes() as f64 / 1e6,
-                e.db.leaf_count(),
-                e.db.nf_len()
-            );
+            log::info!("{line} rss_mb={rss:.0}");
         }
     }
     // NB: the eager witness pre-advance and base compaction live in `sync_chunk`'s
@@ -11042,11 +11008,11 @@ async fn sync_one_wallet(state: Arc<AppState>, token: String, w: Wallet, chain_l
         let now_daa = e.scanned as u64;
         // First, any of them the chain HAS spent (its nullifier is in the shared table although
         // this wallet's scan missed it): gone for good, never handed back as spendable.
-        for (txid, value) in e.db.settle_expired_seen_on_chain(now_daa, PENDING_SPEND_EXPIRY_DAA) {
+        for (_txid, _value) in e.db.settle_expired_seen_on_chain(now_daa, PENDING_SPEND_EXPIRY_DAA) {
             e.force_checkpoint = true;
             log::warn!(
-                "wallet '{token_p}': submitted spend {} ({value} sompi) is on-chain (its nullifier is in the shared table) though this wallet's scan did not see it — kept as spent, not returned",
-                RpcHash::from_bytes(txid), token_p = log_pseudonym(&token));
+                "wallet '{token_p}': a submitted spend is on-chain (its nullifier is in the shared table) though this wallet's scan did not see it — kept as spent, not returned",
+                token_p = log_pseudonym(&token));
         }
         // Then ask the node about the rest: an hour unobserved is not lost while the node still
         // holds the transaction — its mempool keeps one for 24 h, and a low-fee or congested
@@ -11075,8 +11041,8 @@ async fn sync_one_wallet(state: Arc<AppState>, token: String, w: Wallet, chain_l
                 } else if age <= PENDING_SPEND_EXPIRY_DAA && unseen.get(&txid).is_some_and(|&upto| upto >= since.saturating_add(RECLAIM_UNSEEN_DAA)) {
                     e.db.renew_pending_spend(&txid, now_daa.saturating_sub(PENDING_SPEND_EXPIRY_DAA + 1));
                     log::info!(
-                        "wallet '{token_p}': submitted spend {} not accepted by the chain for {RECLAIM_UNSEEN_DAA}+ DAA; judging it now",
-                        RpcHash::from_bytes(txid), token_p = log_pseudonym(&token));
+                        "wallet '{token_p}': a submitted spend not accepted by the chain for {RECLAIM_UNSEEN_DAA}+ DAA; judging it now",
+                        token_p = log_pseudonym(&token));
                 }
             }
         }
@@ -11102,7 +11068,7 @@ async fn sync_one_wallet(state: Arc<AppState>, token: String, w: Wallet, chain_l
                 }
                 let since = match answer {
                     Some(Ok(_)) => {
-                        log::info!("wallet '{token_p}': submitted spend {id} is still in the node's mempool after ~{PENDING_SPEND_EXPIRY_DAA}s; kept pending", token_p = log_pseudonym(&token));
+                        log::info!("wallet '{token_p}': a submitted spend is still in the node's mempool after ~{PENDING_SPEND_EXPIRY_DAA}s; kept pending", token_p = log_pseudonym(&token));
                         now_daa
                     }
                     // Re-judged in ~60 s of chain time.
@@ -11111,15 +11077,15 @@ async fn sync_one_wallet(state: Arc<AppState>, token: String, w: Wallet, chain_l
                 e.db.renew_pending_spend(&txid, since);
             }
         }
-        for (txid, value) in e.db.reclaim_expired(now_daa, PENDING_SPEND_EXPIRY_DAA) {
+        for (txid, _value) in e.db.reclaim_expired(now_daa, PENDING_SPEND_EXPIRY_DAA) {
             e.force_checkpoint = true; // persist the returned note promptly
             let forgotten = forget_sent_requests_for(&RpcHash::from_bytes(txid).to_string());
             if forgotten > 0 {
-                log::warn!("wallet '{}': forgot {forgotten} request record(s) of never-landed tx {}; a retry pays afresh", log_pseudonym(&token), RpcHash::from_bytes(txid));
+                log::warn!("wallet '{}': forgot {forgotten} request record(s) of a never-landed tx; a retry pays afresh", log_pseudonym(&token));
             }
             log::warn!(
-                "wallet '{token_p}': submitted spend {} ({value} sompi) never appeared on-chain within ~{PENDING_SPEND_EXPIRY_DAA}s of chain time — note returned to the spendable balance",
-                RpcHash::from_bytes(txid), token_p = log_pseudonym(&token));
+                "wallet '{token_p}': a submitted spend never appeared on-chain within ~{PENDING_SPEND_EXPIRY_DAA}s of chain time — note returned to the spendable balance",
+                token_p = log_pseudonym(&token));
         }
     }
     let behind = !e.caught_up;
@@ -12492,7 +12458,8 @@ async fn load_new_wallet(
                 if state.get_wallet(token).await.is_some() {
                     state.index_fvk(token, &key).await;
                     log::info!(
-                        "imported wallet for token {token_p}: adopted checkpoint from twin token {donor_p} (birthday {keep_birthday})", token_p = log_pseudonym(&token), donor_p = log_pseudonym(&donor));
+                        "imported wallet for token {token_p}: adopted a twin's checkpoint", token_p = log_pseudonym(&token));
+                    let _ = (&donor, keep_birthday);
                     return Ok(());
                 }
                 // The clone failed to load — fall back to the honest scan from the
@@ -12665,7 +12632,8 @@ async fn wallet_watch(
             .get_wallet(&token)
             .await
             .ok_or_else(|| err(StatusCode::INTERNAL_SERVER_ERROR, "failed to resume wallet from checkpoint"))?;
-        log::info!("re-registered watch-only wallet for token {token_p}: resumed from checkpoint (birthday kept {keep_birthday})", token_p = log_pseudonym(&token));
+        log::info!("re-registered watch-only wallet for token {token_p}: resumed from checkpoint", token_p = log_pseudonym(&token));
+        let _ = keep_birthday;
         return Ok(Json(AddressResp { address, index: 0, index_exact: "0".into() }));
     }
 
@@ -12687,7 +12655,8 @@ async fn wallet_watch(
         if state.get_wallet(&token).await.is_some() {
             state.index_fvk(&token, &key).await;
             log::info!(
-                "registered watch-only wallet for token {token_p}: adopted checkpoint from twin token {donor_p} (birthday {keep_birthday})", token_p = log_pseudonym(&token), donor_p = log_pseudonym(&donor));
+                "registered watch-only wallet for token {token_p}: adopted a twin's checkpoint", token_p = log_pseudonym(&token));
+            let _ = (&donor, keep_birthday);
             return Ok(Json(AddressResp { address, index: 0, index_exact: "0".into() }));
         }
         // The clone failed to load (corrupt donor file, node hiccup) — scan honestly.
@@ -12705,7 +12674,7 @@ async fn wallet_watch(
     };
     state.wallets.lock().await.insert(token.clone(), Arc::new(Mutex::new(entry)));
     state.index_fvk(&token, &WalletKey::Fvk(fvk)).await;
-    log::info!("registered watch-only wallet for token {token_p} (birthday {req_birthday}, requested {})", req.birthday, token_p = log_pseudonym(&token));
+    log::info!("registered watch-only wallet for token {token_p}", token_p = log_pseudonym(&token));
     Ok(Json(AddressResp { address, index: 0, index_exact: "0".into() }))
 }
 
@@ -13546,12 +13515,8 @@ async fn wallet_scan_receipt_import(
         .to_bytes();
     if db.size() != ts.size || db.anchor() != node_anchor {
         log::warn!(
-            "wallet {token_p}: refused a scan receipt at DAA {}: receipt size/root {}/{}, node size/root {}/{}",
-            meta.scanned_daa,
-            db.size(),
-            hex(&db.anchor()),
-            ts.size,
-            hex(&node_anchor), token_p = log_pseudonym(&token));
+            "wallet {token_p}: refused a scan receipt: its size/root differ from the node's",
+            token_p = log_pseudonym(&token));
         return Err(err(
             StatusCode::BAD_REQUEST,
             "this receipt's commitment tree does not match the chain at the block it resumes from",
@@ -13576,7 +13541,7 @@ async fn wallet_scan_receipt_import(
     e.boundaries.clear();
     e.error = None;
     drop(e);
-    log::info!("wallet {token_p}: adopted a scan receipt at DAA {} ({notes} notes) instead of rescanning", meta.scanned_daa, token_p = log_pseudonym(&token));
+    log::info!("wallet {token_p}: adopted a scan receipt instead of rescanning", token_p = log_pseudonym(&token));
     Ok(Json(serde_json::json!({
         "adopted": true,
         "notes": notes,
@@ -13650,7 +13615,7 @@ async fn wallet_rescan(
     let from = body.as_ref().and_then(|b| b.birthday).unwrap_or(0);
     match set_wallet_birthday(&state.wallet_dir, &token, from) {
         Ok(()) if from == 0 => log::info!("wallet '{token_p}': rescan from genesis (no birthday given)", token_p = log_pseudonym(&token)),
-        Ok(()) => log::info!("wallet '{token_p}': rescan from DAA {from} — the caller supplied a birthday", token_p = log_pseudonym(&token)),
+        Ok(()) => log::info!("wallet '{token_p}': rescan from a birthday the caller supplied", token_p = log_pseudonym(&token)),
         Err(e) => log::warn!("wallet '{token_p}': could not set birthday for rescan ({e}); reload uses stored birthday", token_p = log_pseudonym(&token)),
     }
     // Poison any in-flight sync pass first: checkpoint writes are gated on
@@ -13750,10 +13715,8 @@ fn matured_candidates(db: &WalletDb, matured: u64) -> Result<(Vec<&OwnedNote>, u
     // Dust below the base is by design (see `WalletDb::set_base_floor_value`), not a loss.
     if stranded_value > dust_floor_sompi() {
         log::warn!(
-            "spend selection: skipping {} stranded note(s) worth {} sompi (below base {}, no witness) — recoverable only by grafting older wallet state",
+            "spend selection: skipping {} stranded note(s) (below the base, no witness) — recoverable only by grafting older wallet state",
             stranded.len(),
-            stranded_value,
-            db.base_size(),
         );
     }
     let skip: HashSet<u64> = stranded.iter().map(|n| n.position).collect();
@@ -13986,8 +13949,7 @@ async fn ensure_canonical_checkpoint(state: &Arc<AppState>, w: &Wallet) -> Resul
             // that maintains its own tree, and those still get the full check below.
             if e.db.is_borrowing() {
                 log::debug!(
-                    "checkpoint canonicality skipped for a borrowing wallet (size {}): its anchor is the shared tree's",
-                    e.db.size()
+                    "checkpoint canonicality skipped for a borrowing wallet: its anchor is the shared tree's"
                 );
                 return Ok(());
             }
@@ -13995,9 +13957,7 @@ async fn ensure_canonical_checkpoint(state: &Arc<AppState>, w: &Wallet) -> Resul
             // left no trace at all — a report of "it said Ready then refused" was not
             // findable in the log, which is why it survived so long.
             log::warn!(
-                "prepare refused: wallet tree is not valid and it is not borrowing (size {}, low {}) — the status card should not have offered this send",
-                e.db.size(),
-                e.low
+                "prepare refused: wallet tree is not valid and it is not borrowing — the status card should not have offered this send"
             );
             return Err(err(
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -14028,11 +13988,7 @@ async fn ensure_canonical_checkpoint(state: &Arc<AppState>, w: &Wallet) -> Resul
         e.reorged_strikes = REORG_STRIKES;
         e.error = Some("wallet checkpoint diverged from canonical shielded state; repairing from chain".into());
         log::error!(
-            "wallet checkpoint divergence at {cursor}: wallet size/root {}/{}, node size/root {}/{}; marked for repair",
-            wallet_size,
-            hex(&wallet_anchor),
-            fs.size,
-            hex(&node_anchor),
+            "wallet checkpoint divergence: its size/root differ from the node's at its cursor; marked for repair",
         );
         return Err(err(
             StatusCode::CONFLICT,
@@ -14064,7 +14020,7 @@ async fn wallet_send(
     // finds it here. Keyed by the wallet token (custodial: the token is the wallet).
     let request_key = req.request_id.as_deref().and_then(|id| sent_request_key(&format!("custodial:{token}"), id, &send_fingerprint(&req)));
     if let Some(done) = request_key.as_deref().and_then(sent_request) {
-        log::info!("send: request already broadcast as {}; returning it instead of paying again", done.txid);
+        log::info!("send: request already broadcast; returning it instead of paying again");
         return Err((
             StatusCode::CONFLICT,
             Json(serde_json::json!({ "error": format!("this payment was already sent (transaction {})", done.txid), "already_sent": done })),
@@ -14231,7 +14187,7 @@ let client = state.request_client().await.ok_or_else(|| err(StatusCode::SERVICE_
                         let fee_with_fill: u64 = filled.iter().map(|(_, _, f)| *f).sum();
                         if absorbed > 0 && req.max_total_fee.is_none_or(|cap| fee_with_fill <= cap) {
                             log::info!(
-                                "send: wallet {} is over its {}-note ceiling; this payment absorbs {absorbed} small note(s) into its change",
+                                "send: wallet {} is over its {}-note ceiling; this payment absorbs small notes into its change",
                                 log_pseudonym(&token),
                                 state.auto_consolidate.unwrap_or(0)
                             );
@@ -14365,7 +14321,7 @@ let client = state.request_client().await.ok_or_else(|| err(StatusCode::SERVICE_
         for (k, (inputs, pay, positions, cfee)) in group.into_iter().enumerate() {
             let idx = ci + k;
             log::info!(
-                "send: building Orchard proof for tx {}/{tx_count} ({} spends, {pay} sompi + {cfee} fee)...",
+                "send: building Orchard proof for tx {}/{tx_count} ({} spends)...",
                 idx + 1,
                 inputs.len()
             );
@@ -14526,7 +14482,7 @@ fn partial_send_err(request_key: Option<&str>, txids: &[String], sent: u64, tota
             },
         );
     }
-    log::error!("send: payment partially sent ({}/{tx_count} txs) then failed: {why}", txids.len());
+    log::error!("send: payment partially sent ({}/{tx_count} txs) then failed", txids.len());
     (
         StatusCode::BAD_GATEWAY,
         Json(serde_json::json!({
@@ -14629,7 +14585,7 @@ async fn wallet_send_many(
     let request_key =
         req.request_id.as_deref().and_then(|id| sent_request_key(&format!("custodial-many:{token}"), id, &send_many_fingerprint(&req.payees)));
     if let Some(done) = request_key.as_deref().and_then(sent_request) {
-        log::info!("send_many: request already broadcast as {}; returning it instead of paying again", done.txid);
+        log::info!("send_many: request already broadcast; returning it instead of paying again");
         return Err((
             StatusCode::CONFLICT,
             Json(serde_json::json!({ "error": format!("this payout was already sent (transaction {})", done.txid), "already_sent": done })),
@@ -14800,7 +14756,7 @@ let client = state.request_client().await.ok_or_else(|| err(StatusCode::SERVICE_
             let absorbed: usize = filled.iter().map(|(i, _)| i.len()).sum::<usize>() - plan.iter().map(|(i, _)| i.len()).sum::<usize>();
             if absorbed > 0 && cap_total.is_none_or(|cap| fee_with_fill <= cap) {
                 log::info!(
-                    "send_many: wallet {} is over its {}-note ceiling; this payout absorbs {absorbed} small note(s) into its change",
+                    "send_many: wallet {} is over its {}-note ceiling; this payout absorbs small notes into its change",
                     log_pseudonym(&token),
                     state.auto_consolidate.unwrap_or(0)
                 );
@@ -14867,11 +14823,10 @@ let client = state.request_client().await.ok_or_else(|| err(StatusCode::SERVICE_
         let group_pay: u64 = b.payees.iter().map(|(_, a, _)| *a).sum();
         let n_payees = b.payees.len();
         log::info!(
-            "send_many: building Orchard proof for tx {}/{tx_count} ({} payees, {} spends, {group_pay} sompi + {} fee)...",
+            "send_many: building Orchard proof for tx {}/{tx_count} ({} payees, {} spends)...",
             bi + 1,
             b.payees.len(),
             b.inputs.len(),
-            b.fee
         );
         let started = std::time::Instant::now();
         let ctx2 = ctx.clone();
@@ -14901,7 +14856,7 @@ let client = state.request_client().await.ok_or_else(|| err(StatusCode::SERVICE_
                 if let Some(k) = request_key.clone() {
                     record_sent_request(k, &SendResp { txid: txids[0].clone(), amount_sompi: paid, fee_sompi: total_fee, amount_sompi_exact: paid.to_string(), fee_sompi_exact: total_fee.to_string(), txids: txids.clone(), tx_count: txids.len() });
                 }
-                log::error!("send_many: payout partially sent ({}/{tx_count} txs) then failed: {why}", txids.len());
+                log::error!("send_many: payout partially sent ({}/{tx_count} txs) then failed", txids.len());
                 return Err((
                     StatusCode::BAD_GATEWAY,
                     Json(serde_json::json!({
@@ -15138,7 +15093,7 @@ async fn consolidate_once(
     let consolidated = inputs.len();
     let value = sum - fee;
     let ctx = payment_tx_context();
-    log::info!("consolidate: merging {consolidated} notes ({sum} sompi) into one...");
+    log::info!("consolidate: merging {consolidated} notes into one...");
     let payload = tokio::task::spawn_blocking(move || {
         let _proving = ProvingGuard::new();
         build_wallet_payment_anchored(seed, inputs, own_recipient, value, fee, &net, &ctx, recoverable, [0u8; 512], anchor_block)
@@ -15354,7 +15309,7 @@ async fn wallet_prepare(
     ]);
     let request_key = req.request_id.as_deref().and_then(|id| sent_request_key(&req.fvk_hex, id, &what));
     if let Some(done) = request_key.as_deref().and_then(sent_request) {
-        log::info!("prepare: request already broadcast as {}; returning it instead of paying again", done.txid);
+        log::info!("prepare: request already broadcast; returning it instead of paying again");
         return Err((
             StatusCode::CONFLICT,
             Json(serde_json::json!({ "error": format!("this payment was already sent (transaction {})", done.txid), "already_sent": done })),
@@ -15577,14 +15532,8 @@ let client = state.request_client().await.ok_or_else(|| err(StatusCode::SERVICE_
                 let shared_base = state.chain_tree_base.load(std::sync::atomic::Ordering::Relaxed);
                 tokio::task::block_in_place(|| e.advance_spend_witnesses_bounded(shared_covers, shared_base));
                 log::info!(
-                    "prepare: witness advance took {:.1?} (notes={}, base_size={}, witnessed_upto {}→{} of matured {}, climbed {} leaves; {} at send time)",
+                    "prepare: witness advance took {:.1?} ({} at send time)",
                     t_w.elapsed(),
-                    e.db.notes().len(),
-                    e.db.base_size(),
-                    warm_before,
-                    e.db.witnessed_upto(),
-                    matured_leaves,
-                    climb,
                     if climb == 0 { "WARM — background pre-advance kept up" } else { "COLD — witnesses were behind" },
                 );
                 if uniform_req {
@@ -15714,9 +15663,8 @@ let client = state.request_client().await.ok_or_else(|| err(StatusCode::SERVICE_
                     let paths = tokio::task::block_in_place(|| state.batch_witness_paths(&e.db, &positions, matured));
                     let batched = paths.iter().filter(|p| p.is_some()).count();
                     log::info!(
-                        "prepare: batch-witnessed {}/{} notes in {:.1?} (rest rebuild individually)",
-                        batched,
-                        positions.len(),
+                        "prepare: batch-witnessed {} the notes in {:.1?} (rest rebuild individually)",
+                        if batched == positions.len() { "all" } else { "some of" },
                         t_b.elapsed(),
                     );
                     for (i, n) in selected_notes.iter().enumerate() {
@@ -15726,7 +15674,7 @@ let client = state.request_client().await.ok_or_else(|| err(StatusCode::SERVICE_
                                 let t_p = std::time::Instant::now();
                                 let p = tokio::task::block_in_place(|| e.db.witness_path_at(n.position, matured))
                                     .ok_or_else(|| no_witness_err(&e.db, n.position))?;
-                                log::info!("prepare: fallback witness_path_at(note@{}) took {:.1?}", n.position, t_p.elapsed());
+                                log::info!("prepare: fallback witness_path_at took {:.1?}", t_p.elapsed());
                                 p
                             }
                         };
@@ -15836,10 +15784,8 @@ let client = state.request_client().await.ok_or_else(|| err(StatusCode::SERVICE_
         // self-payment sizing below spends; printing it next to the fee actually chosen
         // makes an under-reserved client obvious at a glance.
         log::warn!(
-            "prepare shortfall: have {have}, need {need} (amount {amount} + fee {fee}), selected {selected} from {} candidate note(s), \
-             fee_budget {}, self_payment {self_payment}, allow_partial {allow_partial}, token {}",
+            "prepare shortfall: selected from {} candidate note(s), self_payment {self_payment}, allow_partial {allow_partial}, token {}",
             inputs.len(),
-            have.saturating_sub(amount),
             if session_token.is_some() { "yes" } else { "no" },
         );
         // The notes exist, they just don't fit one transaction. Pay what this
@@ -15859,9 +15805,8 @@ let client = state.request_client().await.ok_or_else(|| err(StatusCode::SERVICE_
             // matter, `prepare_payment` derives the change from the inputs themselves.
             amount = capacity;
             log::info!(
-                "prepare: partial chunk — paying {amount} of {requested} sompi with {} note(s); {} sompi remain",
+                "prepare: partial chunk — paying part of the request with {} note(s)",
                 inputs.len(),
-                requested - amount,
             );
         } else {
             return Err(if have >= need {
@@ -15998,7 +15943,7 @@ let client = state.request_client().await.ok_or_else(|| err(StatusCode::SERVICE_
         change_split(ready_after, selected - need, amount, fee, n_in, 1, true)
     };
     if split.0 > 1 {
-        log::info!("prepare: change back as up to {} coins ({} settled coins left after this payment)", split.0, ready_after);
+        log::info!("prepare: change back as up to {} coins", split.0);
     }
     let t_proof = std::time::Instant::now();
     let payment = tokio::task::spawn_blocking(move || {
@@ -16449,9 +16394,8 @@ async fn wallet_submit(
             // does not match the wallet the token addresses" from a general fault: seen
             // live 2026-08-07, one wallet failed 3/3 while another succeeded in between.
             log::error!(
-                "submit REJECTED for session {} (wallet token {}): finalize_payment failed with {n_sigs} device \
+                "submit REJECTED (wallet token {}): finalize_payment failed with {n_sigs} device \
                  signature(s) for action index/es {sig_indices:?}: {e:?}",
-                req.session,
                 token.as_deref().map(log_pseudonym).unwrap_or_else(|| "<none>".into()),
             );
             // The session is gone, so its holds go too. They used to stay for the session TTL
@@ -16531,7 +16475,7 @@ async fn wallet_submit(
                     if let Some(k) = known.clone() {
                         e.db.note_known(KnownDetails { learned_daa: now_daa, ..k });
                     }
-                    log::info!("submit: parked {} spent note(s) for tx {}", positions.len(), accepted);
+                    log::info!("submit: parked {} spent note(s)", positions.len());
                     // Evicted since `/prepare`: this entry is no longer what the daemon serves, so
                     // its parked notes would be lost with it. Write them now; the next load reads
                     // this file.
@@ -16547,7 +16491,7 @@ async fn wallet_submit(
                         let _held = gate.lock().await;
                         match save_checkpoint(&state.wallet_dir, &token, &e.genesis, &e.low, e.scanned as u64, &e.db, &e.boundaries, &e.boundary_blocks, e.sink_blue, e.blind_below) {
                             Ok(()) => log::info!("submit: wallet {} was evicted since prepare; parked notes written to its checkpoint", log_pseudonym(&token)),
-                            Err(why) => log::error!("submit: wallet {} was evicted since prepare and its checkpoint could not be written ({why}); its notes read as spendable until the scan sees tx {accepted}", log_pseudonym(&token)),
+                            Err(why) => log::error!("submit: wallet {} was evicted since prepare and its checkpoint could not be written ({why}); its notes read as spendable until the scan sees the tx", log_pseudonym(&token)),
                         }
                         drop(_held);
                         drop(e);
@@ -16571,7 +16515,7 @@ async fn wallet_submit(
                     }
                 } else {
                     log::error!(
-                        "submit: tx {accepted} broadcast but wallet {} could not be loaded to park its {} note(s); they read as spendable until the scan sees it",
+                        "submit: tx broadcast but wallet {} could not be loaded to park its {} note(s); they read as spendable until the scan sees it",
                         log_pseudonym(&token),
                         positions.len()
                     );
@@ -16583,7 +16527,7 @@ async fn wallet_submit(
             Ok(Json(resp))
         }
         Err(e) => {
-            log::error!("submit REJECTED by the node for session {}: {e}", req.session);
+            log::error!("submit REJECTED by the node");
             // The session is gone; so must its holds be. A uniform session's notes stayed
             // reserved for up to the session TTL, and a retry after the refusal was told the
             // wallet could not pay. Notes the node says are already spent are instead dropped
@@ -16604,7 +16548,7 @@ async fn wallet_submit(
                         if dropped > 0 {
                             we.force_checkpoint = true;
                             log::warn!(
-                                "wallet '{}': {dropped} note(s) of the refused payment are spent on-chain though this wallet's scan did not see it; dropped as spent",
+                                "wallet '{}': notes of the refused payment are spent on-chain though this wallet's scan did not see it; dropped as spent",
                                 log_pseudonym(t)
                             );
                         }
@@ -16999,7 +16943,7 @@ async fn warm_wallet(
         (ready, matured, notes)
     };
     log::info!(
-        "admin warm_wallet {token_p}: subtree cache ready={ready} (notes={notes}, matured={matured}) in {:.1?}",
+        "admin warm_wallet {token_p}: subtree cache ready={ready} (matured={matured}) in {:.1?}",
         started.elapsed(), token_p = log_pseudonym(&token));
     Ok(Json(serde_json::json!({
         "subtree_cache_ready": ready,
@@ -17572,9 +17516,9 @@ async fn warm_sweep_loop(state: Arc<AppState>) {
             }
         };
         let Some(job) = job else { continue };
-        let leaves = job.leaves();
+        let _leaves = job.leaves();
         let t = std::time::Instant::now();
-        log::info!("warm sweep: building subtree cache for {token_p} ({leaves} leaves)", token_p = log_pseudonym(&token));
+        log::info!("warm sweep: building subtree cache for {token_p}", token_p = log_pseudonym(&token));
         let built = run_subtree_build(&state, &token, &token, job).await;
         let mut e = w.lock().await;
         e.build_in_flight = false;
@@ -17591,7 +17535,7 @@ async fn warm_sweep_loop(state: Arc<AppState>) {
         }
         drop(e);
         if installed {
-            log::info!("warm sweep: {token_p} spend-ready in {:.1?} ({leaves} leaves, persisted)", t.elapsed(), token_p = log_pseudonym(&token));
+            log::info!("warm sweep: {token_p} spend-ready in {:.1?} (persisted)", t.elapsed(), token_p = log_pseudonym(&token));
             done.insert(token);
         } else {
             let n = attempts.entry(token.clone()).or_insert(0);
@@ -19659,7 +19603,7 @@ mod sdk_api_tests {
             }
         }
         for (k, v) in [
-            ("v", "1"),
+            ("v", "2"),
             ("window_s", "61"),
             ("pages", "2"),
             ("fetched", "1"),
@@ -19679,12 +19623,12 @@ mod sdk_api_tests {
             ("ckpt_writes", "1"),
             ("ckpt_encode_ms", "50"),
             ("ckpt_write_ms", "300"),
-            ("ckpt_mb", "123.4"),
             ("behind", "5"),
             ("deferred", "0"),
         ] {
             assert_eq!(kv.get(k), Some(&v), "{k} in {line}");
         }
+        assert!(!kv.contains_key("ckpt_mb"), "v2 carries no per-wallet checkpoint size: {line}");
         assert_eq!(kv["tok"].len(), 8);
         assert_eq!(kv["tok"], log_pseudonym(token), "stable pseudonym");
         assert!(!line.contains(token) && !line.contains(&token[..8]), "no token, no token prefix");
@@ -19816,9 +19760,10 @@ mod sdk_api_tests {
     /// A wallet token is the wallet's bearer credential: no log line may carry it, or any
     /// prefix of it. walletd.log on 142 held every active wallet's full token in its `load …`,
     /// eviction, rescan and checkpoint lines until 2026-10-22. Every log call now shows tokens
-    /// only as `log_pseudonym`, and this fails on any new call that does not. (The interactive
-    /// operator CLI in main.rs — `--diagnose`/`--graft`, which echo the token the operator
-    /// typed — and the self-host pairing URI printed for the user to scan are not logs.)
+    /// only as `log_pseudonym`, and this fails on any new call, in any file of this crate, that
+    /// does not. (main.rs `--diagnose`/`--graft` print the pseudonym too; the self-host pairing
+    /// URI printed for its owner to scan is not a log and uses `println!`, which this lint
+    /// does not cover.)
     #[test]
     fn no_log_call_formats_a_raw_wallet_token() {
         // Negative control: each leak shape is caught, the pseudonymised forms are not.
@@ -19847,9 +19792,267 @@ mod sdk_api_tests {
         ] {
             assert!(raw_token_log_calls("x", &clean).is_empty(), "false positive: {clean}");
         }
-        let mut hits = raw_token_log_calls("lib.rs", include_str!("lib.rs"));
-        hits.extend(raw_token_log_calls("selfhost.rs", include_str!("selfhost.rs")));
+        let mut hits = Vec::new();
+        for (name, src) in walletd_sources() {
+            hits.extend(raw_token_log_calls(&name, &src));
+        }
+        // Not a wallet file: `chain_export keygen <secret key path>` echoes the operator's own
+        // key path on a write error. Matched by its exact text, so any other `{path}` still fails.
+        let path_capture = format!("{}!(\"{{path}}: {{e}}\")", "eprintln");
+        hits.retain(|h| !(h.starts_with("bin/chain_export.rs:") && h.ends_with(path_capture.as_str())));
         assert!(hits.is_empty(), "log calls that format a raw wallet token:\n{}", hits.join("\n"));
+    }
+
+    /// Every `.rs` file under this crate's `src/` (bin/ included), as `(path relative to src,
+    /// contents)`, read at test time so a new module is linted without being listed here.
+    fn walletd_sources() -> Vec<(String, String)> {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut stack = vec![root.clone()];
+        let mut out = Vec::new();
+        while let Some(dir) = stack.pop() {
+            for entry in std::fs::read_dir(&dir).expect("read src dir").flatten() {
+                let p = entry.path();
+                if p.is_dir() {
+                    stack.push(p);
+                } else if p.extension().is_some_and(|e| e == "rs") {
+                    let name = p.strip_prefix(&root).unwrap_or(&p).to_string_lossy().into_owned();
+                    out.push((name, std::fs::read_to_string(&p).expect("read source")));
+                }
+            }
+        }
+        out.sort();
+        assert!(out.iter().any(|(n, _)| n == "lib.rs") && out.len() >= 10, "src/ not found: {:?}", out.iter().map(|o| &o.0).collect::<Vec<_>>());
+        out
+    }
+
+    /// Which bytes of `src` are code: false inside comments, string/raw-string literals and
+    /// char literals, so brace matching and macro search see only real tokens.
+    fn rust_code_mask(src: &str) -> Vec<bool> {
+        let b = src.as_bytes();
+        let n = b.len();
+        let mut code = vec![true; n];
+        let ident = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+        let mut i = 0;
+        while i < n {
+            let end = if b[i] == b'/' && b.get(i + 1) == Some(&b'/') {
+                Some(src[i..].find('\n').map_or(n, |k| i + k))
+            } else if b[i] == b'/' && b.get(i + 1) == Some(&b'*') {
+                Some(src[i + 2..].find("*/").map_or(n, |k| i + 2 + k + 2))
+            } else if b[i] == b'r' && (i == 0 || !ident(b[i - 1])) && matches!(b.get(i + 1), Some(b'"') | Some(b'#')) {
+                let mut j = i + 1;
+                while j < n && b[j] == b'#' {
+                    j += 1;
+                }
+                if j < n && b[j] == b'"' {
+                    let close = format!("\"{}", "#".repeat(j - i - 1));
+                    Some(src[j + 1..].find(close.as_str()).map_or(n, |k| j + 1 + k + close.len()))
+                } else {
+                    None
+                }
+            } else if b[i] == b'"' {
+                let mut j = i + 1;
+                while j < n && b[j] != b'"' {
+                    if b[j] == b'\\' {
+                        j += 1;
+                    }
+                    j += 1;
+                }
+                Some((j + 1).min(n))
+            } else if b[i] == b'\'' && b.get(i + 1) == Some(&b'\\') {
+                // The escaped char sits at i + 2 ('\'' included): the closing quote is after it.
+                Some(src.get(i + 3..).and_then(|r| r.find('\'')).map_or(n, |k| i + 3 + k + 1))
+            } else if b[i] == b'\'' {
+                // 'x' is a char literal; anything else ('a, 'static) is a lifetime.
+                let len = src[i + 1..].chars().next().map_or(0, char::len_utf8);
+                (len > 0 && b.get(i + 1 + len) == Some(&b'\'')).then_some(i + 2 + len)
+            } else {
+                None
+            };
+            match end {
+                Some(e) => {
+                    code[i..e].iter_mut().for_each(|c| *c = false);
+                    i = e;
+                }
+                None => i += 1,
+            }
+        }
+        code
+    }
+
+    /// Byte ranges of the items `#[cfg(test)]` marks (a test module, a test-only fn or use).
+    fn test_only_ranges(src: &str, code: &[bool]) -> Vec<(usize, usize)> {
+        let b = src.as_bytes();
+        let attr = format!("#[cfg({})]", "test");
+        let mut out = Vec::new();
+        let mut from = 0;
+        while let Some(off) = src[from..].find(attr.as_str()) {
+            let start = from + off;
+            from = start + attr.len();
+            if !code[start] {
+                continue;
+            }
+            let mut j = from;
+            while j < b.len() && !(code[j] && (b[j] == b'{' || b[j] == b';')) {
+                j += 1;
+            }
+            if j < b.len() && b[j] == b'{' {
+                let mut depth = 0usize;
+                while j < b.len() {
+                    if code[j] && b[j] == b'{' {
+                        depth += 1;
+                    } else if code[j] && b[j] == b'}' {
+                        depth -= 1;
+                        if depth == 0 {
+                            break;
+                        }
+                    }
+                    j += 1;
+                }
+            }
+            out.push((start, j));
+            from = j.max(from);
+        }
+        out
+    }
+
+    /// Non-test log calls (`log::*!`, `eprintln!`, `println!`) in `src` that put a wallet's
+    /// transaction id, an amount, its birthday or a note position in the log: a format
+    /// placeholder or an argument naming `txid`, `sompi` or `birthday` (any case), or a
+    /// `note@` in the format string. An argument that is only a count (`xs.len()`) is fine.
+    /// Returns `file:line: call` for each hit.
+    fn wallet_activity_log_calls(file: &str, src: &str) -> Vec<String> {
+        const WORDS: [&str; 3] = ["txid", "sompi", "birthday"];
+        let b = src.as_bytes();
+        let code = rust_code_mask(src);
+        let tests = test_only_ranges(src, &code);
+        let macros: Vec<String> = ["info", "warn", "error", "debug", "trace"]
+            .iter()
+            .map(|l| format!("{}{}!(", "log::", l))
+            .chain(["eprintln", "println"].iter().map(|m| format!("{m}!(")))
+            .collect();
+        let mut hits = Vec::new();
+        for mac in &macros {
+            let mut from = 0;
+            while let Some(off) = src[from..].find(mac.as_str()) {
+                let start = from + off;
+                from = start + mac.len();
+                if !code[start]
+                    || (start > 0 && (b[start - 1].is_ascii_alphanumeric() || b[start - 1] == b'_'))
+                    || tests.iter().any(|&(s, e)| (s..=e).contains(&start))
+                {
+                    continue;
+                }
+                let (mut depth, mut j) = (1usize, from);
+                let mut fmt: Option<&str> = None;
+                let mut args = vec![String::new()];
+                while j < b.len() && depth > 0 {
+                    if code[j] {
+                        match b[j] {
+                            b'(' | b'[' | b'{' => depth += 1,
+                            b')' | b']' | b'}' => depth -= 1,
+                            _ => {}
+                        }
+                        if depth == 1 && b[j] == b',' {
+                            args.push(String::new());
+                        } else if depth > 0 {
+                            args.last_mut().unwrap().push(b[j] as char);
+                        }
+                    } else if fmt.is_none() && b[j] == b'"' {
+                        let mut e = j + 1;
+                        while e < b.len() && code.get(e) == Some(&false) {
+                            e += 1;
+                        }
+                        // `e - 1` is the closing quote.
+                        fmt = Some(&src[j + 1..e.saturating_sub(1).max(j + 1)]);
+                        j = e;
+                        continue;
+                    }
+                    j += 1;
+                }
+                let fmt = fmt.unwrap_or("");
+                let mut bad = fmt.contains("note@");
+                let unescaped = fmt.replace("{{", "").replace("}}", "");
+                for piece in unescaped.split('{').skip(1) {
+                    let name = piece.split(['}', ':']).next().unwrap_or("").to_ascii_lowercase();
+                    bad |= WORDS.iter().any(|w| name.contains(w));
+                }
+                for a in args.iter().skip(1) {
+                    let a = a.trim().to_ascii_lowercase();
+                    if a.ends_with(".len()") {
+                        continue;
+                    }
+                    bad |= WORDS.iter().any(|w| a.contains(w));
+                }
+                if bad {
+                    let line = src[..start].matches('\n').count() + 1;
+                    hits.push(format!("{file}:{line}: {}", src[start..j.min(src.len())].split_whitespace().collect::<Vec<_>>().join(" ")));
+                }
+            }
+        }
+        hits
+    }
+
+    /// The hosted daemon's log must not let a reader find a wallet's on-chain activity: no
+    /// transaction id, amount, birthday or note position in any non-test log call of this
+    /// crate. (The pseudonym rotates daily; these values would re-link a wallet across days
+    /// and point at its transactions on the explorer.) No line needs an exception today.
+    #[test]
+    fn no_log_call_shows_a_wallets_txid_amount_birthday_or_note_position() {
+        let w = format!("{}{}", "log::", "info!(");
+        for leak in [
+            format!("{w}\"sent {{txid}}\");"),
+            format!("{w}\"sent {{}}\", r.txid);"),
+            format!("{w}\"paid {{}}\", RpcHash::from_bytes(txid));"),
+            format!("{w}\"paid {{amount_sompi}}\");"),
+            format!("{w}\"merged ({{}} sompi)\", r.value_sompi);"),
+            format!("{w}\"from {{birthday}}\");"),
+            format!("{w}\"from {{:?}}\", req.birthday);"),
+            format!("{w}\"witness for note@{{pos}}\");"),
+            format!("{}!(\"x {{}}\", done.txid);", "eprintln"),
+        ] {
+            assert_eq!(wallet_activity_log_calls("x", &leak).len(), 1, "not caught: {leak}");
+        }
+        let t = format!("#[cfg({})]", "test");
+        for clean in [
+            format!("{w}\"partially sent ({{}} txs)\", txids.len());"),
+            format!("{w}\"wallet birthday: full scan\");"),
+            format!("{w}\"{{token_p}}: x\", token_p = log_pseudonym(&token));"),
+            format!("// {w}\"{{txid}}\");"),
+            format!("let s = \"{w}{{txid}})\";"),
+            format!("{t}\nmod t {{ fn f() {{ {w}\"{{txid}}\"); }} }}"),
+            format!("{t}\nfn f() {{ let c = '{{'; {w}\"{{birthday}}\"); }}"),
+        ] {
+            assert!(wallet_activity_log_calls("x", &clean).is_empty(), "false positive: {clean}");
+        }
+        // Code after a test module is linted again.
+        let after = format!("{t}\nmod t {{ fn f() {{}} }}\nfn g() {{ {w}\"{{txid}}\"); }}");
+        assert_eq!(wallet_activity_log_calls("x", &after).len(), 1);
+        let mut hits = Vec::new();
+        for (name, src) in walletd_sources() {
+            hits.extend(wallet_activity_log_calls(&name, &src));
+        }
+        assert!(hits.is_empty(), "log calls that show a wallet's txid/amount/birthday/note position:\n{}", hits.join("\n"));
+    }
+
+    /// The log pseudonym is a function of (process key, UTC day, token): the same on one day,
+    /// different on the next or under another process key, never the token or a fixed hash.
+    #[test]
+    fn log_pseudonym_rotates_daily_and_per_process() {
+        let (k1, k2) = ([1u8; 32], [2u8; 32]);
+        let t = "0123456789abcdef0123456789abcdef";
+        let day = 20_426u64;
+        let p = log_pseudonym_keyed(&k1, day, t);
+        assert_eq!(p.len(), 8);
+        assert!(p.bytes().all(|c| c.is_ascii_hexdigit()));
+        assert_eq!(p, log_pseudonym_keyed(&k1, day, t), "stable within a day");
+        assert_ne!(p, log_pseudonym_keyed(&k1, day + 1, t), "rotates at the UTC day");
+        assert_ne!(p, log_pseudonym_keyed(&k2, day, t), "a restart (new key) unlinks it");
+        assert_ne!(p, log_pseudonym_keyed(&k1, day, "fedcba9876543210fedcba9876543210"), "tokens differ");
+        assert!(!t.contains(&p));
+        // The live function: stable within this process and day, never the token.
+        assert_eq!(log_pseudonym(t), log_pseudonym(t));
+        assert_eq!(log_pseudonym(CHAIN_TREE_TOKEN), "chaintree");
+        assert_ne!(log_pseudonym(t), log_pseudonym_keyed(&[0u8; 32], day, t));
     }
 
     /// `log_wallet_path` replaces exactly the token stem of a wallet file name and nothing else.
@@ -21040,7 +21243,7 @@ async fn bundle_submit(
     };
 
     let bundle = finalize_payment(taken.payment, taken.sigs).map_err(|e| {
-        log::error!("multiparty submit REJECTED for session {}: finalize_payment failed: {e:?}", req.session);
+        log::error!("multiparty submit REJECTED: finalize_payment failed: {e:?}");
         err(
             StatusCode::BAD_REQUEST,
             "the signatures did not match the prepared bundle. Nothing was sent and no coins moved.",
@@ -21055,7 +21258,7 @@ async fn bundle_submit(
         Ok(Submitted { presumed: true, .. }) => Err((StatusCode::GATEWAY_TIMEOUT, Json(submit_outcome_unknown_body(&tx.id().to_string(), "transaction")))),
         Ok(Submitted { presumed: false, .. }) => Ok(Json(BundleSubmitResp { complete: true, pending: Vec::new(), txid: Some(tx.id().to_string()) })),
         Err(e) => {
-            log::error!("multiparty broadcast failed for session {}: {e}", req.session);
+            log::error!("multiparty broadcast failed");
             Err(err(StatusCode::BAD_GATEWAY, format!("the node refused the bundle: {e}")))
         }
     }

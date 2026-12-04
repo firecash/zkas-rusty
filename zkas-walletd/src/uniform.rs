@@ -417,7 +417,7 @@ async fn release_one(r: &Release, id: &str, mut job: Job) -> Result<Released, St
         job.payload = payload;
         job.anchor_blue = choice.blue;
         update_view(&r.token, id, |v| v.reproved = attempt + 1);
-        log::info!("uniform: re-proved scheduled tx {id} at anchor epoch {} (W5)", anchor_rule().epoch_of(choice.blue));
+        log::info!("uniform: re-proved a scheduled tx at a newer anchor epoch (W5)");
     }
     let tx: Transaction = payment_tx(job.payload);
     let client = r.state.request_client().await.ok_or("the wallet service cannot reach its node to broadcast")?;
@@ -447,7 +447,7 @@ async fn release_one(r: &Release, id: &str, mut job: Job) -> Result<Released, St
                 // Its coins stay parked (returned by the reclaim if it never lands): releasing them
                 // as for a refusal would let the next payment spend coins that may already be gone.
                 // Nor is it a failure: a caller told "failed" pays again while this one may land.
-                log::warn!("uniform: OUTCOME UNKNOWN for scheduled tx {id} ({accepted}): the connection to the node failed while sending it");
+                log::warn!("uniform: OUTCOME UNKNOWN for a scheduled tx: the connection to the node failed while sending it");
                 return Ok(Released::Unknown(accepted.to_string()));
             }
             Ok(Released::Sent(accepted.to_string()))
@@ -480,7 +480,7 @@ async fn run_schedule(r: Release, ids: Vec<String>, jobs: Vec<Job>) -> Vec<(usiz
                 v.error = Some("the connection to the node failed while sending it; it may still land".into());
             }),
             Err(e) => {
-                log::warn!("uniform: scheduled tx {} failed: {e}", ids[i]);
+                log::warn!("uniform: a scheduled tx failed");
                 update_view(&r.token, &ids[i], |v| {
                     v.status = "failed";
                     v.error = Some(e.clone());
@@ -674,7 +674,7 @@ impl LegacyTerms {
     /// Under the wallet's send gate: a retry racing its original waits for it, then finds it here.
     fn refuse_if_sent(&self, what: &str) -> Result<(), (StatusCode, Json<serde_json::Value>)> {
         if let Some(done) = self.request_key.as_deref().and_then(sent_request) {
-            log::info!("uniform {what}: request already broadcast as {}; returning it instead of paying again", done.txid);
+            log::info!("uniform {what}: request already broadcast; returning it instead of paying again");
             return Err((
                 StatusCode::CONFLICT,
                 Json(serde_json::json!({ "error": format!("this {what} was already sent (transaction {})", done.txid), "already_sent": done })),
@@ -1264,13 +1264,14 @@ pub(crate) async fn merge_loop(state: Arc<AppState>) {
                 continue;
             }
             match merge_once(&state, &w, &token, urgent, false).await {
-                Ok(r) => log::info!("uniform merger: merged {} notes into one, {} left — tx {}", r.consolidated, r.notes_remaining, r.txid),
+                Ok(r) => log::info!("uniform merger: merged {} notes into one", r.consolidated),
                 Err((code, body)) => {
                     if urgent.is_some() && code == StatusCode::CONFLICT {
                         // Nothing more to merge for this payment: urgent mode ends.
                         URGENT.lock().unwrap_or_else(|e| e.into_inner()).remove(&token);
                     }
-                    log::debug!("uniform merger: skipped a wallet ({code}): {}", body.0);
+                    log::debug!("uniform merger: skipped a wallet ({code})");
+                    let _ = body;
                 }
             }
             if proving_now() {

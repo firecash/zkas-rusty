@@ -1562,7 +1562,9 @@ impl ChainFiles {
                 let bytes = match self.fetch_detail_chunk(&entry, file).await {
                     Ok(b) => b,
                     Err(e) => {
-                        log::warn!("chain details: chunk {}/{} not read ({e})", entry.segment, entry.chunk);
+                        // Which chunk a wallet reads says when it transacted: no chunk id, no URL.
+                        log::warn!("chain details: a details chunk was not read");
+                        let _ = e;
                         return miss;
                     }
                 };
@@ -1577,7 +1579,8 @@ impl ChainFiles {
                         t
                     }
                     Err(e) => {
-                        log::warn!("chain details: chunk {}/{} unreadable ({e})", entry.segment, entry.chunk);
+                        log::warn!("chain details: a details chunk is unreadable");
+                        let _ = e;
                         return miss;
                     }
                 }

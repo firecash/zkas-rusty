@@ -46,7 +46,11 @@ pub(crate) struct ScanPrivate {
     pub boundaries: VecDeque<(u64, u64)>,
     pub sink_blue: u64,
     pub blind_below: u64,
+    // Read by the tests' read-cost checks; no longer logged per wallet (a checkpoint's size
+    // would fingerprint it across days).
+    #[allow(dead_code)]
     pub file_len: u64,
+    #[allow(dead_code)]
     pub bytes_read: u64,
 }
 
@@ -481,19 +485,16 @@ impl Host {
         let b = bind_to_chain(&sp, &fvk, self.engine.chain());
         let pseud = log_pseudonym(&self.wallets[i].token);
         log::info!(
-            "engine: migrating {pseud} at seq {}: size {} frontier {:?} notes {} cmx {} nf {} already-spent {} ({} of {} bytes read)",
+            "engine: migrating {pseud} at seq {}: size {} frontier {:?} cmx {} nf {}",
             self.engine.seq(),
             if b.size_ok { "ok" } else { "MISMATCH" },
             b.frontier_ok,
-            b.notes,
             b.cmx_ok,
             b.nf_ok,
-            b.already_spent,
-            sp.bytes_read,
-            sp.file_len
         );
-        for f in b.failures.iter().take(5) {
-            log::warn!("engine: migrating {pseud}: {f}");
+        // Each failure names a note position: the count only.
+        if !b.failures.is_empty() {
+            log::warn!("engine: migrating {pseud}: {} note check(s) failed", b.failures.len());
         }
         if !b.size_ok {
             self.wallets[i].binding = Some(b);
@@ -722,7 +723,7 @@ impl Host {
             }
             let got = self.engine.reclaim_expired(id, now, PENDING_SPEND_EXPIRY_DAA);
             if !got.is_empty() {
-                log::warn!("engine: wallet {}: {} submitted spend(s) never appeared on chain; notes returned", log_pseudonym(&self.wallets[i].token), got.len());
+                log::warn!("engine: wallet {}: submitted spends never appeared on chain; notes returned", log_pseudonym(&self.wallets[i].token));
                 self.wallets[i].dirty = true;
             }
         }

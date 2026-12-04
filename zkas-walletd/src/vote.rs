@@ -469,7 +469,7 @@ pub(crate) async fn prepare(
     .await
     .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, format!("proof task failed: {e}")))?
     .map_err(build_error)?;
-    log::info!("vote prepare: ballot of {notes} note(s) proved in {:.1?}", t.elapsed());
+    log::info!("vote prepare: ballot proved in {:.1?}", t.elapsed());
 
     let spend_auth: Vec<SpendAuthReq> = prepared.spend_auth_requests.iter().map(|(i, alpha)| SpendAuthReq { index: *i, alpha: hex(alpha) }).collect();
     let bundle_hex = hex(&prepared.effects.to_bytes());
@@ -765,7 +765,7 @@ pub(crate) async fn roll_prepare(State(state): State<Arc<AppState>>, headers: He
     .await
     .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, format!("proof task failed: {e}")))?
     .map_err(|e| err(StatusCode::BAD_REQUEST, format!("the registration could not be built: {e:?}")))?;
-    log::info!("vote roll prepare: registration of {notes} coin(s) proved in {:.1?}", t.elapsed());
+    log::info!("vote roll prepare: registration proved in {:.1?}", t.elapsed());
 
     let spend_auth: Vec<SpendAuthReq> = prepared.spend_auth_requests.iter().map(|(i, alpha)| SpendAuthReq { index: *i, alpha: hex(alpha) }).collect();
     let disclosure: Vec<ActionDisclosureJson> = prepared
