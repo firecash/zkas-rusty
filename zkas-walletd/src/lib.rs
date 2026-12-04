@@ -173,6 +173,9 @@ fn read_given_up(dir: &str, token: &str) -> HashSet<[u8; 32]> {
 }
 
 fn save_given_up(dir: &str, token: &str, ids: &HashSet<[u8; 32]>) {
+    if wallet_deleted(dir, token) {
+        return;
+    }
     let mut v: Vec<&[u8; 32]> = ids.iter().collect();
     v.sort_unstable();
     let bytes: Vec<u8> = v.into_iter().flat_map(|t| t.iter().copied()).collect();
@@ -929,7 +932,7 @@ fn anchor_blocks_path(dir: &str, token: &str) -> String {
 }
 
 fn save_anchor_blocks(dir: &str, token: &str, blocks: &HashMap<u64, [u8; 32]>) {
-    if blocks.is_empty() {
+    if blocks.is_empty() || wallet_deleted(dir, token) {
         return;
     }
     let mut out = String::with_capacity(blocks.len() * 90);
@@ -1746,6 +1749,7 @@ pub fn import_backup(dir: &str, token: &str, json: &str, backup_secret: &str, wa
     }
     let blob = unhex(&backup.encrypted_seed_hex).ok_or("backup is corrupt (bad seed field)")?;
     let seed = decrypt_seed(&blob, backup_secret).map_err(|_| "wrong backup passphrase".to_string())?;
+    clear_wallet_deleted(dir, token);
     save_seed(dir, token, &backup.network, &seed, backup.birthday, Some(wallet_secret)).map_err(|e| format!("write wallet: {e}"))?;
     let _ = std::fs::remove_file(scan_path(dir, token));
     // A previous key's quarantined copies must not be restored under this one.
@@ -1796,6 +1800,9 @@ fn save_fvk(dir: &str, token: &str, network: &str, fvk: &[u8; 96], birthday: u64
 }
 
 fn write_wallet_file(dir: &str, token: &str, wf: &WalletFile) -> std::io::Result<()> {
+    if wallet_deleted(dir, token) {
+        return Err(std::io::Error::other("wallet was deleted by its owner"));
+    }
     std::fs::create_dir_all(dir)?;
     let path = wallet_path(dir, token);
     std::fs::write(&path, serde_json::to_vec_pretty(wf).expect("serializes"))?;
@@ -1957,6 +1964,9 @@ impl DepositJournal {
             self.next_seq += 1;
             text.push_str(&v.to_string());
             text.push('\n');
+        }
+        if wallet_deleted(dir, token) {
+            return;
         }
         let path = deposit_journal_path(dir, token);
         let written = std::fs::OpenOptions::new().create(true).append(true).open(&path).and_then(|mut f| {
@@ -2830,6 +2840,9 @@ fn write_known(dir: &str, token: &str, bytes: &[u8]) {
         let _ = std::fs::remove_file(&path);
         return;
     }
+    if wallet_deleted(dir, token) {
+        return;
+    }
     let tmp = format!("{path}.tmp");
     if let Err(e) = std::fs::write(&tmp, bytes).and_then(|()| std::fs::rename(&tmp, &path)) {
         let _ = std::fs::remove_file(&tmp);
@@ -2910,6 +2923,132 @@ fn checkpoint_bytes(
 static CHECKPOINT_OWNERS: std::sync::LazyLock<std::sync::Mutex<HashMap<String, [u8; FVK_LEN]>>> =
     std::sync::LazyLock::new(Default::default);
 
+/// Wallets their owner deleted since startup (`/api/wallet/delete`), by wallet-file path.
+///
+/// Deleting the files is not enough on its own: a writer already holding the wallet (the
+/// sync loop's off-lock checkpoint, the eviction flush, an anchor or known-details save)
+/// could finish a moment later and put a file back, and the wallet's keys, notes and
+/// history would be on disk again with no owner asking for them. Every per-wallet writer
+/// checks this set first. The checkpoint check runs under [`CHECKPOINT_OWNERS`]' lock,
+/// which [`mark_wallet_deleted`] also takes, so a checkpoint rename either lands before
+/// the mark (and the delete removes it) or is refused. The other writers are not under
+/// one lock, so the delete sweeps the token's files again shortly after
+/// ([`DELETE_RESWEEP_AFTER`]). A new registration of the token clears its entry.
+static DELETED_WALLETS: std::sync::LazyLock<std::sync::Mutex<HashSet<String>>> = std::sync::LazyLock::new(Default::default);
+
+fn wallet_deleted(dir: &str, token: &str) -> bool {
+    DELETED_WALLETS.lock().unwrap_or_else(|p| p.into_inner()).contains(&wallet_path(dir, token))
+}
+
+fn mark_wallet_deleted(dir: &str, token: &str) {
+    let _owners = CHECKPOINT_OWNERS.lock().unwrap_or_else(|p| p.into_inner());
+    DELETED_WALLETS.lock().unwrap_or_else(|p| p.into_inner()).insert(wallet_path(dir, token));
+}
+
+/// A registration (create, import, watch) of a deleted token: it is a new wallet now.
+fn clear_wallet_deleted(dir: &str, token: &str) {
+    let _owners = CHECKPOINT_OWNERS.lock().unwrap_or_else(|p| p.into_inner());
+    DELETED_WALLETS.lock().unwrap_or_else(|p| p.into_inner()).remove(&wallet_path(dir, token));
+}
+
+/// When the delete sweeps the token's files again, for a writer that checked before the mark
+/// and renamed after the first sweep.
+const DELETE_RESWEEP_AFTER: [std::time::Duration; 2] =
+    [std::time::Duration::from_secs(30), std::time::Duration::from_secs(300)];
+
+/// Remove every file that belongs to `token` in the wallet directory: its key file and
+/// everything derived from it (checkpoint, set-aside and quarantined checkpoint copies,
+/// anchors, known details, nodetail, deposit journal, receipt mark, temporaries).
+///
+/// A token is `[A-Za-z0-9_-]` (see [`sanitize_token`]), so `{token}.` names this token's
+/// files and no other's: `abc.scan` belongs to `abc`, `abcd.scan` and `abc_x.scan` do not.
+/// Shared files (`__sent_requests__.jsonl`, `__nullifiers__.nfs`, `__chain.tree__.scan`,
+/// `.snapshots`, `.activity`) never match, because the caller refuses tokens starting with
+/// `__` and a token cannot contain a dot.
+///
+/// The key file goes LAST: a delete cut short by a crash leaves a wallet its owner can
+/// still prove and delete again, never key-less leftovers nobody can ask to remove.
+fn delete_wallet_files(dir: &str, token: &str) -> std::io::Result<usize> {
+    let prefix = format!("{token}.");
+    let key_file = format!("{token}.json");
+    let mut removed = 0;
+    let mut has_key_file = false;
+    for entry in std::fs::read_dir(dir)? {
+        let name = entry?.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if !name.starts_with(&prefix) {
+            continue;
+        }
+        if name == key_file {
+            has_key_file = true;
+            continue;
+        }
+        match std::fs::remove_file(format!("{dir}/{name}")) {
+            Ok(()) => removed += 1,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
+    if has_key_file {
+        match std::fs::remove_file(wallet_path(dir, token)) {
+            Ok(()) => removed += 1,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
+    #[cfg(unix)]
+    if let Ok(d) = std::fs::File::open(dir) {
+        let _ = d.sync_all();
+    }
+    Ok(removed)
+}
+
+/// Why a delete request is refused before anything is touched.
+#[derive(Debug, PartialEq, Eq)]
+enum DeleteRefusal {
+    /// The presented viewing key is not this wallet's.
+    KeyMismatch,
+    /// A custodial seed wallet: the server holds the only copy of the seed, and the caller
+    /// did not confirm it is backed up.
+    SeedNotBackedUp,
+    /// A custodial seed wallet behind a token too short to spend with.
+    WeakToken,
+}
+
+/// Whether the holder of `token` who presents `presented` may delete a wallet whose key is
+/// `stored`. Pure, so it is tested without a daemon.
+///
+/// The token alone is not enough. The daemon sets no entropy floor on watch-only tokens
+/// (`sanitize_token` takes 1-128 characters), so a guessed token could otherwise wipe
+/// somebody's wallet, and for a custodial wallet the seed with it. The caller must also
+/// present the wallet's full viewing key, which only someone who has the wallet holds.
+/// A seed wallet additionally needs a token strong enough to spend with and an explicit
+/// confirmation that the seed is backed up, because deleting it destroys the server's copy.
+fn delete_allowed(
+    stored: &WalletKey,
+    presented: &[u8; FVK_LEN],
+    token: &str,
+    seed_backed_up: bool,
+    loopback: bool,
+) -> Result<(), DeleteRefusal> {
+    let presented = kaspa_shielded_core::wallet::canonical_fvk_bytes(presented).ok_or(DeleteRefusal::KeyMismatch)?;
+    let stored_fvk = stored.fvk_bytes().ok_or(DeleteRefusal::KeyMismatch)?;
+    // Compared without an early exit, so the response time does not say how much matched.
+    let diff = stored_fvk.iter().zip(presented.iter()).fold(0u8, |acc, (a, b)| acc | (a ^ b));
+    if diff != 0 {
+        return Err(DeleteRefusal::KeyMismatch);
+    }
+    if let WalletKey::Seed(_) = stored {
+        if token.len() < MIN_SPEND_TOKEN_LEN && !(token == "default" && loopback) {
+            return Err(DeleteRefusal::WeakToken);
+        }
+        if !seed_backed_up {
+            return Err(DeleteRefusal::SeedNotBackedUp);
+        }
+    }
+    Ok(())
+}
+
 /// Hand `token`'s checkpoint to viewing key `fvk`: delete the old file and refuse
 /// every later write of it by any other key. See [`CHECKPOINT_OWNERS`].
 fn rekey_checkpoint(dir: &str, token: &str, fvk: &[u8; FVK_LEN]) {
@@ -2933,6 +3072,9 @@ fn place_checkpoint<T>(
     let owners = CHECKPOINT_OWNERS.lock().unwrap_or_else(|p| p.into_inner());
     if owners.get(&path).is_some_and(|owner| owner != fvk) {
         return Err(std::io::Error::other("token was re-registered under another viewing key; not placing the old key's checkpoint"));
+    }
+    if DELETED_WALLETS.lock().unwrap_or_else(|p| p.into_inner()).contains(&wallet_path(dir, token)) {
+        return Err(std::io::Error::other("wallet was deleted by its owner; not placing its checkpoint"));
     }
     place(&path)
 }
@@ -12321,6 +12463,7 @@ async fn load_new_wallet(
     adopt_twin: bool,
 ) -> Result<(), (StatusCode, Json<serde_json::Value>)> {
     refuse_seed_overwrite(state, token, Some(&seed))?;
+    clear_wallet_deleted(&state.wallet_dir, token);
     let key = WalletKey::Seed(seed);
     save_seed(&state.wallet_dir, token, &state.network, &seed, birthday, state.wallet_secret.as_deref())
         .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, format!("failed to write wallet file: {e}")))?;
@@ -12478,6 +12621,7 @@ async fn wallet_watch(
         .and_then(|b| <[u8; FVK_LEN]>::try_from(b.as_slice()).ok())
         .ok_or_else(|| err(StatusCode::BAD_REQUEST, "fvk_hex must be 96 bytes of hex"))?;
     refuse_seed_overwrite(&state, &token, None)?;
+    clear_wallet_deleted(&state.wallet_dir, &token);
     let key = WalletKey::Fvk(fvk);
     let db = key.empty_db().ok_or_else(|| err(StatusCode::BAD_REQUEST, "fvk_hex is not a valid full viewing key"))?;
     let address = state.address_of(&db);
@@ -13058,6 +13202,170 @@ struct SettingsReq {
     /// Build sends without the sender-recoverable ciphertext (see
     /// [`WalletFile::private_sends`]).
     private_sends: Option<bool>,
+}
+
+#[derive(Deserialize)]
+struct DeleteReq {
+    /// The wallet's 96-byte full viewing key (hex): proof the caller has the wallet, not
+    /// only its token (see [`delete_allowed`]).
+    fvk_hex: String,
+    /// Required for a custodial seed wallet: the caller confirms the seed is backed up,
+    /// because this deletes the server's copy of it.
+    #[serde(default)]
+    seed_backed_up: bool,
+}
+
+/// `POST /api/wallet/delete`: remove this wallet from the daemon — its key file, every file
+/// derived from it and every in-memory trace — at its owner's request.
+///
+/// Refused, with nothing touched, unless the request names the token explicitly (never the
+/// implicit "default"), presents the wallet's own viewing key, and for a seed wallet comes
+/// with a spend-strength token and `seed_backed_up: true`. A payment being prepared for the
+/// wallet makes it a 409: deleting under a send would lose the record that parks its notes.
+///
+/// What is not removed, and why: the broadcast record of a payment the wallet made in the
+/// last 24 h (`__sent_requests__.jsonl`, keyed by a hash of the key and request id, which
+/// stops a retried request paying twice; it expires on its own), the shared chain tree and
+/// nullifier set (chain data, no wallet in them), log lines (they carry only an 8-hex
+/// pseudonym of the token and rotate out), and any OTHER token registered with the same
+/// viewing key, which is somebody's separate registration and is deleted with its own token.
+async fn wallet_delete(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<DeleteReq>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    // Explicit token only: with `--allow-default-token` a missing header names "default".
+    if headers.get("x-wallet-token").is_none() {
+        return Err(err(StatusCode::UNAUTHORIZED, "missing X-Wallet-Token"));
+    }
+    let token = token_from(&headers, false)?;
+    if token.starts_with("__") {
+        return Err(err(StatusCode::BAD_REQUEST, "invalid X-Wallet-Token"));
+    }
+    let presented = unhex(&req.fvk_hex)
+        .and_then(|b| <[u8; FVK_LEN]>::try_from(b.as_slice()).ok())
+        .ok_or_else(|| err(StatusCode::BAD_REQUEST, "fvk_hex must be 96 bytes of hex"))?;
+    let dir = state.wallet_dir.clone();
+    let loopback = LISTENS_LOOPBACK_ONLY.load(std::sync::atomic::Ordering::Relaxed);
+
+    // This token's load lock, WAITED for: a load in flight finishes first, and no new one
+    // starts until the files are gone (after which a load finds no wallet).
+    let lock = {
+        let mut loading = state.loading.lock().await;
+        loading.entry(token.clone()).or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))).clone()
+    };
+    let _load = lock.lock().await;
+
+    if !wallet_exists(&dir, &token) {
+        // The same answer, and the same cost, as any other unknown token.
+        tokio::time::sleep(UNKNOWN_TOKEN_DELAY).await;
+        return Err(err(StatusCode::NOT_FOUND, "no such wallet"));
+    }
+    let Some((stored, _, _)) = load_wallet_meta(&dir, &token, state.wallet_secret.as_deref()) else {
+        return Err(err(StatusCode::CONFLICT, "this wallet's key cannot be read here, so ownership cannot be checked; nothing was deleted"));
+    };
+    match delete_allowed(&stored, &presented, &token, req.seed_backed_up, loopback) {
+        Ok(()) => {}
+        Err(DeleteRefusal::KeyMismatch) => {
+            tokio::time::sleep(UNKNOWN_TOKEN_DELAY).await;
+            return Err(err(StatusCode::FORBIDDEN, "fvk_hex is not this wallet's viewing key; nothing was deleted"));
+        }
+        Err(DeleteRefusal::WeakToken) => return Err(err(
+            StatusCode::FORBIDDEN,
+            "this wallet holds a seed and its access token is too short to delete it; restore the wallet from its seed in the app, which issues a strong token",
+        )),
+        Err(DeleteRefusal::SeedNotBackedUp) => return Err(err(
+            StatusCode::CONFLICT,
+            "this wallet's seed is held by this server and deleting the wallet destroys it; back the seed up, then send seed_backed_up: true",
+        )),
+    }
+
+    // No payment of this wallet may be in preparation: the send path parks spent notes and
+    // records the broadcast through files this deletes.
+    let send_gate = state.send_gate(&token).await;
+    let Ok(_send) = send_gate.try_lock_owned() else {
+        return Err(err(StatusCode::CONFLICT, "a payment from this wallet is being prepared; try again when it finishes"));
+    };
+    // The non-custodial prepare guards on the decoded viewing key, not the token.
+    if stored.fvk_bytes().is_some_and(|fvk| lock_ok(&state.preparing).contains_key(&hex(&fvk))) {
+        return Err(err(StatusCode::CONFLICT, "a payment from this wallet is being prepared; try again when it finishes"));
+    }
+
+    // From here every per-wallet writer refuses this token (see `DELETED_WALLETS`).
+    mark_wallet_deleted(&dir, &token);
+
+    // Out of memory. A task already inside the wallet finishes first: its lock is taken once.
+    let resident = state.wallets.lock().await.remove(&token);
+    if let Some(w) = resident {
+        drop(w.lock().await);
+    }
+    lock_ok(&state.engine_cohort).remove(&token);
+    state.snapshots.lock().await.remove(&token);
+    state.persisted_snaps.lock().await.remove(&token);
+    state.activity.lock().await.remove(&token);
+    state.last_touch.lock().await.remove(&token);
+    state.addr_index.lock().await.remove(&token);
+    lock_ok(&state.recent_fill).remove(&token);
+    lock_ok(&state.cache_builds).remove(&token);
+    lock_ok(&state.admitted).remove(&token);
+    if let Some(fvk) = stored.fvk_bytes() {
+        lock_ok(&state.self_merges).remove(&hex(&fvk));
+        let mut index = state.fvk_index.lock().await;
+        if let Some(tokens) = index.get_mut(&fvk) {
+            tokens.remove(&token);
+            if tokens.is_empty() {
+                index.remove(&fvk);
+            }
+        }
+    }
+    state.prepared.lock().await.retain(|_, s| s.token.as_deref() != Some(token.as_str()));
+
+    // Off disk, then the shared ledgers rewritten without it (they name the token, and the
+    // snapshot also holds its address and balance).
+    let removed = {
+        let (dir, token) = (dir.clone(), token.clone());
+        tokio::task::spawn_blocking(move || delete_wallet_files(&dir, &token))
+            .await
+            .map_err(|_| err(StatusCode::INTERNAL_SERVER_ERROR, "delete task failed"))?
+    }
+    .map_err(|e| {
+        log::error!("wallet {}: delete stopped part way ({e}); its key file is kept so it can be deleted again", log_pseudonym(&token));
+        err(StatusCode::INTERNAL_SERVER_ERROR, "the wallet could not be deleted completely; try again")
+    })?;
+    {
+        let activity = state.activity.lock().await.clone();
+        let snaps = state.persisted_snaps.lock().await.clone();
+        let dir = dir.clone();
+        tokio::task::spawn_blocking(move || {
+            save_activity(&dir, &activity);
+            save_snaps(&dir, &snaps);
+        })
+        .await
+        .ok();
+    }
+    state.send_gates.lock().await.remove(&token);
+
+    // A writer that checked before the mark and renamed after the sweep: sweep again while
+    // the token is still deleted (a new registration clears it and owns its files).
+    {
+        let (dir, token) = (dir.clone(), token.clone());
+        tokio::spawn(async move {
+            for wait in DELETE_RESWEEP_AFTER {
+                tokio::time::sleep(wait).await;
+                if !wallet_deleted(&dir, &token) {
+                    return;
+                }
+                let (d, t) = (dir.clone(), token.clone());
+                if let Ok(Ok(n)) = tokio::task::spawn_blocking(move || delete_wallet_files(&d, &t)).await {
+                    if n > 0 {
+                        log::warn!("wallet {}: removed {n} file(s) a writer put back after its delete", log_pseudonym(&token));
+                    }
+                }
+            }
+        });
+    }
+    log::info!("wallet {}: deleted at its owner's request ({removed} file(s))", log_pseudonym(&token));
+    Ok(Json(serde_json::json!({ "deleted": true, "files": removed })))
 }
 
 async fn wallet_settings(
@@ -16894,7 +17202,10 @@ fn load_snaps(dir: &str) -> HashMap<String, StatusSnap> {
 /// Temp + rename: a half-written file that survived a crash would hand every client a
 /// truncated view of its own wallet.
 fn save_snaps(dir: &str, map: &HashMap<String, StatusSnap>) {
-    let Ok(body) = serde_json::to_string(map) else { return };
+    // A snapshot carries the wallet's address and balance: none survives its deletion, even
+    // from a copy of the map taken just before it.
+    let kept: HashMap<&String, &StatusSnap> = map.iter().filter(|(t, _)| !wallet_deleted(dir, t)).collect();
+    let Ok(body) = serde_json::to_string(&kept) else { return };
     let tmp = format!("{}.tmp", snapshot_path(dir));
     if std::fs::write(&tmp, body).is_ok() {
         let _ = std::fs::rename(&tmp, snapshot_path(dir));
@@ -16933,6 +17244,9 @@ fn load_activity(dir: &str) -> HashMap<String, u64> {
 fn save_activity(dir: &str, map: &HashMap<String, u64>) {
     let mut body = String::with_capacity(map.len() * 48);
     for (tok, at) in map {
+        if wallet_deleted(dir, tok) {
+            continue;
+        }
         body.push_str(tok);
         body.push(' ');
         body.push_str(&at.to_string());
@@ -18156,6 +18470,7 @@ pub async fn serve(cfg: Config, mut shutdown: tokio::sync::oneshot::Receiver<()>
         .route("/api/proof/verify", post(proof_verify))
         .route("/api/wallet/settings", post(wallet_settings))
         .route("/api/wallet/rescan", post(wallet_rescan))
+        .route("/api/wallet/delete", post(wallet_delete))
         .route("/api/wallet/scan-receipt", get(wallet_scan_receipt_export).post(wallet_scan_receipt_import))
         .route("/api/wallet/send", post(wallet_send))
         .route("/api/wallet/send_many", post(wallet_send_many))
@@ -22307,5 +22622,126 @@ mod send_stamp_tests {
         let stamped = 8_440_600u64;
         let caught_up_cursor = 8_440_650u64;
         assert!(caught_up_cursor - stamped < super::PENDING_SPEND_EXPIRY_DAA);
+    }
+}
+
+#[cfg(test)]
+mod wallet_delete_tests {
+    //! `/api/wallet/delete`: only the owner's wallet goes, all of it goes, and nothing
+    //! puts it back.
+    use super::*;
+
+    fn fresh_dir(name: &str) -> String {
+        let dir = std::env::temp_dir().join(format!("wallet-delete-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.to_string_lossy().into_owned()
+    }
+
+    fn touch(dir: &str, name: &str) {
+        std::fs::write(format!("{dir}/{name}"), b"x").unwrap();
+    }
+
+    fn exists(dir: &str, name: &str) -> bool {
+        std::path::Path::new(&format!("{dir}/{name}")).exists()
+    }
+
+    #[test]
+    fn removes_every_file_of_the_token_and_nothing_else() {
+        let dir = fresh_dir("files");
+        let mine = [
+            "abc.json", "abc.scan", "abc.scan.bak", "abc.scan.bak.20261204", "abc.scan.stale-1700000000",
+            "abc.scan.divergent-1", "abc.scan.own", "abc.scan.7.tmp", "abc.anchors", "abc.anchors2", "abc.known",
+            "abc.nodetail", "abc.deposits.jsonl", "abc.scan.receipt",
+        ];
+        let others = [
+            "abcd.json", "abcd.scan", "abc_x.json", "abc-y.scan", "ab.json", "__sent_requests__.jsonl",
+            "__nullifiers__.nfs", "__chain.tree__.scan", ".snapshots", ".activity",
+        ];
+        for n in mine.iter().chain(others.iter()) {
+            touch(&dir, n);
+        }
+        assert_eq!(delete_wallet_files(&dir, "abc").unwrap(), mine.len());
+        for n in mine {
+            assert!(!exists(&dir, n), "{n} must be deleted");
+        }
+        for n in others {
+            assert!(exists(&dir, n), "{n} belongs to someone else and must stay");
+        }
+        assert_eq!(delete_wallet_files(&dir, "abc").unwrap(), 0, "a second delete finds nothing");
+    }
+
+    #[test]
+    fn writers_cannot_put_a_deleted_wallet_back() {
+        let dir = fresh_dir("writers");
+        let fvk = WalletDb::from_seed([11u8; 32]).unwrap().fvk().to_bytes();
+        save_fvk(&dir, "gone", "mainnet", &fvk, 0, true).unwrap();
+        save_fvk(&dir, "kept", "mainnet", &fvk, 0, true).unwrap();
+        mark_wallet_deleted(&dir, "gone");
+        delete_wallet_files(&dir, "gone").unwrap();
+
+        assert!(save_fvk(&dir, "gone", "mainnet", &fvk, 0, true).is_err(), "key file refused");
+        save_anchor_blocks(&dir, "gone", &HashMap::from([(1u64, [7u8; 32])]));
+        write_known(&dir, "gone", b"details");
+        save_given_up(&dir, "gone", &HashSet::from([[9u8; 32]]));
+        assert!(
+            place_checkpoint(&dir, "gone", &fvk, |to| std::fs::write(to, b"ckpt")).is_err(),
+            "checkpoint refused"
+        );
+        let mut journal = DepositJournal::load(&dir, "gone");
+        journal.append(&dir, "gone", vec![serde_json::json!({ "kind": "credit" })]);
+        let left: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok()?.file_name().into_string().ok())
+            .filter(|n| n.starts_with("gone."))
+            .collect();
+        assert!(left.is_empty(), "nothing of the deleted wallet came back: {left:?}");
+
+        // Another token is untouched by the mark.
+        save_anchor_blocks(&dir, "kept", &HashMap::from([(1u64, [7u8; 32])]));
+        assert!(exists(&dir, "kept.anchors2"));
+
+        // Registering the token again makes it a new wallet that may write.
+        clear_wallet_deleted(&dir, "gone");
+        save_fvk(&dir, "gone", "mainnet", &fvk, 0, true).unwrap();
+        assert!(exists(&dir, "gone.json"));
+    }
+
+    #[test]
+    fn shared_ledgers_forget_a_deleted_wallet() {
+        let dir = fresh_dir("ledgers");
+        mark_wallet_deleted(&dir, "gone");
+        save_activity(&dir, &HashMap::from([("gone".to_string(), 1u64), ("kept".to_string(), 2u64)]));
+        let act = load_activity(&dir);
+        assert!(!act.contains_key("gone") && act.get("kept") == Some(&2));
+        save_snaps(&dir, &HashMap::from([("gone".to_string(), StatusSnap::default()), ("kept".to_string(), StatusSnap::default())]));
+        let snaps = load_snaps(&dir);
+        assert!(!snaps.contains_key("gone") && snaps.contains_key("kept"));
+    }
+
+    #[test]
+    fn delete_needs_the_wallets_own_viewing_key() {
+        let fvk_a = WalletDb::from_seed([11u8; 32]).unwrap().fvk().to_bytes();
+        let fvk_b = WalletDb::from_seed([22u8; 32]).unwrap().fvk().to_bytes();
+        let watch = WalletKey::Fvk(fvk_a);
+        let tok = "0123456789abcdef0123456789abcdef";
+        assert_eq!(delete_allowed(&watch, &fvk_a, tok, false, false), Ok(()));
+        assert_eq!(delete_allowed(&watch, &fvk_a, "a", false, false), Ok(()), "watch-only: the key is the proof");
+        assert_eq!(delete_allowed(&watch, &fvk_b, tok, false, false), Err(DeleteRefusal::KeyMismatch));
+        assert_eq!(delete_allowed(&watch, &[0u8; FVK_LEN], tok, false, false), Err(DeleteRefusal::KeyMismatch));
+    }
+
+    #[test]
+    fn seed_wallet_needs_a_strong_token_and_a_backed_up_seed() {
+        let seed = WalletKey::Seed([11u8; 32]);
+        let fvk = seed.fvk_bytes().unwrap();
+        let other = WalletDb::from_seed([22u8; 32]).unwrap().fvk().to_bytes();
+        let tok = "0123456789abcdef0123456789abcdef";
+        assert_eq!(delete_allowed(&seed, &other, tok, true, false), Err(DeleteRefusal::KeyMismatch));
+        assert_eq!(delete_allowed(&seed, &fvk, "short", true, false), Err(DeleteRefusal::WeakToken));
+        assert_eq!(delete_allowed(&seed, &fvk, tok, false, false), Err(DeleteRefusal::SeedNotBackedUp));
+        assert_eq!(delete_allowed(&seed, &fvk, tok, true, false), Ok(()));
+        assert_eq!(delete_allowed(&seed, &fvk, "default", true, true), Ok(()), "the desktop's own wallet");
+        assert_eq!(delete_allowed(&seed, &fvk, "default", true, false), Err(DeleteRefusal::WeakToken));
     }
 }
