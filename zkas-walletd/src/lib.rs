@@ -5850,6 +5850,9 @@ impl WalletEntry {
                     && let (Some(fs), Some(to)) = (entry.to.frontier_state(), entry.to.hash())
                 {
                     let get_ms = t_get.elapsed().as_secs_f64() * 1e3;
+                    if std::env::var("PHONEPERF_NO_PROBE_AHEAD").is_err() {
+                        f.warm_probes(entry.index, chain_files::PROBE_READ_AHEAD);
+                    }
                     let t_f = std::time::Instant::now();
                     let clean = tokio::task::block_in_place(|| scan_pool().install(|| self.db.probe_is_clean(&probe)));
                     let f_ms = t_f.elapsed().as_secs_f64() * 1e3;

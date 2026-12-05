@@ -236,6 +236,9 @@ impl Manifest {
 /// downloading device's IP — the app says so) and zkas.info itself. Every segment comes from R2,
 /// zkas.info only when R2 fails; the manifest must carry the ZKas publisher
 /// signature whichever serves it, so neither can substitute files. The node is the last fallback.
+/// Probes read ahead of the one a wallet is filtering ([`ChainFiles::warm_probes`]).
+pub const PROBE_READ_AHEAD: usize = 3;
+
 pub const PUBLIC_CHAIN_FILES: &str = "https://pub-ae5ed92258b2437e985b69ab9947ef60.r2.dev,https://zkas.info/shielded-chain";
 
 /// The chain files an engine talking to `node` should use: the public ones when `node` is one
@@ -1230,6 +1233,8 @@ pub struct ChainFiles {
     slice_roots: tokio::sync::Mutex<Option<(std::time::Instant, Arc<Vec<[u8; 32]>>)>>,
     /// The last probes read, by segment index.
     probes: Mutex<VecDeque<(u64, Arc<light::Probe>)>>,
+    /// Probe downloads in flight (read-ahead and the wallet's own), by segment index.
+    probe_inflight: Mutex<std::collections::HashSet<u64>>,
     pub probes_jumped: AtomicU64,
     /// Its wallet decides each segment start by a probe ([`Self::set_probe_mode`]).
     probe_mode: std::sync::atomic::AtomicBool,
@@ -1330,6 +1335,7 @@ impl ChainFiles {
             light_pages: AtomicU64::new(0),
             slice_roots: tokio::sync::Mutex::new(None),
             probes: Mutex::new(VecDeque::new()),
+            probe_inflight: Mutex::new(std::collections::HashSet::new()),
             probes_jumped: AtomicU64::new(0),
             probe_mode: std::sync::atomic::AtomicBool::new(false),
         })
@@ -1482,9 +1488,55 @@ impl ChainFiles {
         }
         let man = self.manifest().await?;
         let entry = man.segments.iter().find(|s| s.from.hash().as_ref() == Some(low))?.clone();
-        if let Some(p) = self.probes.lock().unwrap().iter().find(|(i, _)| *i == entry.index).map(|(_, p)| p.clone()) {
-            return Some((entry, p));
+        let p = self.load_probe(&entry).await?;
+        Some((entry, p))
+    }
+
+    /// Read ahead the probes of the `k` published segments after segment `after`, concurrently,
+    /// into the probe cache: a wallet skipping segment after segment by their probes otherwise
+    /// waits for each probe's download with its cores idle, then filters with the network idle.
+    /// Fire-and-forget; a probe the wallet never uses costs its download (~1 MB) and nothing else.
+    pub fn warm_probes(self: &Arc<Self>, after: u64, k: usize) {
+        if !self.light_enabled() || self.is_disabled() || self.is_paused() {
+            return;
         }
+        let me = self.clone();
+        tokio::spawn(async move {
+            let Some(man) = me.manifest().await else { return };
+            let mut next: Vec<SegmentEntry> = man.segments.iter().filter(|s| s.index > after).cloned().collect();
+            next.sort_by_key(|s| s.index);
+            next.truncate(k);
+            let mut set = tokio::task::JoinSet::new();
+            for e in next {
+                let m = me.clone();
+                set.spawn(async move {
+                    let _ = m.load_probe(&e).await;
+                });
+            }
+            while set.join_next().await.is_some() {}
+        });
+    }
+
+    /// One segment's probe: the cache, else the disk cache or the mirrors (checked against the
+    /// light manifest and the segment entry), parsed and cached. A download already in flight
+    /// for the same segment (read-ahead) is waited for rather than repeated.
+    async fn load_probe(&self, entry: &SegmentEntry) -> Option<Arc<light::Probe>> {
+        loop {
+            if let Some(p) = self.probes.lock().unwrap().iter().find(|(i, _)| *i == entry.index).map(|(_, p)| p.clone()) {
+                return Some(p);
+            }
+            if self.probe_inflight.lock().unwrap().insert(entry.index) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        let got = self.load_probe_uncached(entry).await;
+        self.probe_inflight.lock().unwrap().remove(&entry.index);
+        got
+    }
+
+    async fn load_probe_uncached(&self, entry: &SegmentEntry) -> Option<Arc<light::Probe>> {
+        let entry = entry.clone();
         let lm = self.light_manifest().await?;
         let le = light_entry_for(&lm, &entry)?.clone();
         let (file, sha, bytes) = (le.probe_file?, le.probe_sha256?, le.probe_bytes?);
@@ -1520,10 +1572,11 @@ impl ChainFiles {
         let p = Arc::new(p);
         let mut held = self.probes.lock().unwrap();
         held.push_back((entry.index, p.clone()));
-        while held.len() > 2 {
+        // The one in use, the read-ahead (PROBE_READ_AHEAD), and one spare.
+        while held.len() > PROBE_READ_AHEAD + 2 {
             held.pop_front();
         }
-        Some((entry, p))
+        Some(p)
     }
 
     /// A device engine whose wallet skips clean segments by their probes: read-ahead then loads
