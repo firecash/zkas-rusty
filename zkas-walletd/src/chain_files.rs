@@ -62,6 +62,15 @@ const LOCAL_LOADED_SEGMENTS: usize = 1024;
 /// How long the files rest after a page that changed a wallet could not be confirmed with the
 /// node (see `ChainFiles::pause`).
 pub const UNCONFIRMED_PAUSE: std::time::Duration = std::time::Duration::from_secs(120);
+/// How long a disagreement keeps the files off (see `ChainFiles::disable`). It used to be the
+/// rest of the process: an on-device engine lives as long as the app, so ONE failed check
+/// (a node timeout during the verdict, a node page that was reorged) made every later restore
+/// in that session read the whole chain from the node — measured on the phone config, a
+/// genesis restore runs at 1.8 %/min from the node against 10-14 %/min from the files (the
+/// "3 % vs 30 % in a minute" report). Long enough for the wallet that hit it to rebuild past
+/// the disputed span from the node; any page the files serve afterwards is held to rules 2 and
+/// 3 again, so a source that really is bad is caught again, not trusted.
+pub const DISABLE_FOR: std::time::Duration = std::time::Duration::from_secs(30 * 60);
 /// A segment no page has read for this long is dropped.
 // 10 minutes, not 2: the cap (LOADED_SEGMENTS) already bounds memory, and a phone's engine
 // paused in the background for a few minutes came back to find the segment its wallet was in
@@ -1190,7 +1199,7 @@ pub struct ChainFiles {
     /// Set the first time a file page disagrees with the node: from then on this process
     /// reads everything from the node, so a poisoned source cannot be re-adopted by the
     /// rebuild it triggers.
-    disabled: std::sync::atomic::AtomicBool,
+    disabled: Mutex<Option<std::time::Instant>>,
     /// Decoded segments held at once when any base is remote (see `LOADED_SEGMENTS`): a phone
     /// keeps the default; a daemon sizes it to its memory (`with_remote_cap`).
     remote_cap: usize,
@@ -1305,7 +1314,7 @@ impl ChainFiles {
             loading: Mutex::new(HashSet::new()),
             sink: AtomicU64::new(0),
             epoch: std::time::Instant::now(),
-            disabled: std::sync::atomic::AtomicBool::new(false),
+            disabled: Mutex::new(None),
             remote_cap: remote_cap.max(LOADED_SEGMENTS),
             cache_dir: cache_dir.map(std::path::PathBuf::from),
             pages_served: AtomicU64::new(0),
@@ -1358,6 +1367,24 @@ impl ChainFiles {
         }
         *self.details_failed.lock().unwrap() = Some(std::time::Instant::now());
         m.as_ref().map(|(_, man)| man.clone())
+    }
+
+    /// The newest SIGNED segment end strictly below DAA `daa`, as a wallet start: the manifest's
+    /// `to` boundary carries the block, its DAA score and the tree frontier right after it, which
+    /// the exporter reproduced from the segment's own leaves and the node confirmed, all under the
+    /// publisher's signature (required for an HTTP source). Fetches the manifest when none is held.
+    ///
+    /// This is the frontier almanac's job done with data that never goes stale: the almanac is
+    /// compiled in (the rc32 one ends at DAA 8,207,999, 30 Oct), so a birthday the node cannot
+    /// place (older than its ~10.8-day frontier window) but newer than the almanac's last entry
+    /// started at 30 Oct and scanned weeks of chain it did not need. The manifest gains a signed
+    /// boundary every 12 hours, so the start is at most one segment below the birthday.
+    pub async fn signed_start_below(&self, daa: u64) -> Option<Boundary> {
+        if self.is_disabled() {
+            return None;
+        }
+        let m = self.manifest().await?;
+        m.segments.iter().filter(|s| s.to.daa < daa).max_by_key(|s| s.to.daa).map(|s| s.to.clone())
     }
 
     /// Read light files where they are published (an engine on a device: phone, desktop). Off by
@@ -1782,16 +1809,29 @@ impl ChainFiles {
 
     /// The page `GetShieldedBlocks(low, limit)` would return, from loaded segments, when they
     /// cover it. Runs on into the next loaded segment so pages stay full across a boundary.
-    /// Stop using files for the rest of this process (a page disagreed with the node).
+    /// Stop using files for `DISABLE_FOR` (a page disagreed with the node).
     pub fn disable(&self, why: &str) {
-        if !self.disabled.swap(true, Ordering::SeqCst) {
-            log::error!("chain files DISABLED: {why}; every page now comes from the node");
+        {
+            let mut d = self.disabled.lock().unwrap();
+            if !d.is_some_and(|at| at.elapsed() < DISABLE_FOR) {
+                log::error!("chain files DISABLED: {why}; every page comes from the node for the next {} min", DISABLE_FOR.as_secs() / 60);
+            }
+            *d = Some(std::time::Instant::now());
         }
         self.loaded.lock().unwrap().clear();
     }
 
     pub fn is_disabled(&self) -> bool {
-        self.disabled.load(Ordering::SeqCst)
+        let mut d = self.disabled.lock().unwrap();
+        match *d {
+            Some(at) if at.elapsed() < DISABLE_FOR => true,
+            Some(_) => {
+                *d = None;
+                log::info!("chain files: back on after {} min off; pages are checked against the node as always", DISABLE_FOR.as_secs() / 60);
+                false
+            }
+            None => false,
+        }
     }
 
     /// Serve nothing for `d`: the node could not confirm a file page just now (a network
@@ -2323,6 +2363,14 @@ mod tests {
         assert!(!cf.is_disabled());
         *cf.paused_until.lock().unwrap() = Some(std::time::Instant::now() - std::time::Duration::from_secs(1));
         assert!(cf.page(RpcHash::from_bytes([0; 32]), 5).is_some(), "the pause ended");
+        // A disable lasts DISABLE_FOR, not the life of the process (the app's engine lives as
+        // long as the app: one failed check made every later restore read from the node).
+        cf.disable("test");
+        assert!(cf.is_disabled());
+        assert!(cf.page(RpcHash::from_bytes([0; 32]), 5).is_none(), "disabled");
+        *cf.disabled.lock().unwrap() = Some(std::time::Instant::now() - DISABLE_FOR - std::time::Duration::from_secs(1));
+        assert!(!cf.is_disabled(), "back on after DISABLE_FOR");
+        assert!(cf.disabled.lock().unwrap().is_none());
     }
 
     /// A light segment serves pages that end at a kept hash, carries every commitment and
@@ -2612,6 +2660,30 @@ mod tests {
         std::fs::write(dir.join(&name), b"tampered").unwrap();
         let cf2 = ChainFiles::new(&dir.display().to_string(), g);
         assert!(matches!(cf2.detail_tx(&[0xaa; 32], daa).await, DetailLookup::Failed));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A wallet start from the signed manifest is the newest segment end STRICTLY below the
+    /// birthday (the birthday block itself is scanned), none below the first segment's end, and
+    /// none once the files are disabled.
+    #[tokio::test]
+    async fn a_birthday_starts_at_the_newest_signed_segment_end_below_it() {
+        let dir = std::env::temp_dir().join(format!("cf-start-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let bnd = |daa: u64, x: u8| Boundary { block: RpcHash::from_bytes([x; 32]).to_string(), daa, size: daa * 2, leaf: RpcHash::from_bytes([x; 32]).to_string(), ommers: vec![] };
+        let mut m = manifest_for_test();
+        let e = m.segments.remove(0);
+        for (i, (f, t)) in [(0u64, 100u64), (100, 200), (200, 300)].into_iter().enumerate() {
+            m.segments.push(SegmentEntry { index: i as u64, from: bnd(f, i as u8 + 1), to: bnd(t, i as u8 + 2), ..e.clone() });
+        }
+        std::fs::write(dir.join(MANIFEST_FILE), serde_json::to_vec(&m).unwrap()).unwrap();
+        let cf = ChainFiles::new(&dir.display().to_string(), RpcHash::from_bytes([9; 32]));
+        assert_eq!(cf.signed_start_below(250).await.map(|b| b.daa), Some(200));
+        assert_eq!(cf.signed_start_below(200).await.map(|b| b.daa), Some(100), "a boundary AT the birthday would skip its block");
+        assert_eq!(cf.signed_start_below(10_000).await.map(|b| b.daa), Some(300));
+        assert!(cf.signed_start_below(100).await.is_none(), "nothing below the first segment end");
+        cf.disable("test");
+        assert!(cf.signed_start_below(250).await.is_none(), "disabled files place nothing");
         std::fs::remove_dir_all(&dir).ok();
     }
 

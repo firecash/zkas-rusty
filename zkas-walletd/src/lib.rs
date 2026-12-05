@@ -5603,9 +5603,13 @@ impl WalletEntry {
                 Ok(Ok(p)) => p,
                 _ => return Err("the node did not serve a block window this wallet needs; retrying".into()),
             };
-            let same = !node.reorged
-                && node.blocks.len() >= len
-                && node.blocks[len - 1].hash == resp.blocks[end].hash
+            // A reorged or short answer is the NODE not serving this window right now (not
+            // synced to it yet, a different chain view for a moment), not evidence against the
+            // signed file: retry, as for no answer. Only blocks that differ are a disagreement.
+            if node.reorged || node.blocks.len() < len {
+                return Err("the node did not serve a block window this wallet needs (reorged or short answer); retrying".into());
+            }
+            let same = node.blocks[len - 1].hash == resp.blocks[end].hash
                 && (0..len).all(|k| chain_files::light_digest(&node.blocks[k]) == Some(resp.light_digests[start + k]));
             if !same {
                 if let Some(f) = cache.lock().await.files.clone() {
@@ -8749,8 +8753,17 @@ impl AppState {
             // The node cannot place this birthday: start from the frontier almanac instead of
             // genesis (see `almanac`). Without it a pruned node sends every wallet older than its
             // frontier window — ~10.8 days on the public node — through a whole-chain scan.
+            // The signed chain-files manifest places it too, at most one 12-hour segment below
+            // (see `files_start`); the almanac only up to its last entry. Take the newer of the
+            // two: both are frontiers strictly below the birthday on this node's chain, so the
+            // later one skips more blocks and misses no note.
             if w.is_none() {
-                w = self.almanac_start(birthday).await;
+                let files = self.files_start(birthday).await;
+                let almanac = self.almanac_start(birthday).await;
+                w = match (files, almanac) {
+                    (Some(f), Some(a)) => Some(if f.1 >= a.1 { f } else { a }),
+                    (f, a) => f.or(a),
+                };
             }
             w
         } else {
@@ -8851,6 +8864,38 @@ impl AppState {
             "wallet birthday: the node cannot place it; starting from the frontier almanac instead of genesis"
         );
         Some(start)
+    }
+
+    /// The newest signed chain-files segment end strictly below `birthday`, confirmed on this
+    /// node's selected chain: the almanac's role, from data published every 12 hours instead of
+    /// compiled in. `None` without chain files (Tor, a private node, Fast sync off), when the
+    /// manifest cannot be read, or when the node does not confirm the block.
+    async fn files_start(&self, birthday: u64) -> Option<(RpcHash, u64, u64, RpcHash, Vec<RpcHash>)> {
+        if birthday == 0 {
+            return None;
+        }
+        let files = self.page_cache.lock().await.files.clone()?;
+        let b = files.signed_start_below(birthday).await?;
+        let hash = b.hash()?;
+        let leaf: RpcHash = b.leaf.parse().ok()?;
+        let ommers = b.ommers.iter().map(|o| o.parse::<RpcHash>().ok()).collect::<Option<Vec<_>>>()?;
+        match self.request_client().await?.get_shielded_block_metadata(hash, 1).await {
+            Ok(page) if !page.reorged => {}
+            Ok(_) => {
+                log::warn!("chain-files start {hash} (daa {}) is off this node's selected chain; not using it", b.daa);
+                return None;
+            }
+            Err(e) => {
+                log::warn!("chain-files start {hash} (daa {}) not confirmed by the node ({e}); not using it", b.daa);
+                return None;
+            }
+        }
+        log::info!(
+            "wallet birthday {birthday}: the node cannot place it; the signed chain files start it at daa {} (tree position {})",
+            b.daa,
+            b.size
+        );
+        Some((hash, b.daa, b.size, leaf, ommers))
     }
 
     async fn frontier_below_daa(&self, birthday: u64) -> BirthdayPlacement {
