@@ -4852,7 +4852,21 @@ async fn fetch_shielded_page_traced(
     let raw = match from_files {
         Some((raw, _)) => raw,
         None => match client.get_shielded_blocks(low, limit).await {
-            Ok(raw) => raw,
+            // A node page that runs across a published segment end is cut there, for a wallet
+            // that decides segment starts by probes: a cursor left mid-segment can never jump
+            // again, so a device whose light file arrived late (a slow link losing the race to
+            // the node) used to read every later segment from the node, decrypting and hashing
+            // everything, while the light files it kept downloading arrived too late to serve.
+            // The cut costs one shorter page per segment.
+            Ok(mut raw) => {
+                if let Some(f) = files.as_ref()
+                    && std::env::var("PHONEPERF_NO_ALIGN").is_err()
+                    && let Some(n) = f.segment_end_cut(&raw.blocks).await
+                {
+                    raw.blocks.truncate(n);
+                }
+                raw
+            }
             Err(e) => {
                 // Release the slot on the way out or the next asker inherits a gate whose
                 // leader is gone and waits for an answer nobody is producing.

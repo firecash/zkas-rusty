@@ -1579,6 +1579,24 @@ impl ChainFiles {
         Some(p)
     }
 
+    /// In probe mode, where a node page should end so the cursor lands exactly on a published
+    /// segment end: the length up to and including the first block (not the page's last) that
+    /// ends a signed segment. `None` when nothing needs cutting or probes are not in use.
+    pub async fn segment_end_cut(&self, blocks: &[kaspa_rpc_core::RpcShieldedChainBlock]) -> Option<usize> {
+        if blocks.len() < 2 || !self.probe_mode.load(Ordering::Relaxed) || !self.light_enabled() || self.is_disabled() {
+            return None;
+        }
+        let man = self.manifest().await?;
+        let (lo, hi) = (blocks.first()?.daa_score, blocks.last()?.daa_score);
+        let ends: std::collections::HashSet<RpcHash> =
+            man.segments.iter().filter(|s| s.to.daa >= lo && s.to.daa < hi).filter_map(|s| s.to.hash()).collect();
+        if ends.is_empty() {
+            return None;
+        }
+        let i = blocks[..blocks.len() - 1].iter().position(|b| ends.contains(&b.hash))?;
+        Some(i + 1)
+    }
+
     /// A device engine whose wallet skips clean segments by their probes: read-ahead then loads
     /// only the segment a page is inside, never one that starts where the page ended (the probe
     /// decides that one, and loading it downloaded light files the probe then skipped).
