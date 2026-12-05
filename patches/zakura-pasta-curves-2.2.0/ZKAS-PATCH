@@ -1,0 +1,7 @@
+base_checksum=499935ea191d5163e2c7209039feb6bae6f1e28ac4fd7488f19006ab72c0b4c6
+tag=wasm32-mac-u32x4
+# Registry zakura-pasta-curves 2.2.0 plus INSERTIONS in src/arithmetic/fields.rs only:
+# the original u128 mac gated #[cfg(not(target_arch = "wasm32"))] and, for wasm32, the same
+# function from four 32x32->64 products (mac_u32x4) with its differential tests.
+# Native code is unchanged. fields.rs.orig is the registry file; the test
+# kaspa-shielded-core verify::tests::pasta_patch_is_wasm32_only proves both.

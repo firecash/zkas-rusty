@@ -645,6 +645,99 @@ mod e2e {
         assert!(!inserted.contains("unsafe"), "no unsafe code");
     }
 
+    /// The `[patch]`ed zakura-pasta-curves changes nothing outside wasm32: every source file other
+    /// than `src/arithmetic/fields.rs`, plus `Cargo.toml` and `build.rs`, hashes to the registry
+    /// 2.2.0 crate (manifest pinned below, computed from
+    /// ~/.cargo/registry/src/*/zakura-pasta-curves-2.2.0 on 2026-12-05), `fields.rs.orig` is the
+    /// registry `fields.rs`, and the patched `fields.rs` with its wasm32-only and test-only items
+    /// removed (what a native build compiles) is the registry file, comment lines aside. The wasm32
+    /// `mac` has no branch, loop or unsafe code.
+    #[test]
+    fn pasta_patch_is_wasm32_only() {
+        use sha2::{Digest, Sha256};
+        fn hexd(b: &[u8]) -> String {
+            b.iter().map(|x| format!("{x:02x}")).collect()
+        }
+        fn walk(dir: &std::path::Path, root: &std::path::Path, out: &mut Vec<String>) {
+            for e in std::fs::read_dir(dir).expect("read_dir") {
+                let p = e.expect("entry").path();
+                if p.is_dir() {
+                    walk(&p, root, out);
+                } else {
+                    out.push(p.strip_prefix(root).unwrap().to_string_lossy().into_owned());
+                }
+            }
+        }
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../patches/zakura-pasta-curves-2.2.0");
+        let mut files = Vec::new();
+        walk(&root.join("src"), &root, &mut files);
+        files.retain(|f| f != "src/arithmetic/fields.rs");
+        files.push("Cargo.toml".into());
+        files.push("build.rs".into());
+        files.sort();
+        let mut manifest = String::new();
+        for f in &files {
+            manifest.push_str(f);
+            manifest.push('\n');
+            manifest.push_str(&hexd(&Sha256::digest(std::fs::read(root.join(f)).unwrap())));
+            manifest.push('\n');
+        }
+        assert_eq!(
+            hexd(&Sha256::digest(manifest.as_bytes())),
+            "82fe54c443608f9ead2a3ca6cd92b9687e7f0409f41dc7de95b05c87bb1284f0",
+            "a file other than src/arithmetic/fields.rs differs from registry zakura-pasta-curves 2.2.0"
+        );
+        let orig = std::fs::read_to_string(root.join("fields.rs.orig")).unwrap();
+        assert_eq!(
+            hexd(&Sha256::digest(orig.as_bytes())),
+            "d07bf2c25405ed4ed6861d0cfcbf60c0074255a166a891de84520b212e8ccc19",
+            "fields.rs.orig is not the registry fields.rs"
+        );
+        let patched = std::fs::read_to_string(root.join("src/arithmetic/fields.rs")).unwrap();
+        assert!(
+            patched.contains("#[cfg(not(target_arch = \"wasm32\"))]\n#[inline(always)]\npub(crate) const fn mac("),
+            "the registry mac is kept for every target but wasm32"
+        );
+        // What a native build compiles: drop each top-level item gated to wasm32 or tests (with
+        // its doc comment) and the not(wasm32) gate itself.
+        let lines: Vec<&str> = patched.lines().collect();
+        let (mut native, mut wasm_items) = (Vec::new(), Vec::new());
+        let mut i = 0;
+        while i < lines.len() {
+            let l = lines[i];
+            if l == "#[cfg(not(target_arch = \"wasm32\"))]" {
+                i += 1;
+                continue;
+            }
+            if l == "#[cfg(target_arch = \"wasm32\")]" || l == "#[cfg(any(test, target_arch = \"wasm32\"))]" || l == "#[cfg(test)]" {
+                while native.last().is_some_and(|p: &&str| p.starts_with("///")) {
+                    native.pop();
+                }
+                let start = i;
+                while lines[i] != "}" {
+                    i += 1;
+                }
+                if l != "#[cfg(test)]" {
+                    wasm_items.push(lines[start..=i].join("\n"));
+                }
+                i += 1;
+                continue;
+            }
+            native.push(l);
+            i += 1;
+        }
+        fn code(v: Vec<&str>) -> Vec<&str> {
+            v.into_iter().filter(|l| !l.trim().is_empty() && !l.trim_start().starts_with("//")).collect()
+        }
+        assert_eq!(code(native), code(orig.lines().collect()), "a native build of the patched fields.rs is the registry file");
+        assert_eq!(wasm_items.len(), 2, "the wasm32 mac and mac_u32x4");
+        for item in &wasm_items {
+            for bad in ["if ", "match ", "while ", "for ", "loop ", "unsafe", "asm!"] {
+                assert!(!item.contains(bad), "wasm32 item has `{bad}`: constant time, no unsafe\n{item}");
+            }
+        }
+    }
+
     #[test]
     fn real_bundle_verifies_and_rejects_tampering() {
         let mut rng = rand::rng();

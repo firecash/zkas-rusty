@@ -517,3 +517,8 @@ uninlined_format_args = "allow"
 # against ~/.cargo/registry/src/*/zakura-orchard-2.2.0 to verify.
 [patch.crates-io]
 zakura-orchard = { path = "patches/zakura-orchard-2.2.0" }
+# ZKAS LOCAL PATCH (webperf 2026-12-05): zakura-pasta-curves 2.2.0 with a wasm32-only `mac`
+# (four 32x32->64 products instead of a u128 multiply, which wasm lowers to a compiler-rt
+# __multi3 call). Insertions in src/arithmetic/fields.rs only, all cfg-gated: native builds
+# compile the registry code. Proof: kaspa-shielded-core verify::tests::pasta_patch_is_wasm32_only.
+zakura-pasta-curves = { path = "patches/zakura-pasta-curves-2.2.0" }
