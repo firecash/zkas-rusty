@@ -1,5 +1,5 @@
 // Runs the wallet engine with EXACTLY the configuration walletd-mobile `start` uses
-// (zkas-signer walletd-mobile/src/lib.rs @3475559d, the rc32 phone engine). Bench only.
+// (zkas-signer walletd-mobile/src/lib.rs: rc32 @3475559d, plus device_cpus/set_scan_threads from integ). Bench only.
 //   phone_bench <node host:port> <listen port> <wallet dir>
 // Env: CHAIN_FILES unset = the phone default (default_for_node(node)); "" = off (Fast sync off);
 //      anything else = that URL/dir. MEM_BUDGET_MB = the Android memory class (0 = unknown).
@@ -8,7 +8,11 @@ fn main() {
     let a: Vec<String> = std::env::args().collect();
     let (node, port, dir) = (a[1].clone(), a[2].parse::<u16>().unwrap(), a[3].clone());
     kaspa_core::log::try_init_logger(&std::env::var("RUST_LOG").unwrap_or_else(|_| "info".into()));
-    let cores = std::thread::available_parallelism().map(|c| c.get()).unwrap_or(2);
+    // As walletd-mobile start() (zkas-signer integ): every core the device has, and the scan pool
+    // sized to it. PHONE_CORES pins it for a bench run under taskset (device_cpus() would count
+    // the whole box).
+    let cores = std::env::var("PHONE_CORES").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or_else(zkas_walletd::device_cpus);
+    zkas_walletd::set_scan_threads(cores);
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(cores.max(2)).enable_all().build().unwrap();
     let mut r = zkas_walletd::ResourceLimits::default();
     r.page_decode_threads = cores.max(1);

@@ -5880,7 +5880,7 @@ impl WalletEntry {
                     let t_f = std::time::Instant::now();
                     let clean = tokio::task::block_in_place(|| scan_pool().install(|| self.db.probe_is_clean(&probe)));
                     let f_ms = t_f.elapsed().as_secs_f64() * 1e3;
-                    log::info!("PHONEPERF probe seg {} actions {} blocks {} get {:.0} ms filter {:.0} ms = {:.1} us/action threads {}", entry.index, probe.actions.len(), probe.blocks, get_ms, f_ms, f_ms * 1e3 / probe.actions.len().max(1) as f64, scan_pool().current_num_threads());
+                    log::debug!("PHONEPERF probe seg {} actions {} blocks {} get {:.0} ms filter {:.0} ms = {:.1} us/action threads {}", entry.index, probe.actions.len(), probe.blocks, get_ms, f_ms, f_ms * 1e3 / probe.actions.len().max(1) as f64, scan_pool().current_num_threads());
                     let jumped = clean && self.db.jump_to_frontier(&fs, probe.leaves, probe.last_daa).is_ok();
                     if jumped {
                         f.probes_jumped.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -8913,20 +8913,20 @@ impl AppState {
         let ommers = b.ommers.iter().map(|o| o.parse::<RpcHash>().ok()).collect::<Option<Vec<_>>>()?;
         match self.request_client().await?.get_shielded_block_metadata(hash, 1).await {
             Ok(page) if !page.reorged => {}
+            // No block, DAA or tree position in these lines: the start sits at most one segment
+            // below the wallet's birthday, so it would date the wallet in the log (see the log
+            // privacy test), exactly as the almanac's lines avoid.
             Ok(_) => {
-                log::warn!("chain-files start {hash} (daa {}) is off this node's selected chain; not using it", b.daa);
+                log::warn!("chain-files start is off this node's selected chain; not using it");
                 return None;
             }
             Err(e) => {
-                log::warn!("chain-files start {hash} (daa {}) not confirmed by the node ({e}); not using it", b.daa);
+                log::warn!("chain-files start not confirmed by the node; not using it");
+                let _ = e;
                 return None;
             }
         }
-        log::info!(
-            "wallet birthday {birthday}: the node cannot place it; the signed chain files start it at daa {} (tree position {})",
-            b.daa,
-            b.size
-        );
+        log::info!("wallet birthday: the node cannot place it; the signed chain files start it at a published segment end");
         Some((hash, b.daa, b.size, leaf, ommers))
     }
 
@@ -17969,13 +17969,7 @@ mod warm_sweep_tests {
 /// reference that keeps a stopped daemon alive.
 static LIVE_STATE: std::sync::Mutex<Option<std::sync::Weak<AppState>>> = std::sync::Mutex::new(None);
 
-/// Drop everything the daemon can rebuild — the decoded page cache and every resident
-/// wallet's witness cache — and report the bytes given back (approximate). Safe to call from
-/// any thread at any time, including none-running.
-///
-/// Entirely `try_lock`: a wallet mid-scan is skipped rather than waited on. This is called
-/// while the system is deciding whether to kill the process — blocking on a scan lock is
-/// the one thing that must not happen here, and a partial reclaim beats a stall.
+/// The scan pool's size when set by the embedder ([`set_scan_threads`]); 0 = not set.
 static SCAN_THREADS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// Size the scan pool (trial decryption, probe filtering) before the engine starts. Has no effect
@@ -17992,6 +17986,13 @@ pub fn device_cpus() -> usize {
     conf.max(std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1)).max(1)
 }
 
+/// Drop everything the daemon can rebuild — the decoded page cache and every resident
+/// wallet's witness cache — and report the bytes given back (approximate). Safe to call from
+/// any thread at any time, including none-running.
+///
+/// Entirely `try_lock`: a wallet mid-scan is skipped rather than waited on. This is called
+/// while the system is deciding whether to kill the process — blocking on a scan lock is
+/// the one thing that must not happen here, and a partial reclaim beats a stall.
 pub fn release_memory() -> usize {
     let Some(state) = LIVE_STATE.lock().ok().and_then(|g| g.as_ref().and_then(|w| w.upgrade())) else {
         return 0;
@@ -23144,3 +23145,4 @@ mod recipient_network_tests {
         }
     }
 }
+
