@@ -7071,6 +7071,35 @@ impl WalletEntry {
         self.matured_boundary().map(|(_, leaves)| leaves)
     }
 
+    /// Put the chain block this wallet's tree starts at (or was just bound to) at the OLD end of
+    /// the boundary ring: blue score `blue`, tree size `leaves` after it, block `block`.
+    ///
+    /// The ring is otherwise filled only by blocks this wallet ingests, so a wallet that starts
+    /// near the tip (created, restored with a recent birthday, or resumed from a scan receipt)
+    /// had no anchor `DEFAULT_ANCHOR_DEPTH + ANCHOR_SLACK` below the sink until the chain grew
+    /// that far past its start, and reported `spend_ready: false` for up to ~10 minutes with
+    /// nothing to wait for. The start block is a selected-chain block and this wallet's tree at
+    /// `leaves` IS the node's frontier there, so it is the same kind of anchor every ingested
+    /// block gives: `matured_boundary`, `anchor_in_window` and `send_anchor_block` judge it by
+    /// exactly the same depth, age and fork rules (and pick a newer matured block once one exists).
+    ///
+    /// Refused (false) unless the wallet's tree can root at `leaves` (`base_size..=size`) and
+    /// `blue` is below every block already in the ring, so the ring stays in chain order.
+    fn seed_anchor(&mut self, blue: u64, leaves: u64, block: RpcHash) -> bool {
+        if leaves < self.db.base_size() || leaves > self.db.size() {
+            return false;
+        }
+        if self.boundaries.front().is_some_and(|&(bs, _)| bs <= blue) {
+            return false;
+        }
+        if self.boundaries.len() >= matured_ring() {
+            return false;
+        }
+        self.boundaries.push_front((blue, leaves));
+        self.boundary_blocks.insert(blue, block.as_bytes());
+        true
+    }
+
     /// [`Self::matured_leaves`] keeping the boundary's blue score, so callers can judge how
     /// OLD the anchor is and not merely that one exists.
     fn matured_boundary(&self) -> Option<(u64, u64)> {
@@ -8837,7 +8866,23 @@ impl AppState {
         let db = key.db_from_frontier(&fs)?;
         // low = the start chain block; sync resumes strictly after it.
         // Progress is proxied by its DAA score so status reads "near tip".
-        Some(WalletEntry::from_parts(key, recoverable, db, guard, start_hash, start_daa as usize, VecDeque::new(), 0))
+        let mut e = WalletEntry::from_parts(key, recoverable, db, guard, start_hash, start_daa as usize, VecDeque::new(), 0);
+        // The start block is a selected-chain block whose tree state this wallet's tree IS (it was
+        // built from the node's frontier there), placed at least BIRTHDAY_SETTLED_DAA below the tip:
+        // a matured anchor from the first pass, so a new wallet does not wait ~10 minutes for one.
+        if let Some(blue) = self.chain_block_blue(start_hash).await {
+            e.seed_anchor(blue, start_size, start_hash);
+        }
+        Some(e)
+    }
+
+    /// A block's blue score, from its header. `None` when the node does not answer in time.
+    async fn chain_block_blue(&self, hash: RpcHash) -> Option<u64> {
+        let client = self.request_client().await?;
+        match tokio::time::timeout(SYNC_RPC_TIMEOUT, client.get_block(hash, false)).await {
+            Ok(Ok(b)) if b.header.hash == hash => Some(b.header.blue_score),
+            _ => None,
+        }
     }
 
     /// Walk the selected chain forward from the finality checkpoint `from` until the
@@ -13607,6 +13652,12 @@ async fn wallet_scan_receipt_import(
         .await
         .ok_or_else(|| err(StatusCode::BAD_GATEWAY, "the node cannot serve the chain block this receipt resumes from"))?;
     let low = ts.block_hash;
+    // Its blue score, so the ring can hold the receipt's block as an anchor (see below). Asked
+    // before the entry lock like every node call here; a missing answer only costs the seed.
+    let low_blue = match tokio::time::timeout(SYNC_RPC_TIMEOUT, client.get_block(low, false)).await {
+        Ok(Ok(b)) if b.header.hash == low => Some(b.header.blue_score),
+        _ => None,
+    };
     // The receipt's frontier is its own claim, and every note in it was verified against
     // that claim -- so a forged frontier could carry forged notes. Bind it to the node's
     // tree at the very block the scan resumes from, exactly as `load_checkpoint` binds a
@@ -13646,6 +13697,12 @@ async fn wallet_scan_receipt_import(
     e.low = low;
     e.caught_up = false;
     e.boundaries.clear();
+    // The receipt's block: a chain block at which this wallet's tree was just checked to be the
+    // node's (size and root). Without it the adopted wallet had no matured anchor until it had
+    // scanned ~630 blocks past the receipt, although every note in it may be long spendable.
+    if let Some(blue) = low_blue {
+        e.seed_anchor(blue, ts.size, low);
+    }
     e.error = None;
     drop(e);
     log::info!("wallet {token_p}: adopted a scan receipt instead of rescanning", token_p = log_pseudonym(&token));
@@ -18906,9 +18963,22 @@ mod old_form_tests {
 /// re-reads that much in under a second (see `flush_checkpoints`).
 const EXIT_FLUSH_MIN_BLOCKS: usize = 1_000;
 
-/// How far below the node's tip (DAA) a wallet's starting block is placed at the latest: past
-/// the sync margin (SYNC_TIP_MARGIN, 200 blue score), so the block is settled.
-const BIRTHDAY_SETTLED_DAA: u64 = 300;
+/// How far below the node's tip (DAA) a wallet's starting block is placed at the latest.
+///
+/// It used to be 300: past the sync margin (SYNC_TIP_MARGIN, 200 blue score), so the block is
+/// settled. But a wallet's spend anchor comes from its own boundary ring, which holds only blocks
+/// it ingested, and an anchor must be `DEFAULT_ANCHOR_DEPTH + ANCHOR_SLACK` (630) blue below the
+/// sink. A new or just-restored wallet started 300 below the tip therefore had NO matured anchor
+/// until the chain had grown another ~330-630 blocks: `spend_ready` stayed false for 5-10 minutes
+/// on a wallet with nothing to wait for (an empty one, or one whose notes were long matured).
+///
+/// So the start sits past the anchor depth as well: the start block itself (seeded into the ring,
+/// see [`WalletEntry::seed_anchor`]) and the first blocks ingested after it are matured anchors
+/// at the first sync pass. Their roots are this wallet's own tree at its own blocks, the node's
+/// frontier at the start block, so this adds no new trust: the anchor is exactly the kind every
+/// other wallet spends at, picked by the same maturity and age rules. Costs a new wallet ~530
+/// more blocks of scan (well under a second); starting earlier never skips a note.
+const BIRTHDAY_SETTLED_DAA: u64 = DEFAULT_ANCHOR_DEPTH + ANCHOR_SLACK + SYNC_TIP_MARGIN;
 
 /// Persist every resident wallet's scan progress on the way out.
 async fn flush_checkpoints_on_exit(state: &Arc<AppState>) {
@@ -23146,3 +23216,96 @@ mod recipient_network_tests {
     }
 }
 
+#[cfg(test)]
+mod seeded_anchor_tests {
+    use super::*;
+
+    fn fresh_entry() -> WalletEntry {
+        let key = WalletKey::Seed([31u8; 32]);
+        let db = key.empty_db().unwrap();
+        let g = RpcHash::from_bytes([1u8; 32]);
+        WalletEntry::from_parts(key, false, db, g, RpcHash::from_bytes([2u8; 32]), 5_000, VecDeque::new(), 0)
+    }
+
+    /// The start is placed past the anchor depth and the sync margin: its own block and the first
+    /// blocks ingested after it are matured anchors at the first pass.
+    #[test]
+    fn a_start_is_placed_below_the_anchor_depth() {
+        assert!(BIRTHDAY_SETTLED_DAA >= DEFAULT_ANCHOR_DEPTH + ANCHOR_SLACK + SYNC_TIP_MARGIN);
+    }
+
+    /// A wallet just created near the tip: before the fix its ring held only blocks it had
+    /// ingested (all younger than the cutoff), so it read `spend_ready: false` for ~10 minutes.
+    /// Seeded with its start block it is ready at the first pass, by the same rules a spend obeys.
+    #[test]
+    fn a_new_wallet_is_spend_ready_once_its_start_block_is_matured() {
+        let start = RpcHash::from_bytes([9u8; 32]);
+        let sink = 1_000_000u64;
+        // The ring as a 300-deep start used to leave it: ingested blocks only, none matured.
+        let mut old = fresh_entry();
+        old.sink_blue = sink;
+        old.chain_len = sink;
+        for b in (sink - 280)..=(sink - SYNC_TIP_MARGIN) {
+            old.boundaries.push_back((b, 0));
+            old.boundary_blocks.insert(b, [7u8; 32]);
+        }
+        assert!(old.matured_leaves().is_none());
+        assert!(!snap_from_entry(String::new(), &old, sink).spend_ready, "no matured anchor yet");
+
+        let mut e = fresh_entry();
+        e.sink_blue = sink;
+        e.chain_len = sink;
+        let start_blue = sink - BIRTHDAY_SETTLED_DAA;
+        assert!(e.seed_anchor(start_blue, 0, start));
+        for b in (start_blue + 1)..=(sink - SYNC_TIP_MARGIN) {
+            e.boundaries.push_back((b, 0));
+            e.boundary_blocks.insert(b, [7u8; 32]);
+        }
+        // The anchor is the newest block at or below the cutoff, never younger than the depth.
+        let (bs, leaves) = e.matured_boundary().expect("a matured anchor");
+        assert_eq!(bs, sink - DEFAULT_ANCHOR_DEPTH - ANCHOR_SLACK);
+        assert_eq!(leaves, 0);
+        assert!(e.anchor_age().unwrap() >= DEFAULT_ANCHOR_DEPTH);
+        assert!(e.anchor_in_window());
+        assert!(snap_from_entry(String::new(), &e, sink).spend_ready);
+        assert_eq!(e.boundary_blocks.get(&start_blue), Some(&start.as_bytes()));
+    }
+
+    /// Only the start itself in the ring (the first pass ingested nothing yet): it is the anchor
+    /// once it is deep enough, and not before. A seed never makes a young block an anchor.
+    #[test]
+    fn a_seeded_start_is_an_anchor_only_when_deep_enough() {
+        let start = RpcHash::from_bytes([9u8; 32]);
+        let mut e = fresh_entry();
+        assert!(e.seed_anchor(10_000, 0, start));
+        e.chain_len = 20_000;
+        e.sink_blue = 10_000 + DEFAULT_ANCHOR_DEPTH + ANCHOR_SLACK - 1;
+        assert!(e.matured_boundary().is_none());
+        assert!(!snap_from_entry(String::new(), &e, 20_000).spend_ready);
+        e.sink_blue = 10_000 + DEFAULT_ANCHOR_DEPTH + ANCHOR_SLACK;
+        assert_eq!(e.matured_boundary(), Some((10_000, 0)));
+        assert!(snap_from_entry(String::new(), &e, 20_000).spend_ready);
+        // Past the consensus age ceiling the anchor is out of window, and not reported ready
+        // (the ceiling is read from the consensus params at startup; unset in a unit test).
+        if let Some(sink) = max_anchor_age().checked_add(10_001) {
+            e.sink_blue = sink;
+            assert!(!e.anchor_in_window());
+            assert!(!snap_from_entry(String::new(), &e, 20_000).spend_ready);
+        }
+    }
+
+    /// A seed is refused where this wallet's tree cannot root at it, or where it would put the
+    /// ring out of chain order.
+    #[test]
+    fn a_seed_must_be_a_size_the_tree_roots_at_and_older_than_the_ring() {
+        let h = RpcHash::from_bytes([9u8; 32]);
+        let mut e = fresh_entry();
+        assert!(!e.seed_anchor(100, 1, h), "past the wallet's size");
+        assert!(e.boundaries.is_empty() && e.boundary_blocks.is_empty());
+        e.boundaries.push_back((500, 0));
+        assert!(!e.seed_anchor(500, 0, h), "not below the ring");
+        assert!(!e.seed_anchor(600, 0, h), "not below the ring");
+        assert!(e.seed_anchor(499, 0, h));
+        assert_eq!(e.boundaries.front(), Some(&(499, 0)));
+    }
+}
