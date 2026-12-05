@@ -1106,10 +1106,20 @@ static SHARED_LEAF_STORE: std::sync::atomic::AtomicBool = std::sync::atomic::Ato
 /// scan step single-threaded too. Measured 2 Nov: a genesis scan decrypting at 100-136 us per
 /// action on ONE `wallet-runtime` thread at 99.5% while 7 of 12 cores sat idle; the page batch
 /// it splits across cores (`scan_compact_auto_cached`) was asking a one-thread pool.
+///
+/// Sized ONCE, on first use, so it must not be sized from the affinity of whatever thread
+/// first asks: on Android `available_parallelism` is the calling thread's CPU set, which is the
+/// app's cpuset at that moment (top-app: every core; background or a WorkManager start: often
+/// the little cores only, sometimes two). An engine first started in the background kept a pool
+/// that small for the life of the process. A device engine sets the count with
+/// [`set_scan_threads`] (every core the device has); `ZKAS_WALLETD_SCAN_THREADS` overrides.
 fn scan_pool() -> &'static rayon::ThreadPool {
     static POOL: std::sync::OnceLock<rayon::ThreadPool> = std::sync::OnceLock::new();
     POOL.get_or_init(|| {
-        let n = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
+        let set = SCAN_THREADS.load(std::sync::atomic::Ordering::Relaxed);
+        let env = std::env::var("ZKAS_WALLETD_SCAN_THREADS").ok().and_then(|v| v.parse::<usize>().ok()).filter(|n| *n > 0);
+        let n = env.or((set > 0).then_some(set)).unwrap_or_else(|| std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4));
+        log::info!("wallet scan pool: {n} threads");
         rayon::ThreadPoolBuilder::new()
             .num_threads(n)
             .thread_name(|i| format!("wallet-scan-{i}"))
@@ -17952,6 +17962,22 @@ static LIVE_STATE: std::sync::Mutex<Option<std::sync::Weak<AppState>>> = std::sy
 /// Entirely `try_lock`: a wallet mid-scan is skipped rather than waited on. This is called
 /// while the system is deciding whether to kill the process — blocking on a scan lock is
 /// the one thing that must not happen here, and a partial reclaim beats a stall.
+static SCAN_THREADS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Size the scan pool (trial decryption, probe filtering) before the engine starts. Has no effect
+/// once the pool exists.
+pub fn set_scan_threads(n: usize) {
+    SCAN_THREADS.store(n, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Every core this device has, whatever cpuset the calling thread is in right now (see
+/// [`scan_pool`]): the larger of the configured processor count and the current affinity.
+pub fn device_cpus() -> usize {
+    let conf = unsafe { libc::sysconf(libc::_SC_NPROCESSORS_CONF) };
+    let conf = if conf > 0 { conf as usize } else { 0 };
+    conf.max(std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1)).max(1)
+}
+
 pub fn release_memory() -> usize {
     let Some(state) = LIVE_STATE.lock().ok().and_then(|g| g.as_ref().and_then(|w| w.upgrade())) else {
         return 0;
