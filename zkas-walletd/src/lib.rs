@@ -5844,11 +5844,16 @@ impl WalletEntry {
             // published slice roots (`WalletDb::jump_to_frontier`); the rest is read as pages.
             if slice_mode {
                 let files = cache.lock().await.files.clone();
+                let t_get = std::time::Instant::now();
                 if let Some(f) = files
                     && let Some((entry, probe)) = f.probe_after(&self.low).await
                     && let (Some(fs), Some(to)) = (entry.to.frontier_state(), entry.to.hash())
                 {
+                    let get_ms = t_get.elapsed().as_secs_f64() * 1e3;
+                    let t_f = std::time::Instant::now();
                     let clean = tokio::task::block_in_place(|| scan_pool().install(|| self.db.probe_is_clean(&probe)));
+                    let f_ms = t_f.elapsed().as_secs_f64() * 1e3;
+                    log::info!("PHONEPERF probe seg {} actions {} blocks {} get {:.0} ms filter {:.0} ms = {:.1} us/action threads {}", entry.index, probe.actions.len(), probe.blocks, get_ms, f_ms, f_ms * 1e3 / probe.actions.len().max(1) as f64, scan_pool().current_num_threads());
                     let jumped = clean && self.db.jump_to_frontier(&fs, probe.leaves, probe.last_daa).is_ok();
                     if jumped {
                         f.probes_jumped.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
