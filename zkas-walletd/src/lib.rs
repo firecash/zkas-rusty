@@ -988,6 +988,36 @@ fn prefix_from(network: &str) -> Prefix {
     }
 }
 
+/// The network a ZKas address prefix belongs to, in the words the daemon's `--network` uses.
+fn prefix_network_name(p: Prefix) -> &'static str {
+    match p {
+        Prefix::Mainnet => "mainnet",
+        Prefix::Testnet => "testnet",
+        Prefix::Simnet => "simnet",
+        Prefix::Devnet => "devnet",
+        Prefix::KaspaMainnet => "Kaspa mainnet",
+    }
+}
+
+/// Parse a payment RECIPIENT and refuse it unless it is for this daemon's own network.
+///
+/// Every endpoint that pays an address goes through here. An address's prefix names its
+/// network (`zkas:` mainnet, `zkastest:` testnet, ...), but the shielded payload is the same
+/// 43 bytes on every network: without this check a `zkastest:` address handed to a mainnet
+/// wallet decodes fine and the coins are sent — on mainnet — to the payload the payer never
+/// meant to pay on this chain. The error string is the whole message; callers add context.
+pub(crate) fn parse_recipient(expected: Prefix, s: &str) -> Result<Address, String> {
+    let addr = Address::try_from(s).map_err(|e| format!("invalid recipient address: {e}"))?;
+    if addr.prefix != expected {
+        return Err(format!(
+            "recipient address is for {} but this wallet is on {}",
+            prefix_network_name(addr.prefix),
+            prefix_network_name(expected)
+        ));
+    }
+    Ok(addr)
+}
+
 fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
@@ -14071,8 +14101,7 @@ let client = state.request_client().await.ok_or_else(|| err(StatusCode::SERVICE_
     // point only coincides with it on a young, unpruned chain.
     let net: [u8; 32] = state.genesis.as_bytes();
 
-    let to_addr =
-        Address::try_from(req.to.as_str()).map_err(|e| err(StatusCode::BAD_REQUEST, format!("invalid recipient address: {e}")))?;
+    let to_addr = parse_recipient(state.prefix, &req.to).map_err(|m| err(StatusCode::BAD_REQUEST, m))?;
     let recipient = orchard_recipient_bytes(&to_addr)
         .ok_or_else(|| err(StatusCode::BAD_REQUEST, "recipient is not a shielded Orchard address"))?;
     let need = amount.checked_add(fee).ok_or_else(|| err(StatusCode::BAD_REQUEST, "amount + fee overflows"))?;
@@ -14628,8 +14657,7 @@ async fn wallet_send_many(
         if amount == 0 {
             return Err(err(StatusCode::BAD_REQUEST, format!("payee {i}: amount must be positive")));
         }
-        let addr = Address::try_from(p.to.as_str())
-            .map_err(|e| err(StatusCode::BAD_REQUEST, format!("payee {i}: invalid recipient address: {e}")))?;
+        let addr = parse_recipient(state.prefix, &p.to).map_err(|m| err(StatusCode::BAD_REQUEST, format!("payee {i}: {m}")))?;
         let recipient = orchard_recipient_bytes(&addr)
             .ok_or_else(|| err(StatusCode::BAD_REQUEST, format!("payee {i}: not a shielded Orchard address")))?;
         requested = requested.checked_add(amount).ok_or_else(|| err(StatusCode::BAD_REQUEST, "payee amounts overflow"))?;
@@ -15335,9 +15363,11 @@ async fn wallet_prepare(
 
     // Is this wallet paying ITSELF? Decided from the viewing key and the recipient,
     // both cheap to derive, so it is known before anything is reserved.
-    let self_payment = Address::try_from(req.to.as_str())
-        .ok()
-        .and_then(|to| orchard_recipient_bytes(&to))
+    // A recipient for another network is refused here, before the self-payment shortcut
+    // below can act on it (the full parse further down repeats the same check).
+    let self_payment = parse_recipient(state.prefix, &req.to)
+        .map_err(|m| err(StatusCode::BAD_REQUEST, m))
+        .map(|to| orchard_recipient_bytes(&to))?
         .zip(WalletDb::from_fvk(&fvk_bytes))
         .is_some_and(|(recipient, db)| db.my_address_bytes() == recipient);
 
@@ -15464,8 +15494,7 @@ let client = state.request_client().await.ok_or_else(|| err(StatusCode::SERVICE_
     let client = &client;
     let net: [u8; 32] = state.genesis.as_bytes();
 
-    let to_addr =
-        Address::try_from(req.to.as_str()).map_err(|e| err(StatusCode::BAD_REQUEST, format!("invalid recipient address: {e}")))?;
+    let to_addr = parse_recipient(state.prefix, &req.to).map_err(|m| err(StatusCode::BAD_REQUEST, m))?;
     let recipient = orchard_recipient_bytes(&to_addr)
         .ok_or_else(|| err(StatusCode::BAD_REQUEST, "recipient is not a shielded Orchard address"))?;
     let mut need = amount.checked_add(fee).ok_or_else(|| err(StatusCode::BAD_REQUEST, "amount + fee overflows"))?;
@@ -20842,8 +20871,8 @@ fn require_multiparty(state: &AppState) -> Result<(), (StatusCode, Json<serde_js
 }
 
 /// Parse a `zkas:` address into the raw 43-byte Orchard recipient the builder wants.
-fn recipient_bytes(s: &str) -> Result<[u8; 43], (StatusCode, Json<serde_json::Value>)> {
-    let addr = Address::try_from(s).map_err(|e| err(StatusCode::BAD_REQUEST, format!("invalid address: {e}")))?;
+fn recipient_bytes(prefix: Prefix, s: &str) -> Result<[u8; 43], (StatusCode, Json<serde_json::Value>)> {
+    let addr = parse_recipient(prefix, s).map_err(|m| err(StatusCode::BAD_REQUEST, m))?;
     if addr.version != Version::ShieldedOrchard {
         return Err(err(StatusCode::BAD_REQUEST, "recipient is not a shielded (version 9) address"));
     }
@@ -21061,7 +21090,7 @@ async fn bundle_prepare(
     for o in &req.outputs {
         outputs.push(MultiOutput {
             ovk: None,
-            recipient: recipient_bytes(&o.to)?,
+            recipient: recipient_bytes(state.prefix, &o.to)?,
             value: o.amount_sompi,
             memo: memo_bytes(o.memo.as_deref())?,
         });
@@ -22946,5 +22975,79 @@ mod wallet_delete_tests {
         assert_eq!(delete_allowed(&seed, &fvk, tok, true, false), Ok(()));
         assert_eq!(delete_allowed(&seed, &fvk, "default", true, true), Ok(()), "the desktop's own wallet");
         assert_eq!(delete_allowed(&seed, &fvk, "default", true, false), Err(DeleteRefusal::WeakToken));
+    }
+}
+
+#[cfg(test)]
+mod recipient_network_tests {
+    use super::*;
+
+    fn addr(prefix: Prefix) -> String {
+        String::from(&Address::new(prefix, Version::ShieldedOrchard, &[7u8; 43]))
+    }
+
+    #[test]
+    fn a_recipient_on_the_daemons_network_is_accepted() {
+        for p in [Prefix::Mainnet, Prefix::Testnet, Prefix::Devnet, Prefix::Simnet] {
+            let a = parse_recipient(p, &addr(p)).expect("same-network recipient");
+            assert_eq!(a.prefix, p);
+            assert_eq!(orchard_recipient_bytes(&a), Some([7u8; 43]));
+        }
+    }
+
+    #[test]
+    fn a_testnet_recipient_is_refused_by_a_mainnet_wallet() {
+        let e = parse_recipient(Prefix::Mainnet, &addr(Prefix::Testnet)).unwrap_err();
+        assert_eq!(e, "recipient address is for testnet but this wallet is on mainnet");
+    }
+
+    #[test]
+    fn every_cross_network_pair_is_refused() {
+        let all = [Prefix::Mainnet, Prefix::Testnet, Prefix::Devnet, Prefix::Simnet, Prefix::KaspaMainnet];
+        for daemon in [Prefix::Mainnet, Prefix::Testnet, Prefix::Devnet, Prefix::Simnet] {
+            for to in all {
+                if to == daemon {
+                    continue;
+                }
+                let e = parse_recipient(daemon, &addr(to)).unwrap_err();
+                assert!(
+                    e.starts_with("recipient address is for ") && e.ends_with(&format!("this wallet is on {}", prefix_network_name(daemon))),
+                    "{daemon:?} <- {to:?}: {e}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_malformed_recipient_is_still_an_invalid_address() {
+        let e = parse_recipient(Prefix::Mainnet, "zkas:not-an-address").unwrap_err();
+        assert!(e.starts_with("invalid recipient address"), "{e}");
+    }
+
+    /// The multi-party bundle output path (`/api/bundle/prepare`) answers 400 for a recipient
+    /// on another network and still resolves one on its own.
+    #[test]
+    fn bundle_outputs_refuse_a_cross_network_recipient() {
+        let (code, Json(body)) = recipient_bytes(Prefix::Mainnet, &addr(Prefix::Testnet)).unwrap_err();
+        assert_eq!(code, StatusCode::BAD_REQUEST);
+        assert_eq!(body["error"], "recipient address is for testnet but this wallet is on mainnet");
+        assert_eq!(recipient_bytes(Prefix::Mainnet, &addr(Prefix::Mainnet)).unwrap(), [7u8; 43]);
+    }
+
+    /// Every endpoint that pays an address must parse it through `parse_recipient`. The only
+    /// raw parses left are the helper itself and `/api/verify` (which checks a signature, pays
+    /// nobody, and must accept any network's address).
+    #[test]
+    fn no_endpoint_parses_a_recipient_around_the_network_check() {
+        let needle = concat!("Address::try", "_from(");
+        assert_eq!(include_str!("lib.rs").matches(needle).count(), 2, "lib.rs: a new raw address parse bypasses parse_recipient");
+        for (name, src) in [
+            ("uniform.rs", include_str!("uniform.rs")),
+            ("vote.rs", include_str!("vote.rs")),
+            ("engine_host.rs", include_str!("engine_host.rs")),
+            ("selfhost.rs", include_str!("selfhost.rs")),
+        ] {
+            assert_eq!(src.matches(needle).count(), 0, "{name}: a raw address parse bypasses parse_recipient");
+        }
     }
 }

@@ -762,7 +762,7 @@ pub(crate) async fn send_core(
     if amount == 0 {
         return Err(err(StatusCode::BAD_REQUEST, "amount must be positive"));
     }
-    let to_addr = Address::try_from(to.as_str()).map_err(|e| err(StatusCode::BAD_REQUEST, format!("invalid recipient address: {e}")))?;
+    let to_addr = crate::parse_recipient(state.prefix, &to).map_err(|m| err(StatusCode::BAD_REQUEST, m))?;
     let recipient = orchard_recipient_bytes(&to_addr).ok_or_else(|| err(StatusCode::BAD_REQUEST, "recipient is not a shielded Orchard address"))?;
     let (token, w, seed, recoverable) = custodial_front(&state, &headers).await?;
     let gate = state.send_gate(&token).await;
@@ -916,7 +916,7 @@ pub(crate) async fn send_many_core(
         if amount == 0 {
             return Err(err(StatusCode::BAD_REQUEST, format!("payee {i}: amount must be positive")));
         }
-        let addr = Address::try_from(p.to.as_str()).map_err(|e| err(StatusCode::BAD_REQUEST, format!("payee {i}: invalid address: {e}")))?;
+        let addr = crate::parse_recipient(state.prefix, &p.to).map_err(|m| err(StatusCode::BAD_REQUEST, format!("payee {i}: {m}")))?;
         let r = orchard_recipient_bytes(&addr).ok_or_else(|| err(StatusCode::BAD_REQUEST, format!("payee {i}: not a shielded Orchard address")))?;
         resolved.push((r, amount, memo_bytes(p.memo.as_deref())?));
     }
