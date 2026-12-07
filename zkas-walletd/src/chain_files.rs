@@ -41,6 +41,9 @@ use std::io::{Read, Write};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+/// Segments read in full because a light window concerned a wallet, after which an engine stops
+/// reading light files for the session (see `ChainFiles::upgrade_full`).
+pub const LIGHT_OFF_AFTER_UPGRADES: u64 = 4;
 /// Width of a segment in DAA units: 12 hours at 1 block per second.
 pub const SEGMENT_DAA: u64 = 43_200;
 const _: () = assert!(SEGMENT_DAA == kaspa_shielded_core::details::SEGMENT_DAA, "detail chunks are cut by the segment width");
@@ -2325,6 +2328,12 @@ impl ChainFiles {
             if tail { "tail piece" } else { "segment" },
             self.bytes_downloaded.load(Ordering::Relaxed) / 1_048_576
         );
+        // A wallet paid or spending in segment after segment downloads each one twice (light, then
+        // full): from the `LIGHT_OFF_AFTER_UPGRADES`-th on, segments are loaded in full straight away.
+        if !tail && n >= LIGHT_OFF_AFTER_UPGRADES && self.light_enabled() {
+            self.set_light(false);
+            log::info!("chain files: {n} segments concerned this engine's wallet; the next ones are read in full directly (no light file first)");
+        }
         Ok(())
     }
 
