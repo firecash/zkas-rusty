@@ -2700,6 +2700,141 @@ fn sync_concurrency(resources: &ResourceLimits) -> usize {
 const FILES_CHECK_EVERY: std::time::Duration = std::time::Duration::from_secs(30);
 const SYNC_RPC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
+/// How long a page fetch itself may run, as opposed to how long the sync loop WAITS for it
+/// ([`SYNC_RPC_TIMEOUT`]). The two used to be the same 30 s, and dropping a fetch does not stop
+/// it at the node: the node answers `GetShieldedBlocks` one request at a time per connection and
+/// sends every answer it was asked for. On a slow phone link (7 Dec: pages of 600-700 KB near the
+/// tip, 5-25 s each) a page slower than 30 s was dropped by the loop AND by the read-ahead, asked
+/// for again at the back of the node's queue, behind answers nobody wanted any more, and timed out
+/// again: no page completed and the wallet stood ~8,400 blocks behind the tip until the app was
+/// closed. Now the fetch runs on in its own task after the loop stops waiting, and the next pass
+/// takes the page from the cache.
+const PAGE_FETCH_CEILING: std::time::Duration = std::time::Duration::from_secs(150);
+
+/// Node page pacing for a slow link: the page size and read-ahead depth used for pages the node
+/// serves, sized to what this daemon measures. See [`note_node_page`].
+static NODE_PAGE_LIMIT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(SHIELDED_PAGE);
+/// EWMA of what one node page at `NODE_PAGE_LIMIT` costs, in ms (0 = not measured yet).
+static NODE_PAGE_COST_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// When the last node page finished arriving.
+static NODE_PAGE_LAST_DONE: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+/// Smallest node page the pacing goes down to.
+const NODE_PAGE_MIN: u64 = 125;
+/// A page costing more than this halves the page; under `NODE_PAGE_FAST` it doubles back.
+const NODE_PAGE_SLOW: std::time::Duration = std::time::Duration::from_secs(10);
+const NODE_PAGE_FAST: std::time::Duration = std::time::Duration::from_millis(2500);
+/// How much node work the read-ahead may queue on the connection, in time: well inside
+/// `PAGE_FETCH_CEILING`, so a page read ahead arrives before its own fetch gives up.
+const READ_AHEAD_QUEUE: std::time::Duration = std::time::Duration::from_secs(40);
+
+/// The page size to ask the node for now (chain-file pages keep `SHIELDED_PAGE`).
+fn node_page_limit() -> u64 {
+    NODE_PAGE_LIMIT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The size to ask for at `low` when the pace wants `want` blocks: a bigger page from the same
+/// cursor that is already cached or on its way serves the ask (its first `want` blocks are the
+/// same blocks), so the pace shrinking never throws away a page the link is still carrying.
+async fn page_size_at(cache: &Mutex<PageCache>, low: RpcHash, want: u64) -> u64 {
+    if want >= SHIELDED_PAGE {
+        return want;
+    }
+    let c = cache.lock().await;
+    let mut size = SHIELDED_PAGE;
+    while size > want {
+        let key = (low, size);
+        let cached = c.map.get(&key).is_some_and(|(at, ttl, _)| at.elapsed() < *ttl);
+        let coming = c.in_flight.get(&key).is_some_and(|g| Arc::strong_count(g) > 1);
+        if cached || coming {
+            return size;
+        }
+        size /= 2;
+    }
+    want
+}
+
+/// Read-ahead depth for node pages: `configured`, cut so the pages queued ahead cost at most
+/// `READ_AHEAD_QUEUE` at the measured pace (at least one).
+fn node_read_ahead(configured: usize) -> usize {
+    match NODE_PAGE_COST_MS.load(std::sync::atomic::Ordering::Relaxed) {
+        // Not measured yet: two pages, not eight. Eight full pages asked for at once before the
+        // first answer was ~5 MB queued on a link that turned out to carry 20 KB/s.
+        0 => configured.min(2),
+        ms => ((READ_AHEAD_QUEUE.as_millis() as u64 / ms.max(1)) as usize).clamp(1, configured.max(1)),
+    }
+}
+
+/// Record one page the node served: `limit` asked, `blocks` returned, `rpc` from request to the
+/// whole answer. The node answers one page per connection at a time, so a page queued behind
+/// read-ahead waited for those first; its own cost is at most the time since the previous page
+/// finished. Only full pages at the current size move the pace: over `NODE_PAGE_SLOW` the page
+/// halves (down to `NODE_PAGE_MIN`), under `NODE_PAGE_FAST` it doubles (up to `SHIELDED_PAGE`).
+fn note_node_page(limit: u64, blocks: usize, rpc: std::time::Duration) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let now = std::time::Instant::now();
+    let since_last = {
+        let mut last = NODE_PAGE_LAST_DONE.lock().unwrap_or_else(|e| e.into_inner());
+        let d = last.map(|t| now.duration_since(t));
+        *last = Some(now);
+        d
+    };
+    let cur = NODE_PAGE_LIMIT.load(Relaxed);
+    if limit != cur || (blocks as u64) < limit {
+        return;
+    }
+    let cost = since_last.map_or(rpc, |d| d.min(rpc)).as_millis() as u64;
+    let prev = NODE_PAGE_COST_MS.load(Relaxed);
+    let ewma = if prev == 0 { cost } else { (prev * 7 + cost * 3) / 10 };
+    NODE_PAGE_COST_MS.store(ewma.max(1), Relaxed);
+    if ewma > NODE_PAGE_SLOW.as_millis() as u64 && cur > NODE_PAGE_MIN {
+        let next = (cur / 2).max(NODE_PAGE_MIN);
+        NODE_PAGE_LIMIT.store(next, Relaxed);
+        NODE_PAGE_COST_MS.store((ewma * next / cur).max(1), Relaxed);
+        log::info!("node pages: {cur} blocks took ~{:.1} s each on this link; asking for {next} at a time", ewma as f64 / 1e3);
+    } else if ewma < NODE_PAGE_FAST.as_millis() as u64 && cur < SHIELDED_PAGE {
+        let next = (cur * 2).min(SHIELDED_PAGE);
+        NODE_PAGE_LIMIT.store(next, Relaxed);
+        NODE_PAGE_COST_MS.store((ewma * next / cur).max(1), Relaxed);
+        log::info!("node pages: {cur} blocks took ~{:.1} s each; asking for {next} at a time again", ewma as f64 / 1e3);
+    }
+}
+
+#[cfg(test)]
+mod node_page_pace_tests {
+    use super::*;
+
+    #[test]
+    fn a_slow_link_shrinks_the_page_and_the_read_ahead_and_a_fast_one_grows_them_back() {
+        use std::sync::atomic::Ordering::Relaxed;
+        NODE_PAGE_LIMIT.store(SHIELDED_PAGE, Relaxed);
+        NODE_PAGE_COST_MS.store(0, Relaxed);
+        *NODE_PAGE_LAST_DONE.lock().unwrap() = None;
+        assert_eq!(node_read_ahead(8), 2, "unmeasured: two pages");
+        // 25 s pages (a ~700 KB page at ~28 KB/s).
+        note_node_page(SHIELDED_PAGE, SHIELDED_PAGE as usize, std::time::Duration::from_secs(25));
+        assert_eq!(node_page_limit(), 500);
+        assert!(node_read_ahead(8) <= 4, "{}", node_read_ahead(8));
+        // A short page (the tip) or a page at another size moves nothing.
+        note_node_page(500, 10, std::time::Duration::from_secs(60));
+        note_node_page(SHIELDED_PAGE, SHIELDED_PAGE as usize, std::time::Duration::from_secs(60));
+        assert_eq!(node_page_limit(), 500);
+        for _ in 0..20 {
+            *NODE_PAGE_LAST_DONE.lock().unwrap() = None;
+            note_node_page(node_page_limit(), node_page_limit() as usize, std::time::Duration::from_millis(200));
+        }
+        assert_eq!(node_page_limit(), SHIELDED_PAGE, "fast again: back to full pages");
+        assert_eq!(node_read_ahead(8), 8);
+        for _ in 0..20 {
+            *NODE_PAGE_LAST_DONE.lock().unwrap() = None;
+            note_node_page(node_page_limit(), node_page_limit() as usize, std::time::Duration::from_secs(40));
+        }
+        assert_eq!(node_page_limit(), NODE_PAGE_MIN, "never below the floor");
+        assert_eq!(node_read_ahead(8), 1, "at least one page ahead");
+        NODE_PAGE_LIMIT.store(SHIELDED_PAGE, Relaxed);
+        NODE_PAGE_COST_MS.store(0, Relaxed);
+    }
+}
+
 /// A node call with a deadline ([`SYNC_RPC_TIMEOUT`]).
 ///
 /// The gRPC client fails a pending request only at its own request timeout (500 s here): when the
@@ -4641,9 +4776,10 @@ mod page_at_tip_tests {
 /// dedups against the sync loop's own fetch and its one-page prefetch. This keeps the node busy
 /// back to back while the loop ingests, at the cost of one fetch in flight at a time; it never
 /// spends node time on anything but pages the loop will read.
-async fn chain_ahead(state: std::sync::Arc<AppState>, client: GrpcClient, mut anchor: RpcHash, mut remaining: usize) {
+async fn chain_ahead(state: std::sync::Arc<AppState>, client: GrpcClient, mut anchor: RpcHash, mut remaining: usize, limit: u64) {
     while remaining > 0 {
-        let fetched = tokio::time::timeout(SYNC_RPC_TIMEOUT, fetch_shielded_page(&client, &state.page_cache, anchor, SHIELDED_PAGE)).await;
+        let size = page_size_at(&state.page_cache, anchor, limit).await;
+        let fetched = tokio::time::timeout(PAGE_FETCH_CEILING, fetch_shielded_page(&client, &state.page_cache, anchor, size)).await;
         match fetched {
             Ok(Ok(page)) if !page.reorged && !page.blocks.is_empty() && !page_at_tip(&page) => {
                 anchor = page.blocks.last().map(|b| b.hash).unwrap_or(anchor);
@@ -4674,19 +4810,39 @@ async fn chain_ahead(state: std::sync::Arc<AppState>, client: GrpcClient, mut an
 /// Fire-and-forget and cache-only: it never advances a cursor or touches the tree, so
 /// a failed or reorged scout can only waste a fetch, never a note. `depth` includes
 /// the page at `start` itself.
-async fn deep_prefetch(state: std::sync::Arc<AppState>, client: GrpcClient, start: RpcHash, depth: usize) {
+async fn deep_prefetch(state: std::sync::Arc<AppState>, client: GrpcClient, start: RpcHash, depth: usize, limit: u64) {
+    // One read-ahead at a time. A new one was spawned on every chunk of every pass, and while the
+    // node was slow they piled up, each queueing its own pages on the one connection.
+    static RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    struct Running;
+    impl Drop for Running {
+        fn drop(&mut self) {
+            RUNNING.store(false, std::sync::atomic::Ordering::Release);
+        }
+    }
+    if RUNNING.swap(true, std::sync::atomic::Ordering::AcqRel) {
+        return;
+    }
+    let _running = Running;
     let page = SHIELDED_PAGE as usize;
     let warm = |cur: RpcHash| {
         let st = state.clone();
         let cl = client.clone();
         tokio::spawn(async move {
             let _ = tokio::time::timeout(
-                SYNC_RPC_TIMEOUT,
-                fetch_shielded_page(&cl, &st.page_cache, cur, SHIELDED_PAGE),
+                PAGE_FETCH_CEILING,
+                fetch_shielded_page(&cl, &st.page_cache, cur, limit),
             )
             .await;
         });
     };
+    // Paced-down pages (a slow link): read ahead along the chain of pages, never scouting. A
+    // scout's answer is a third of a page in bytes, and the boundaries it finds are full pages.
+    let pace = NODE_PAGE_COST_MS.load(std::sync::atomic::Ordering::Relaxed);
+    if limit != SHIELDED_PAGE || pace == 0 || pace > NODE_PAGE_FAST.as_millis() as u64 {
+        chain_ahead(state.clone(), client.clone(), start, depth, limit).await;
+        return;
+    }
     // Page 1: the very next page the loop will ask for (deduped against the loop's
     // own fetch and the per-page prefetch by the in-flight gate).
     warm(start);
@@ -4713,7 +4869,7 @@ async fn deep_prefetch(state: std::sync::Arc<AppState>, client: GrpcClient, star
             // Scouting costs more than it saves on this node: read ahead along the chain of
             // pages instead. `anchor`'s page is already warming (or known); the chain starts
             // there and covers the rest of the depth.
-            chain_ahead(state.clone(), client.clone(), anchor, depth - warmed + 1).await;
+            chain_ahead(state.clone(), client.clone(), anchor, depth - warmed + 1, SHIELDED_PAGE).await;
             return;
         }
         let t_scout = std::time::Instant::now();
@@ -4894,6 +5050,9 @@ async fn fetch_shielded_page_traced(
     // moves this task off the async worker pool so the rayon fan-out doesn't stall other
     // tokio tasks; the decode is done once here and shared by every wallet via the cache.
     let rpc_ns = t_rpc.elapsed().as_nanos() as u64;
+    if !served_by_files {
+        note_node_page(limit, raw.blocks.len(), std::time::Duration::from_nanos(rpc_ns));
+    }
     let t_decode = std::time::Instant::now();
     let decoded_blocks = tokio::task::block_in_place(|| {
         pool.install(|| {
@@ -5848,9 +6007,16 @@ impl WalletEntry {
                 Some(f) => f.probe_after(&self.low).await.is_some(),
                 None => false,
             };
+        // Pages the published files cover keep the full size; pages the node serves are paced to the
+        // link (`note_node_page`), and the read-ahead asks for the same size so the loop finds them.
+        let files_cover_low = match cache.lock().await.files.clone() {
+            Some(f) => f.covers(&self.low),
+            None => false,
+        };
+        let full_limit = if files_cover_low { SHIELDED_PAGE } else { node_page_limit() };
         if state.resources.prefetch_depth > 1 && self.preview_roll.is_empty() && !probe_next {
-            let depth = state.resources.prefetch_depth;
-            tokio::spawn(deep_prefetch(state.clone(), client.clone(), self.low, depth));
+            let depth = if files_cover_low { state.resources.prefetch_depth } else { node_read_ahead(state.resources.prefetch_depth) };
+            tokio::spawn(deep_prefetch(state.clone(), client.clone(), self.low, depth, full_limit));
         }
         let mut need_full_page = self.need_full_page;
         // The shared chain tree takes ONE page per call: every borrowing wallet's spend
@@ -5913,11 +6079,20 @@ impl WalletEntry {
             // Page size adapts to the wallet's state: caught-up with a healthy
             // preview roll → only the newest few blocks (the roll already covers
             // the unsettled window, hash-verified); anything else → a full page.
-            let page_limit = if !need_full_page && !self.preview_roll.is_empty() { CAUGHT_UP_PAGE } else { SHIELDED_PAGE };
+            let catch_up_page = need_full_page || self.preview_roll.is_empty();
+            let full_limit = if !catch_up_page {
+                SHIELDED_PAGE
+            } else if cache.lock().await.files.as_ref().is_some_and(|f| f.covers(&self.low)) {
+                SHIELDED_PAGE
+            } else {
+                node_page_limit()
+            };
+            let full_limit = page_size_at(cache, self.low, full_limit).await;
+            let page_limit = if !catch_up_page { CAUGHT_UP_PAGE } else { full_limit };
             // A cursor inside a light segment at a block whose hash the file does not keep: the node
             // pages exactly to the next kept hash, where the file takes over again.
             let page_limit = match cache.lock().await.files.as_ref().and_then(|f| f.align_limit(&self.low, self.scanned as u64)) {
-                Some(n) if page_limit == SHIELDED_PAGE => n.min(SHIELDED_PAGE),
+                Some(n) if catch_up_page => n.min(page_limit),
                 _ => page_limit,
             };
             // Time the FETCH separately from the ingest below.
@@ -5932,21 +6107,37 @@ impl WalletEntry {
             // A page is ~536 ms at the observed 1,865 blocks/s, of which ~10 ms is
             // decryption. This says where the other ~526 ms goes.
             let t_fetch = std::time::Instant::now();
-            let fetched = tokio::time::timeout(SYNC_RPC_TIMEOUT, fetch_shielded_page_traced(client, cache, self.low, page_limit)).await;
+            // The fetch runs in its own task (see `PAGE_FETCH_CEILING`): the loop waits for it at
+            // most `SYNC_RPC_TIMEOUT`, and a page still arriving then keeps arriving; the next pass
+            // takes it from the cache (or rides the same fetch) instead of asking the node again.
+            let fetch_task = {
+                let (cl, st, low) = (client.clone(), state.clone(), self.low);
+                tokio::spawn(async move {
+                    tokio::time::timeout(PAGE_FETCH_CEILING, fetch_shielded_page_traced(&cl, &st.page_cache, low, page_limit)).await
+                })
+            };
+            let fetched = match tokio::time::timeout(SYNC_RPC_TIMEOUT, fetch_task).await {
+                Ok(Ok(Ok(r))) => Some(r),
+                Ok(Ok(Err(_ceiling))) => None,
+                Ok(Err(join)) => Some(Err(kaspa_rpc_core::RpcError::General(format!("page fetch task failed: {join}")))),
+                Err(_waited) => None,
+            };
             let wait_ns = t_fetch.elapsed().as_nanos();
             self.page_fetch_ns += wait_ns;
             self.page_count += 1;
             let resp = match fetched {
-                Ok(Ok((r, fetched_here))) => {
+                Some(Ok((r, fetched_here))) => {
                     self.stats.page(wait_ns as u64, fetched_here.then_some((r.rpc_ns, r.decode_ns)), r.blocks.len() as u64);
                     r
                 }
-                Err(_elapsed) => {
-                    log::warn!("wallet sync page timed out after {SYNC_RPC_TIMEOUT:?} (checkpoint kept); will retry next pass");
+                None => {
+                    log::warn!(
+                        "wallet sync page ({page_limit} blocks) not here after {SYNC_RPC_TIMEOUT:?}; it keeps arriving and the next pass takes it (checkpoint kept)"
+                    );
                     self.error = Some("node is slow to answer; retrying".into());
                     return;
                 }
-                Ok(Err(e)) => {
+                Some(Err(e)) => {
                     // Distinguish "cursor unusable" (pruned / stale-branch / relaunched —
                     // needs a rescan) from a transient node failure.
                     //
@@ -6135,14 +6326,14 @@ impl WalletEntry {
             // page: that was tried and measured slower end to end (892 vs 2,219
             // blocks/s) because the page is also the unit of work held under the
             // wallet lock - overlap attacks the fetch without touching that trade.
-            if page_limit == SHIELDED_PAGE && resp.blocks.len() as u64 == page_limit {
+            if catch_up_page && page_limit == full_limit && resp.blocks.len() as u64 == page_limit {
                 if let Some(next_cursor) = resp.blocks.last().map(|b| b.hash) {
                     let st = state.clone();
                     let cl = client.clone();
                     tokio::spawn(async move {
                         let _ = tokio::time::timeout(
-                            SYNC_RPC_TIMEOUT,
-                            fetch_shielded_page(&cl, &st.page_cache, next_cursor, SHIELDED_PAGE),
+                            PAGE_FETCH_CEILING,
+                            fetch_shielded_page(&cl, &st.page_cache, next_cursor, page_limit),
                         )
                         .await;
                     });
@@ -8828,7 +9019,13 @@ impl AppState {
             }
             w
         } else {
-            self.birthday_start(cp.block_hash, birthday, WALK_PAGES_HEADERS).await
+            // The node's DAA locator first: one call instead of a metadata walk from the finality
+            // checkpoint (~8 pages of 2,000 blocks, ~45 s of a new wallet's "Opening" on a 20 KB/s
+            // phone link, measured 7 Dec). A node without it, or no answer, walks as before.
+            match self.frontier_below_daa(birthday).await {
+                BirthdayPlacement::Placed(s) => Some(s),
+                _ => self.birthday_start(cp.block_hash, birthday, WALK_PAGES_HEADERS).await,
+            }
         };
         if older_than_checkpoint && walked.is_none() {
             log::info!(
@@ -18505,7 +18702,20 @@ pub async fn serve(cfg: Config, mut shutdown: tokio::sync::oneshot::Receiver<()>
                             // A channel can stay "open" onto a node that has gone away, so
                             // reconnecting has to be driven by failures rather than by the
                             // transport noticing. Three strikes keeps a blip from cycling it.
-                            if failures >= 3 {
+                            //
+                            // Unless the sync connection is still bringing pages: then the node is
+                            // alive and the link is full (a phone pulling pages and chain files
+                            // over a slow mobile link, where a 10 s probe answer queues behind
+                            // them). Reconnecting there throws away every page in flight, and the
+                            // new channel asks for them again from scratch on the same full link.
+                            // A channel that is really dead brings no pages either, so it is still
+                            // replaced, at most ~20 s later.
+                            let pages_flowing = NODE_PAGE_LAST_DONE
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(20));
+                            let strikes = if pages_flowing { 10 } else { 3 };
+                            if failures >= strikes {
                                 log::warn!("node connection failed {failures} health probes ({e}); reconnecting");
                                 // The clients run with auto-reconnect, so each owns a monitor
                                 // task that keeps redialling until it is told to stop. Dropping
