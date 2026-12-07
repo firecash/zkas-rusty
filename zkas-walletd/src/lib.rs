@@ -5887,6 +5887,21 @@ async fn refresh_shared_lookahead(client: &GrpcClient, state: &Arc<AppState>, fr
     }
 }
 
+/// Sync errors that only say the next page did not arrive: nothing was ingested from it, and the
+/// wallet's state is as consistent as after its last page (see `WalletEntry::checkpoint_allowed`).
+fn transient_sync_error(msg: &str) -> bool {
+    const TRANSIENT: &[&str] = &[
+        "node is slow to answer",
+        "get_shielded_blocks failed",
+        "node is behind the wallet cursor",
+        "the node did not serve a block window this wallet needs",
+        "the published chain data for a block window this wallet needs could not be read",
+        "a light page did not end at a kept block",
+        "a light window changed the page's action count",
+    ];
+    TRANSIENT.iter().any(|t| msg.starts_with(t))
+}
+
 /// Consecutive light windows whose full chain file could not be read (see `resolve_light_page`).
 static FULL_WINDOW_FAILURES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 /// After this many, the files rest and the node serves whole pages for `UNCONFIRMED_PAUSE`.
@@ -7337,6 +7352,12 @@ impl WalletEntry {
                 self.caught_up = true;
                 break;
             }
+            // The app asked for this wallet's checkpoint (it is going to the background, where it
+            // may be killed): end the pass after this page so the save happens now, not after a
+            // whole burst of slow pages it would never live to see.
+            if state.checkpoint_wanted.lock().unwrap_or_else(|p| p.into_inner()).contains(token) {
+                break;
+            }
             // Out of pass budget: stop cleanly and let the lap move on. The cursor has
             // already advanced, so the next pass resumes from here with nothing repeated.
             if pass_started.elapsed() >= PASS_BUDGET {
@@ -8499,6 +8520,9 @@ struct AppState {
     /// of it holds (see [`shared_lookahead`]).
     lookahead: std::sync::Mutex<Option<SharedLook>>,
     lookahead_refresh: tokio::sync::Mutex<()>,
+    /// Wallets whose checkpoint a request asked for while their pass held the lock: the pass
+    /// stops after its current page and writes it (see `checkpoint`).
+    checkpoint_wanted: std::sync::Mutex<HashSet<String>>,
     /// Last time each wallet token was touched by a request. The sync loop only keeps
     /// a wallet synced while it is being actively viewed; idle wallets (the bulk of a
     /// public daemon's tokens are one-time visitors) stop consuming CPU. Without this,
@@ -8658,6 +8682,18 @@ fn submit_clock(e: &WalletEntry) -> u64 {
 }
 
 impl WalletEntry {
+        /// May this wallet's state be written as its checkpoint now? Not while poisoned, and not while
+    /// an error says its state must not be kept (a disagreement with the node or the files, a
+    /// rebuild, a reload from the last checkpoint). An error that only says the NEXT page did not
+    /// come (a slow or failed fetch, a node behind the cursor, a light window not readable yet)
+    /// leaves everything ingested so far consistent: it is saved like any other progress. On a
+    /// slow phone link one of those was set nearly all the time, so neither the periodic save
+    /// nor the app's request (`saved: 0`) wrote anything through a whole catch-up, and a
+    /// force-stop threw it all away ("progress went back", rc34).
+    fn checkpoint_allowed(&self) -> bool {
+        !self.db.poisoned() && !self.reload_from_checkpoint && !self.audit_retire && self.error.as_deref().is_none_or(transient_sync_error)
+    }
+
     /// Forget everything previewed (margin, mempool, lookahead, decrypt-ahead): what replaced the
     /// wallet's state (a scan receipt) is counted from scratch by the next pass.
     fn clear_previews(&mut self) {
@@ -10144,7 +10180,7 @@ impl AppState {
             drop(map);
             for (t, w) in resident {
                 let mut e = w.lock().await;
-                let dirty = e.error.is_none() && (e.saved_scanned != e.scanned || e.force_checkpoint);
+                let dirty = e.checkpoint_allowed() && (e.saved_scanned != e.scanned || e.force_checkpoint);
                 if request_flush_due(dirty, e.last_checkpoint_at.elapsed())
                     && save_checkpoint(
                         &self.wallet_dir,
@@ -11780,6 +11816,7 @@ async fn sync_one_wallet(state: Arc<AppState>, token: String, w: Wallet, chain_l
             }
         } else if e.caught_up
             || e.error.is_some()
+            || state.checkpoint_wanted.lock().unwrap_or_else(|p| p.into_inner()).contains(&token)
             || behind_by < PASS_BURST_MIN_BEHIND
             || pass_started.elapsed() >= CATCHUP_BURST_BUDGET
         {
@@ -12145,7 +12182,8 @@ async fn sync_one_wallet(state: Arc<AppState>, token: String, w: Wallet, chain_l
     // `force_checkpoint` is set the instant the witnesses first warm, so the expensive
     // witness state (v5) is persisted immediately — a restart seconds later must not throw
     // it away and re-do the ~30–90 s warm.
-    let force = e.force_checkpoint;
+    let requested = state.checkpoint_wanted.lock().unwrap_or_else(|p| p.into_inner()).remove(&token);
+    let force = e.force_checkpoint || (requested && e.saved_scanned != e.scanned);
     // Configurable: see `checkpoint_interval_secs`. The constant remains the default and the
     // phone/desktop story; a hosted daemon on a disk-bound box raises it.
     let checkpoint_interval = if state.resources.checkpoint_interval_secs == 0 {
@@ -12186,8 +12224,7 @@ async fn sync_one_wallet(state: Arc<AppState>, token: String, w: Wallet, chain_l
     // wallet for the duration. The flag is consumed here so a force that arrives while
     // the write is in flight is not lost; a failed write hands it back.
     // A poisoned database is never persisted (see `save_checkpoint`).
-    let pending_checkpoint = if e.error.is_none()
-        && !e.db.poisoned()
+    let pending_checkpoint = if e.checkpoint_allowed()
         && (due_by_blocks || (just_caught_up && advanced > 0) || force || overdue)
     {
         e.force_checkpoint = false;
@@ -12619,7 +12656,7 @@ async fn evict_wallet(state: &Arc<AppState>, token: &str, why: &str) -> bool {
     let parts = {
         let mut e = w.lock().await;
         let gained = e.scanned.saturating_sub(e.saved_scanned);
-        if e.error.is_none() && !e.db.poisoned() && (e.force_checkpoint || gained >= CHECKPOINT_MIN_GAIN) {
+        if e.checkpoint_allowed() && (e.force_checkpoint || gained >= CHECKPOINT_MIN_GAIN) {
             let parts = checkpoint_bytes(
                 shared_leaf_upto(&state.wallet_dir, token, &e.db),
                 &e.genesis,
@@ -19265,6 +19302,7 @@ pub async fn serve(cfg: Config, mut shutdown: tokio::sync::oneshot::Receiver<()>
         genesis,
         lookahead: std::sync::Mutex::new(None),
         lookahead_refresh: tokio::sync::Mutex::new(()),
+        checkpoint_wanted: std::sync::Mutex::new(HashSet::new()),
         page_cache: Mutex::new({
             let mut pc = PageCache::new(&resources);
             if let Some(base) = resources.chain_files.as_deref() {
@@ -19823,7 +19861,7 @@ async fn flush_checkpoints(state: &Arc<AppState>, only: Option<&str>, throttle: 
             set.spawn(async move {
                 let _permit = sem.acquire_owned().await.ok()?;
                 let mut e = w.lock().await;
-                if e.error.is_some() || e.saved_scanned == e.scanned {
+                if !e.checkpoint_allowed() || e.saved_scanned == e.scanned {
                     return None;
                 }
                 let advanced = e.scanned.saturating_sub(e.saved_scanned);
@@ -19852,7 +19890,7 @@ async fn flush_checkpoints(state: &Arc<AppState>, only: Option<&str>, throttle: 
     }
     for (token, w) in resident {
         let mut e = w.lock().await;
-        if e.error.is_some() || e.saved_scanned == e.scanned {
+        if !e.checkpoint_allowed() || e.saved_scanned == e.scanned {
             continue;
         }
         if throttle && !request_flush_due(true, e.last_checkpoint_at.elapsed()) {
@@ -19899,7 +19937,34 @@ async fn checkpoint(
     // caller with a junk token rewrote every syncing wallet's checkpoint, each under that
     // wallet's lock, as often as it liked. The caller's own wallet is the only one in scope.
     let token = token_from(&headers, state.allow_default_token)?;
-    let (saved, total, blocks) = flush_checkpoints(&state, Some(&token), true).await;
+    // A wallet catching up is held by its pass for a whole burst of pages (tens of seconds on a
+    // slow link), and this request waited behind it: the app, going to the background, was
+    // frozen or killed first. Ask the pass to stop after its page and save; a wallet already
+    // saved by it then counts as saved here.
+    let asked = std::time::Instant::now();
+    let resident = state.wallets.lock().await.get(&token).cloned();
+    if resident.is_some() {
+        state.checkpoint_wanted.lock().unwrap_or_else(|p| p.into_inner()).insert(token.clone());
+    }
+    let (mut saved, total, mut blocks) = flush_checkpoints(&state, Some(&token), true).await;
+    state.checkpoint_wanted.lock().unwrap_or_else(|p| p.into_inner()).remove(&token);
+    // The pass may be writing it right now (it writes off the lock): wait for that, briefly.
+    if saved == 0 && let Some(w) = resident {
+        for _ in 0..20 {
+            {
+                let e = w.lock().await;
+                if e.last_checkpoint_at >= asked {
+                    saved = 1;
+                    blocks = blocks.max(1);
+                    break;
+                }
+                if e.saved_scanned == e.scanned || !e.checkpoint_allowed() {
+                    break;
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        }
+    }
     if blocks > 0 {
         log::info!("checkpoint on request: saved {saved}/{total} wallet(s), preserving {blocks} block(s) of scan progress");
     }
@@ -24494,6 +24559,42 @@ mod lookahead_tests {
         assert_eq!(e.lookahead_gen, 0, "the next pass folds the shared look in again");
         let snap = snap_from_entry(String::new(), &e, tip);
         assert_eq!(snap.pending_in, 0);
+    }
+
+    /// rc34 "progress went back": a wallet whose next page is merely late (the usual state of a
+    /// catch-up on a slow phone link) is checkpointed; one whose state must not be kept is not.
+    #[test]
+    fn a_late_page_does_not_stop_the_checkpoint_but_a_disagreement_does() {
+        let mut e = entry_at(1_000);
+        assert!(e.checkpoint_allowed());
+        for transient in [
+            "node is slow to answer; retrying",
+            "get_shielded_blocks failed: timeout",
+            "node is behind the wallet cursor (x); waiting",
+            "the node did not serve a block window this wallet needs; retrying",
+            "the published chain data for a block window this wallet needs could not be read (x); retrying",
+        ] {
+            e.error = Some(transient.into());
+            assert!(e.checkpoint_allowed(), "{transient}");
+        }
+        for kept_back in [
+            "could not confirm downloaded chain data with the node; resuming from the last checkpoint",
+            "published chain data disagreed with the node; rebuilding from the node",
+            "this wallet's tree disagreed with the node; rebuilding from the node",
+            "the node disagrees with the signed chain files; waiting",
+            "chain reorged below the wallet cursor; retrying",
+            "wallet cursor no longer usable on the node; rescanning",
+            "inconsistent shielded data from the node; sync halted until restart",
+        ] {
+            e.error = Some(kept_back.into());
+            assert!(!e.checkpoint_allowed(), "{kept_back}");
+        }
+        e.error = Some("node is slow to answer; retrying".into());
+        e.reload_from_checkpoint = true;
+        assert!(!e.checkpoint_allowed(), "a reload from the last checkpoint is pending");
+        e.reload_from_checkpoint = false;
+        e.audit_retire = true;
+        assert!(!e.checkpoint_allowed(), "a retire is pending");
     }
 
     /// rc34 audit P1-4: the shared look only grows by what a refresh really read; a wallet folds
