@@ -142,6 +142,17 @@ const SHIELDED_PAGE: u64 = 1000;
 /// iteration of the chunk loop drops back to SHIELDED_PAGE and catches up in
 /// one go (see sync_chunk).
 const CAUGHT_UP_PAGE: u64 = 16;
+/// How far below the chain tip a wallet that is BEHIND looks for payments it has not reached
+/// yet (DAA, ~1 hour at one block per second). See [`WalletEntry::lookahead`].
+const LOOKAHEAD_DAA: u64 = 3_600;
+/// How often a behind wallet's look at the tip is refreshed. A payment mined while the wallet
+/// catches up shows as arriving within about this long, plus one page fetch.
+const LOOKAHEAD_EVERY: std::time::Duration = std::time::Duration::from_secs(15);
+/// Bound on each node call of the look. The node can be slow on old pages and quick at the tip;
+/// a look that times out is simply retried at the next refresh, from where it got to.
+const LOOKAHEAD_RPC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+/// Pages one refresh may read (each up to `SHIELDED_PAGE` chain blocks).
+const LOOKAHEAD_MAX_PAGES: usize = 4;
 /// Blue-score margin the sync holds back from the sink before ingesting a chain
 /// block. The wallet's tree is append-only (no rollback), so it must not ingest a
 /// block that a routine near-tip reorg could still replace. Blue score advances
@@ -5099,6 +5110,26 @@ struct WalletEntry {
     /// (reorg inside the margin) drops the roll and rebuilds the window once —
     /// the same self-correction the full recompute gave.
     preview_roll: VecDeque<PreviewRollEntry>,
+    /// A wallet that is BEHIND (catching up, or stuck on a slow node) has no unsettled-margin
+    /// preview: that preview is built only when a page reaches the margin. So a payment mined
+    /// while the wallet trailed the tip was invisible until the scan got there, which on a phone
+    /// on a slow node was hours ("the wallet doesn't show the ZKAS I just received", 7 Dec).
+    ///
+    /// This is the same trial-decryption run over the newest `LOOKAHEAD_DAA` of the chain ABOVE
+    /// the wallet's cursor, one entry per chain block, refreshed every `LOOKAHEAD_EVERY`. Never
+    /// ingested and never spendable: it only feeds `pending_in` / `pending_out` (see
+    /// [`WalletEntry::lookahead_pending`]), and each entry stops counting the moment the scan
+    /// ingests its block, so nothing is counted twice. Empty whenever the margin preview is live.
+    lookahead: VecDeque<LookaheadEntry>,
+    /// The sink blue score the lookahead last saw: entries at least `SYNC_TIP_MARGIN` below it
+    /// are settled, and the newest settled one is where the next refresh resumes.
+    lookahead_sink: u64,
+    /// When the lookahead was last refreshed.
+    lookahead_at: Option<std::time::Instant>,
+    /// DAA score of the newest chain block this wallet has INGESTED. `scanned` moves only on
+    /// blocks with a hash (a light page's in-between blocks have none), so it can trail what has
+    /// been ingested; the lookahead counts only blocks above both.
+    ingested_daa: u64,
     /// Pages being trial-decrypted ahead of ingest during a deep catch-up, by the page's
     /// request cursor (see `DECRYPT_AHEAD`): the actions decided, the notes found, the time.
     decrypt_ahead: HashMap<RpcHash, std::sync::mpsc::Receiver<(Vec<CompactActionRecord>, Vec<kaspa_shielded_core::wallet::ReceivedNote>, u128)>>,
@@ -5231,6 +5262,67 @@ struct PreviewRollEntry {
     nulls: Vec<kaspa_shielded_core::nullifier::NullifierBytes>,
 }
 
+/// One chain block of a behind wallet's look at the tip (see [`WalletEntry::lookahead`]).
+#[derive(Clone)]
+struct LookaheadEntry {
+    hash: RpcHash,
+    blue_score: u64,
+    daa_score: u64,
+    preview: Preview,
+}
+
+/// What a lookahead refresh read from the node, applied under the wallet lock by
+/// [`WalletEntry::lookahead_apply`].
+enum LookaheadRead {
+    /// Pages read after `resume` (the newest settled entry kept), or after a freshly placed
+    /// start when `resume` is `None` (everything held is replaced).
+    Pages { resume: Option<RpcHash>, pages: Vec<Arc<DecodedPage>> },
+    /// The node says the resume block left the selected chain: start over next time.
+    Reorged,
+}
+
+/// Read the newest part of the chain for a wallet that is behind: from `resume` when the wallet
+/// already holds a settled lookahead block, else from a start placed just below `from_daa` (the
+/// node's one-call locator, the same one birthday placement uses). `None` when there is nothing
+/// to read or the node cannot place the start near the tip. Bounded per call; a slow node only
+/// delays the look to the next refresh.
+async fn lookahead_read(client: &GrpcClient, cache: &Mutex<PageCache>, resume: Option<RpcHash>, from_daa: u64, tip_daa: u64) -> Option<LookaheadRead> {
+    let mut low = match resume {
+        Some(h) => h,
+        None => {
+            if from_daa == 0 || from_daa + SYNC_MARGIN >= tip_daa {
+                return None;
+            }
+            let req = kaspa_rpc_core::GetShieldedTreeStateRequest { block_hash: None, below_daa_score: Some(from_daa) };
+            let ts = tokio::time::timeout(LOOKAHEAD_RPC_TIMEOUT, client.get_shielded_tree_state_call(None, req)).await.ok()?.ok()?;
+            // A node without the locator answers with its finality point instead, hours below:
+            // reading up from there would be a second catch-up, not a look at the tip.
+            if ts.daa_score >= from_daa || ts.daa_score + LOOKAHEAD_DAA < from_daa {
+                return None;
+            }
+            ts.block_hash
+        }
+    };
+    let mut pages = Vec::new();
+    for _ in 0..LOOKAHEAD_MAX_PAGES {
+        let page = match tokio::time::timeout(LOOKAHEAD_RPC_TIMEOUT, fetch_shielded_page_traced(client, cache, low, SHIELDED_PAGE)).await {
+            Ok(Ok((p, _))) => p,
+            _ => break,
+        };
+        if page.reorged {
+            return Some(LookaheadRead::Reorged);
+        }
+        let full = page.blocks.len() as u64 >= SHIELDED_PAGE;
+        let next = page.blocks.last().map(|b| b.hash);
+        pages.push(page);
+        match next {
+            Some(h) if full && h.as_bytes() != [0u8; 32] => low = h,
+            _ => break,
+        }
+    }
+    Some(LookaheadRead::Pages { resume, pages })
+}
+
 /// How many chain-block→leaf boundaries [`WalletEntry`] keeps. Anchor maturity is
 /// measured in *blue score*, which advances at least one per chain block, so
 /// `depth + slack` entries always reach the cutoff, with room to spare.
@@ -5318,6 +5410,10 @@ impl WalletEntry {
             mempool: Preview::default(),
             unsettled_nulls: HashSet::new(),
             preview_roll: VecDeque::new(),
+            lookahead: VecDeque::new(),
+            lookahead_sink: 0,
+            lookahead_at: None,
+            ingested_daa: 0,
             decrypt_ahead: HashMap::new(),
             need_full_page: false,
             mempool_cache: HashMap::new(),
@@ -6363,6 +6459,7 @@ impl WalletEntry {
                     let mark = |db: &WalletDb| (db.notes().len(), db.notes().last().map(|n| n.position), db.history().len(), db.pending_spends().len());
                     let pre = track_changes.then(|| mark(&self.db));
                     self.db.ingest_block_compact_precomputed_with_meta(&b.coinbase, &b.compact, meta.as_ref());
+                    self.ingested_daa = b.daa_score;
                     if pre.is_some_and(|m| m != mark(&self.db)) {
                         changed_blocks.push(i);
                     }
@@ -7920,9 +8017,80 @@ fn submit_clock(e: &WalletEntry) -> u64 {
     (e.scanned as u64).max(e.chain_len)
 }
 
+impl WalletEntry {
+    /// The DAA score up to which this wallet's own scan has counted the chain.
+    fn lookahead_floor(&self) -> u64 {
+        (self.scanned as u64).max(self.ingested_daa)
+    }
+
+    /// What the lookahead adds to `pending_in` / `pending_out` right now: the blocks the scan has
+    /// not ingested yet. Zero while the margin preview is live (it covers the same blocks), so a
+    /// block is never counted by both.
+    fn lookahead_pending(&self) -> Preview {
+        let mut p = Preview::default();
+        if !self.preview_roll.is_empty() {
+            return p;
+        }
+        let floor = self.lookahead_floor();
+        for e in self.lookahead.iter().filter(|e| e.daa_score > floor) {
+            p.add(e.preview);
+        }
+        p
+    }
+
+    /// Where the next lookahead read resumes: the newest held block that is settled (at least
+    /// `SYNC_TIP_MARGIN` below the sink last seen), or `None` to place a fresh start.
+    fn lookahead_resume(&self) -> Option<RpcHash> {
+        let settled = self.lookahead_sink.checked_sub(SYNC_TIP_MARGIN)?;
+        self.lookahead.iter().rev().find(|e| e.blue_score <= settled && e.hash.as_bytes() != [0u8; 32]).map(|e| e.hash)
+    }
+
+    /// Fold a lookahead read in. Blocks already held keep their preview (matched by hash, so a
+    /// reorged block is never reused); new ones are previewed by `preview_of`. Then everything the
+    /// scan has ingested, and everything older than the window, is dropped.
+    fn lookahead_apply(&mut self, read: LookaheadRead, tip_daa: u64, mut preview_of: impl FnMut(&WalletDb, &DecodedBlock) -> Preview) {
+        let (resume, pages) = match read {
+            LookaheadRead::Reorged => {
+                self.lookahead.clear();
+                return;
+            }
+            LookaheadRead::Pages { resume, pages } => (resume, pages),
+        };
+        let mut known: HashMap<RpcHash, Preview> = self.lookahead.iter().map(|e| (e.hash, e.preview)).collect();
+        match resume.and_then(|r| self.lookahead.iter().position(|e| e.hash == r)) {
+            // Keep up to and including the resume block; what followed it is re-read.
+            Some(i) => self.lookahead.truncate(i + 1),
+            // A fresh start, or the resume block is gone (the wallet ingested past it meanwhile):
+            // the read replaces everything. Previews of the same blocks are still reused.
+            None => self.lookahead.clear(),
+        }
+        for page in &pages {
+            if page.sink_blue_score > 0 {
+                self.lookahead_sink = page.sink_blue_score;
+            }
+            for b in &page.blocks {
+                let preview = match known.remove(&b.hash) {
+                    Some(p) if b.hash.as_bytes() != [0u8; 32] => p,
+                    _ => preview_of(&self.db, b),
+                };
+                self.lookahead.push_back(LookaheadEntry { hash: b.hash, blue_score: b.blue_score, daa_score: b.daa_score, preview });
+            }
+        }
+        let floor = self.lookahead_floor();
+        let oldest = tip_daa.saturating_sub(LOOKAHEAD_DAA + SHIELDED_PAGE);
+        // The newest ingested-or-old entry is kept as the resume point when it is settled; the
+        // rest below the floor carries no pending value and goes.
+        let keep_from = self.lookahead.iter().rposition(|e| e.daa_score <= floor || e.daa_score < oldest);
+        if let Some(i) = keep_from {
+            self.lookahead.drain(..i);
+        }
+    }
+}
+
 fn snap_from_entry(address: String, e: &WalletEntry, daa_score: u64) -> StatusSnap {
     let tip = e.chain_len.max(daa_score);
     let total = e.db.balance();
+    let lookahead = e.lookahead_pending();
     let cutoff_blue = e.sink_blue.saturating_sub(DEFAULT_ANCHOR_DEPTH + ANCHOR_SLACK);
     let matured_leaves = e.boundaries.iter().rev().find(|(bs, _)| *bs <= cutoff_blue).map(|&(_, lc)| lc);
     let spendable: u128 = match matured_leaves {
@@ -7963,8 +8131,10 @@ fn snap_from_entry(address: String, e: &WalletEntry, daa_score: u64) -> StatusSn
         // 0-conf = what the unsettled blocks do + what the mempool would do once mined.
         // The two are de-duplicated by nullifier in `scan_mempool`, so a tx crossing from
         // mempool into a block is counted exactly once throughout.
-        pending_in: e.preview.incoming + e.mempool.incoming,
-        pending_out: e.preview.outgoing + e.mempool.outgoing,
+        // Plus, for a wallet that is BEHIND, what the newest blocks above its cursor carry (see
+        // `WalletEntry::lookahead`); zero whenever the margin preview is live.
+        pending_in: e.preview.incoming + e.mempool.incoming + lookahead.incoming,
+        pending_out: e.preview.outgoing + e.mempool.outgoing + lookahead.outgoing,
         // Change owed back by this wallet's own in-flight sends. `mark_spent` takes the
         // WHOLE input note out of `balance` at submit, so without this a one-note
         // wallet reads 0 until the change note is seen on-chain (the "balance goes to
@@ -10979,6 +11149,36 @@ async fn sync_one_wallet(state: Arc<AppState>, token: String, w: Wallet, chain_l
     }
 
     drop_held_leaves(&state, &token, &mut e);
+
+    // A wallet that is behind still shows what was just paid to it: read the newest blocks above
+    // its cursor and preview them (see `WalletEntry::lookahead`). Outside the lock, so a slow node
+    // delays only the look, never a status call, a spend or the next pass.
+    if token != CHAIN_TREE_TOKEN && !e.db.poisoned() {
+        if e.caught_up || !e.preview_roll.is_empty() {
+            e.lookahead.clear();
+        } else if e.lookahead_at.is_none_or(|t| t.elapsed() >= LOOKAHEAD_EVERY) {
+            e.lookahead_at = Some(std::time::Instant::now());
+            let resume = e.lookahead_resume();
+            let from_daa = (e.lookahead_floor() + 1).max(chain_len.saturating_sub(LOOKAHEAD_DAA));
+            drop(e);
+            let read = lookahead_read(&sync_client, &state.page_cache, resume, from_daa, chain_len).await;
+            e = w.lock().await;
+            if let Some(read) = read {
+                let had = e.lookahead_pending();
+                e.lookahead_apply(read, chain_len, |db, b| {
+                    let cb: Vec<(CoinbaseNoteDesc, u64)> = b.coinbase.iter().map(|(d, v, _)| (d.clone(), *v)).collect();
+                    db.preview_block_compact(&cb, &b.compact)
+                });
+                let now = e.lookahead_pending();
+                if had.is_zero() && !now.is_zero() {
+                    log::info!(
+                        "wallet {}: a payment in the newest blocks, above where this wallet has scanned to, shows as arriving",
+                        log_pseudonym(&token)
+                    );
+                }
+            }
+        }
+    }
 
     // The shared tree republishes its reach after its own pass, so every other wallet
     // sees it without ever touching its lock.
@@ -23313,5 +23513,162 @@ mod seeded_anchor_tests {
         assert!(!e.seed_anchor(600, 0, h), "not below the ring");
         assert!(e.seed_anchor(499, 0, h));
         assert_eq!(e.boundaries.front(), Some(&(499, 0)));
+    }
+}
+
+#[cfg(test)]
+mod lookahead_tests {
+    use super::*;
+
+    fn entry_at(scanned: usize) -> WalletEntry {
+        let key = WalletKey::Seed([41u8; 32]);
+        let db = key.empty_db().unwrap();
+        let g = RpcHash::from_bytes([1u8; 32]);
+        WalletEntry::from_parts(key, false, db, g, RpcHash::from_bytes([2u8; 32]), scanned, VecDeque::new(), 0)
+    }
+
+    fn h(n: u64) -> RpcHash {
+        let mut b = [0u8; 32];
+        b[..8].copy_from_slice(&n.to_le_bytes());
+        b[31] = 0xAA;
+        RpcHash::from_bytes(b)
+    }
+
+    fn block(daa: u64) -> DecodedBlock {
+        DecodedBlock {
+            hash: h(daa),
+            blue_score: daa,
+            daa_score: daa,
+            coinbase: Vec::new(),
+            compact: Vec::new(),
+            txids: Vec::new(),
+            coinbase_txid: [0u8; 32],
+            timestamp: 0,
+        }
+    }
+
+    fn page(from: u64, to: u64, sink: u64) -> Arc<DecodedPage> {
+        Arc::new(DecodedPage {
+            reorged: false,
+            sink_blue_score: sink,
+            blocks: (from..=to).map(block).collect(),
+            epks: Vec::new(),
+            rpc_ns: 0,
+            decode_ns: 0,
+            low: h(from - 1),
+            limit: SHIELDED_PAGE,
+            cohort: std::sync::Mutex::new(HashMap::new()),
+            file_digests: None,
+            light: false,
+            light_digests: Vec::new(),
+        })
+    }
+
+    /// The payment: 12.5 ZKAS in block `at`, nothing anywhere else.
+    fn paid_at(at: u64) -> impl FnMut(&WalletDb, &DecodedBlock) -> Preview {
+        move |_, b| if b.daa_score == at { Preview { incoming: 1_250_000_000, outgoing: 0 } } else { Preview::default() }
+    }
+
+    /// A wallet 8,400 blocks behind (the 7 Dec phone) sees a payment mined a minute ago at once,
+    /// as pending only: balance and spendable do not move.
+    #[test]
+    fn a_behind_wallet_shows_a_fresh_payment_as_pending_only() {
+        let tip = 100_000u64;
+        let mut e = entry_at((tip - 8_400) as usize);
+        e.chain_len = tip;
+        e.lookahead_apply(LookaheadRead::Pages { resume: None, pages: vec![page(tip - 1_000, tip, tip)] }, tip, paid_at(tip - 60));
+        assert_eq!(e.lookahead_pending().incoming, 1_250_000_000);
+        let snap = snap_from_entry(String::new(), &e, tip);
+        assert_eq!(snap.pending_in, 1_250_000_000);
+        assert_eq!(snap.balance_sompi, 0);
+        assert_eq!(snap.spendable_sompi, 0);
+        assert_eq!(snap.maturing_sompi, 0);
+        assert!(!snap.synced);
+    }
+
+    /// Once the scan ingests the payment's block, the lookahead stops counting it: the note is in
+    /// the balance from then on and must not be counted a second time.
+    #[test]
+    fn an_ingested_block_stops_counting() {
+        let tip = 100_000u64;
+        let mut e = entry_at((tip - 8_400) as usize);
+        e.lookahead_apply(LookaheadRead::Pages { resume: None, pages: vec![page(tip - 1_000, tip, tip)] }, tip, paid_at(tip - 60));
+        e.scanned = (tip - 61) as usize;
+        assert_eq!(e.lookahead_pending().incoming, 1_250_000_000);
+        e.scanned = (tip - 60) as usize;
+        assert_eq!(e.lookahead_pending().incoming, 0);
+        // A light page moves `scanned` only at kept hashes; what was ingested counts as well.
+        e.scanned = (tip - 100) as usize;
+        e.ingested_daa = tip - 60;
+        assert_eq!(e.lookahead_pending().incoming, 0);
+    }
+
+    /// While the margin preview is live it covers the same blocks: the lookahead adds nothing.
+    #[test]
+    fn nothing_while_the_margin_preview_is_live() {
+        let tip = 100_000u64;
+        let mut e = entry_at((tip - 8_400) as usize);
+        e.lookahead_apply(LookaheadRead::Pages { resume: None, pages: vec![page(tip - 1_000, tip, tip)] }, tip, paid_at(tip - 60));
+        e.preview_roll.push_back(PreviewRollEntry { hash: h(tip), blue_score: tip, preview: Preview::default(), nulls: Vec::new() });
+        assert!(e.lookahead_pending().is_zero());
+        assert_eq!(snap_from_entry(String::new(), &e, tip).pending_in, 0);
+    }
+
+    /// A refresh resumes after the newest SETTLED held block, re-reads the unsettled tail, and
+    /// reuses previews of blocks it already holds (matched by hash).
+    #[test]
+    fn a_refresh_resumes_at_the_newest_settled_block_and_reuses_previews() {
+        let tip = 100_000u64;
+        let mut e = entry_at((tip - 8_400) as usize);
+        e.lookahead_apply(LookaheadRead::Pages { resume: None, pages: vec![page(tip - 1_000, tip, tip)] }, tip, paid_at(tip - 60));
+        let r = e.lookahead_resume().expect("a settled block");
+        assert_eq!(r, h(tip - SYNC_TIP_MARGIN));
+        let mut calls = 0;
+        let tip2 = tip + 15;
+        e.lookahead_apply(
+            LookaheadRead::Pages { resume: Some(r), pages: vec![page(tip - SYNC_TIP_MARGIN + 1, tip2, tip2)] },
+            tip2,
+            |_, _| {
+                calls += 1;
+                Preview::default()
+            },
+        );
+        // Only the 15 new blocks were previewed; the payment's preview was reused.
+        assert_eq!(calls, 15);
+        assert_eq!(e.lookahead_pending().incoming, 1_250_000_000);
+        let daas: Vec<u64> = e.lookahead.iter().map(|x| x.daa_score).collect();
+        assert!(daas.windows(2).all(|w| w[1] == w[0] + 1), "contiguous, no duplicates");
+    }
+
+    /// A reorged block is never reused: a different hash at the same height is previewed afresh.
+    #[test]
+    fn a_reorged_block_is_previewed_again() {
+        let tip = 100_000u64;
+        let mut e = entry_at((tip - 8_400) as usize);
+        e.lookahead_apply(LookaheadRead::Pages { resume: None, pages: vec![page(tip - 1_000, tip, tip)] }, tip, paid_at(tip - 60));
+        // The node replaced the paying block: the replacement pays nothing.
+        let mut p = (*page(tip - SYNC_TIP_MARGIN + 1, tip, tip)).blocks.clone();
+        for b in p.iter_mut() {
+            let mut x = b.hash.as_bytes();
+            x[30] = 0x55;
+            b.hash = RpcHash::from_bytes(x);
+        }
+        let mut pg = Arc::try_unwrap(page(tip - SYNC_TIP_MARGIN + 1, tip, tip)).ok().unwrap();
+        pg.blocks = p;
+        e.lookahead_apply(LookaheadRead::Pages { resume: e.lookahead_resume(), pages: vec![Arc::new(pg)] }, tip, |_, _| Preview::default());
+        assert!(e.lookahead_pending().is_zero());
+        e.lookahead_apply(LookaheadRead::Reorged, tip, |_, _| Preview::default());
+        assert!(e.lookahead.is_empty());
+    }
+
+    /// Old blocks fall out of the window, and ingested ones go except the newest (kept as a
+    /// resume point, counting nothing).
+    #[test]
+    fn the_window_is_bounded() {
+        let tip = 100_000u64;
+        let mut e = entry_at((tip - 500) as usize);
+        e.lookahead_apply(LookaheadRead::Pages { resume: None, pages: vec![page(tip - 2_000, tip, tip)] }, tip, |_, _| Preview::default());
+        assert_eq!(e.lookahead.front().map(|x| x.daa_score), Some(tip - 500));
+        assert!(e.lookahead.len() <= 501);
     }
 }
