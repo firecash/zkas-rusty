@@ -2,12 +2,17 @@
 //!
 //!   chain_export <archival node host:port> <out dir> [max new segments, default 30]
 //!   chain_export keygen <secret key path>
+//!   chain_export tail <node host:port> <out dir>
 //!
 //! With `ZKAS_CHAIN_FILES_KEY=<secret key path>` the manifest is signed (required by clients
 //! that fetch it over HTTP).
 //!
 //! Incremental: segments already in `<out dir>/manifest-v2.json` are kept; each new one is
 //! verified against the node's frontiers before it is written. Run it every 12 hours.
+//!
+//! `tail`: the 15-minute pieces of the chain after the newest published segment
+//! (`chain_files::export_tail`), into `<out dir>/tail-v1.json`. Reads `manifest-v2.json`,
+//! never writes it, so it may run beside the segment export. Run it every 15 minutes.
 #[tokio::main]
 async fn main() {
     kaspa_core::log::try_init_logger("info");
@@ -43,6 +48,20 @@ async fn main() {
         if let Err(e) = zkas_walletd::chain_files::export_offline(std::path::Path::new(dir)) {
             log::error!("chain_export offline: {e}");
             std::process::exit(1);
+        }
+        return;
+    }
+    if a.get(1).map(String::as_str) == Some("tail") {
+        let (Some(node), Some(dir)) = (a.get(2), a.get(3)) else {
+            eprintln!("usage: chain_export tail <node host:port> <out dir>");
+            std::process::exit(2);
+        };
+        match zkas_walletd::chain_files::export_tail(node, std::path::Path::new(dir)).await {
+            Ok(n) => log::info!("chain_export tail: {n} new piece(s)"),
+            Err(e) => {
+                log::error!("chain_export tail: {e}");
+                std::process::exit(1);
+            }
         }
         return;
     }

@@ -1238,6 +1238,16 @@ pub struct ChainFiles {
     pub probes_jumped: AtomicU64,
     /// Its wallet decides each segment start by a probe ([`Self::set_probe_mode`]).
     probe_mode: std::sync::atomic::AtomicBool,
+    /// The usable tail pieces ([`usable_tail`]), cached like `manifest` for `TAIL_MANIFEST_TTL`.
+    tail: tokio::sync::Mutex<Option<(std::time::Instant, Arc<Vec<TailPiece>>)>>,
+    tail_failed: Mutex<Option<std::time::Instant>>,
+    /// Decoded tail pieces, held apart from `loaded` so they never evict a segment.
+    tail_loaded: Mutex<VecDeque<Arc<Loaded>>>,
+    /// Pieces being loaded, by `(segment, piece)`.
+    tail_loading: Mutex<HashSet<(u64, u32)>>,
+    pub tail_pieces_loaded: AtomicU64,
+    /// Pages served from tail pieces (also counted in `pages_served`).
+    pub tail_pages: AtomicU64,
 }
 
 /// One detail chunk held in memory, by its file's SHA-256 (a tail chunk and the chunk that
@@ -1267,6 +1277,9 @@ pub struct Stats {
     pub downloaded_mb: f64,
     /// Segments fetched more than once this process.
     pub refetched_segments: u64,
+    /// Tail pieces loaded and pages they served (see `TAIL_PIECE_DAA`).
+    pub tail_pieces_loaded: u64,
+    pub tail_pages: u64,
 }
 
 impl ChainFiles {
@@ -1338,6 +1351,12 @@ impl ChainFiles {
             probe_inflight: Mutex::new(std::collections::HashSet::new()),
             probes_jumped: AtomicU64::new(0),
             probe_mode: std::sync::atomic::AtomicBool::new(false),
+            tail: tokio::sync::Mutex::new(None),
+            tail_failed: Mutex::new(None),
+            tail_loaded: Mutex::new(VecDeque::new()),
+            tail_loading: Mutex::new(HashSet::new()),
+            tail_pieces_loaded: AtomicU64::new(0),
+            tail_pages: AtomicU64::new(0),
         })
     }
 
@@ -1890,6 +1909,7 @@ impl ChainFiles {
             *d = Some(std::time::Instant::now());
         }
         self.loaded.lock().unwrap().clear();
+        self.tail_loaded.lock().unwrap().clear();
     }
 
     pub fn is_disabled(&self) -> bool {
@@ -1935,8 +1955,9 @@ impl ChainFiles {
             return None;
         }
         let loaded = self.loaded.lock().unwrap();
+        let tail = self.tail_loaded.lock().unwrap();
         let find = |h: &RpcHash| -> Option<(Arc<Loaded>, usize)> {
-            for s in loaded.iter() {
+            for s in loaded.iter().chain(tail.iter()) {
                 if &s.from == h {
                     return Some((s.clone(), 0));
                 }
@@ -1969,7 +1990,8 @@ impl ChainFiles {
             if !blocks.is_empty() {
                 break;
             }
-            match loaded.iter().find(|s| s.index == seg.index + 1 && s.from == seg.to) {
+            // The next segment, else the tail piece that starts at this one's end.
+            match loaded.iter().find(|s| s.index == seg.index + 1 && s.from == seg.to).or_else(|| tail.iter().find(|s| s.from == seg.to)) {
                 Some(next) => {
                     seg = next.clone();
                     seg.used_ms.store(now_ms, Ordering::Relaxed);
@@ -1986,6 +2008,9 @@ impl ChainFiles {
             return None;
         }
         self.pages_served.fetch_add(1, Ordering::Relaxed);
+        if tail.iter().any(|t| Arc::ptr_eq(t, &seg)) {
+            self.tail_pages.fetch_add(1, Ordering::Relaxed);
+        }
         if light {
             self.light_pages.fetch_add(1, Ordering::Relaxed);
         }
@@ -2002,10 +2027,11 @@ impl ChainFiles {
             return None;
         }
         let loaded = self.loaded.lock().unwrap();
-        if loaded.iter().any(|s| &s.from == low || s.pos.contains_key(low)) {
+        let tail = self.tail_loaded.lock().unwrap();
+        if loaded.iter().chain(tail.iter()).any(|s| &s.from == low || s.pos.contains_key(low)) {
             return None;
         }
-        let s = loaded.iter().find(|s| s.light.is_some() && s.from_daa < low_daa && low_daa < s.to_daa)?;
+        let s = loaded.iter().chain(tail.iter()).find(|s| s.light.is_some() && s.from_daa < low_daa && low_daa < s.to_daa)?;
         let l = s.light.as_ref()?;
         let i = l.index_of_daa(low_daa)?;
         let next = (i + 1..l.len()).find(|&k| l.keeps_hash(k))?;
@@ -2021,7 +2047,8 @@ impl ChainFiles {
             return false;
         }
         let loaded = self.loaded.lock().unwrap();
-        loaded.iter().any(|s| &s.from == low || (&s.to != low && s.pos.contains_key(low)))
+        let tail = self.tail_loaded.lock().unwrap();
+        loaded.iter().chain(tail.iter()).any(|s| &s.from == low || (&s.to != low && s.pos.contains_key(low)))
     }
 
     /// The tree frontier right after block `block`, when `block` ends a loaded segment: the
@@ -2034,7 +2061,11 @@ impl ChainFiles {
             return None;
         }
         let loaded = self.loaded.lock().unwrap();
-        loaded.iter().find(|s| &s.to == block).and_then(|s| s.to_frontier.clone())
+        if let Some(f) = loaded.iter().find(|s| &s.to == block).and_then(|s| s.to_frontier.clone()) {
+            return Some(f);
+        }
+        drop(loaded);
+        self.tail_loaded.lock().unwrap().iter().find(|s| &s.to == block).and_then(|s| s.to_frontier.clone())
     }
 
     /// The newest signed segment end at or below DAA `daa`, as `(block, boundary)`: from the
@@ -2049,11 +2080,13 @@ impl ChainFiles {
     /// Decoded segments held right now and their bytes (file bodies plus the per-block index).
     pub fn loaded_bytes(&self) -> (usize, usize) {
         let loaded = self.loaded.lock().unwrap();
+        let tail = self.tail_loaded.lock().unwrap();
         let bytes = loaded
             .iter()
+            .chain(tail.iter())
             .map(|l| l.body.capacity() + l.offsets.capacity() * 8 + l.pos.capacity() * 48 + l.light.as_ref().map_or(0, |s| s.heap_bytes()))
             .sum();
-        (loaded.len(), bytes)
+        (loaded.len() + tail.len(), bytes)
     }
 
     pub fn stats(&self) -> Stats {
@@ -2064,6 +2097,8 @@ impl ChainFiles {
             segments_loaded: self.segments_loaded.load(Ordering::Relaxed),
             downloaded_mb: (self.bytes_downloaded.load(Ordering::Relaxed) as f64 / 1_048_576.0 * 10.0).round() / 10.0,
             refetched_segments: self.fetches.lock().unwrap().values().filter(|&&n| n > 1).count() as u64,
+            tail_pieces_loaded: self.tail_pieces_loaded.load(Ordering::Relaxed),
+            tail_pages: self.tail_pages.load(Ordering::Relaxed),
         }
     }
 
@@ -2086,10 +2121,14 @@ impl ChainFiles {
             let now = self.now_ms();
             let idle = if self.all_local() { LOCAL_SEGMENT_IDLE } else { SEGMENT_IDLE }.as_millis() as u64;
             self.loaded.lock().unwrap().retain(|s| now.saturating_sub(s.used_ms.load(Ordering::Relaxed)) < idle);
+            self.tail_loaded.lock().unwrap().retain(|s| now.saturating_sub(s.used_ms.load(Ordering::Relaxed)) < idle);
         }
         let me = self.clone();
         tokio::spawn(async move {
             let Some(man) = me.manifest().await else { return };
+            // The tail first: it is what a wallet near the newest segment end reads next, and
+            // its pieces are small. A wallet deep in history asks for none (see prefetch_tail).
+            me.prefetch_tail(daa).await;
             let mut wanted = segments_within_reach(&man.segments, daa);
             if me.probe_mode.load(Ordering::Relaxed) {
                 wanted.retain(|s| s.from.daa < daa);
@@ -2217,6 +2256,533 @@ impl ChainFiles {
         insert_bounded(&mut held, loaded, if self.all_local() { LOCAL_LOADED_SEGMENTS } else { self.remote_cap });
         self.segments_loaded.fetch_add(1, Ordering::Relaxed);
         Ok(Some(n))
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The tail: the chain the segments do not cover yet, in 15-minute pieces
+// ---------------------------------------------------------------------------------------------
+//
+// A segment is published two hours after its 12-hour window ends, so the newest ~2-14 hours of
+// chain were read from the node, page by page: ~60 KB/s on a phone link against ~4 MB/s from
+// the CDN (measured 7 Dec). The tail exporter (`chain_export tail`, every 15 minutes) publishes
+// that range as pieces of `TAIL_PIECE_DAA`, each exactly like a segment: the full block file,
+// its light form, and the tree frontier at both ends placed by the node's frontier locator; a
+// piece is written only after re-ingesting it from its start frontier reproduces its end
+// frontier. `tail-v1.json` lists the pieces with their SHA-256s under the publisher signature.
+//
+// A client uses only the pieces that chain, frontier for frontier, from the newest SIGNED
+// segment end of `manifest-v2.json`, and every page they serve is held to rules 2 and 3 like a
+// segment page. Pieces are immutable (named by hash) and small (~100-250 KB), so a wallet a few
+// hours behind downloads only those few hours. Nothing here is required: no tail manifest, a
+// bad piece or a chain that does not connect all leave those pages to the node, as before.
+
+/// Width of one tail piece in DAA units: 15 minutes at 1 block per second.
+pub const TAIL_PIECE_DAA: u64 = 900;
+const _: () = assert!(SEGMENT_DAA % TAIL_PIECE_DAA == 0, "pieces tile a segment");
+/// A piece ends at least this far below the tip when it is exported: ten minutes, as the tail
+/// detail chunks (`chain_details::export_tail_details`), past any reorg seen on this chain. A
+/// deeper reorg is caught by rules 2 and 3 like a bad file and costs `DISABLE_FOR`, not a note.
+pub const TAIL_MARGIN_DAA: u64 = 600;
+pub const TAIL_MANIFEST_FILE: &str = "tail-v1.json";
+const TAIL_MANIFEST_VERSION: u32 = 1;
+/// How long a fetched tail manifest is used before it is fetched again (it changes every 15 min).
+const TAIL_MANIFEST_TTL: std::time::Duration = std::time::Duration::from_secs(120);
+const MAX_TAIL_MANIFEST_BYTES: u64 = 2 * 1024 * 1024;
+/// Largest piece file accepted (a 15-minute piece is ~100-300 KB).
+const MAX_TAIL_PIECE_BYTES: u64 = 32 * 1024 * 1024;
+/// Pieces the exporter keeps listed: four segments' worth, should the segment export stall.
+const MAX_TAIL_PIECES: usize = 4 * (SEGMENT_DAA / TAIL_PIECE_DAA) as usize;
+/// Pieces read ahead of a page's end (two hours).
+const TAIL_READ_AHEAD: usize = 8;
+/// Pieces held decoded at once (beside the segments, which they never evict): the whole tail.
+const TAIL_HELD: usize = MAX_TAIL_PIECES;
+/// How long a tail file no manifest lists any more stays on the exporter's disk, for clients
+/// still holding the manifest that named it.
+const TAIL_FILE_KEEP: std::time::Duration = std::time::Duration::from_secs(6 * 3600);
+
+/// One published tail piece: the chain strictly after `from` up to and including `to`, where
+/// `to` is the block the frontier locator places below the piece's grid end
+/// (`segment * SEGMENT_DAA + (piece + 1) * TAIL_PIECE_DAA`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TailPiece {
+    pub segment: u64,
+    pub piece: u32,
+    /// The piece in the segment block encoding (header index = `segment`).
+    pub file: String,
+    pub sha256: String,
+    pub bytes: u64,
+    pub blocks: u64,
+    /// Its light form (`kaspa_shielded_core::light`, header index = `segment`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub light_file: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub light_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub light_bytes: Option<u64>,
+    pub from: Boundary,
+    pub to: Boundary,
+}
+
+impl TailPiece {
+    /// The DAA grid point this piece's end was placed below.
+    pub fn grid_end(&self) -> u64 {
+        self.segment * SEGMENT_DAA + (self.piece as u64 + 1) * TAIL_PIECE_DAA
+    }
+}
+
+/// `tail-v1.json`, signed by the chain-files publisher like `manifest-v2.json`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TailManifest {
+    pub zkas_chain_tail: u32,
+    pub genesis: String,
+    pub piece_daa: u64,
+    pub pieces: Vec<TailPiece>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature: Option<String>,
+}
+
+impl TailManifest {
+    pub fn new(genesis: &RpcHash) -> Self {
+        Self { zkas_chain_tail: TAIL_MANIFEST_VERSION, genesis: genesis.to_string(), piece_daa: TAIL_PIECE_DAA, pieces: Vec::new(), signature: None }
+    }
+
+    /// What the publisher signs: this manifest without `signature`, as compact JSON.
+    pub fn signing_payload(&self) -> Vec<u8> {
+        let mut m = self.clone();
+        m.signature = None;
+        serde_json::to_vec(&m).expect("a manifest serializes")
+    }
+
+    pub fn sign(&mut self, key: &secp256k1::Keypair) {
+        self.signature = None;
+        self.signature = Some(hex::encode(secp256k1::SECP256K1.sign_schnorr(&schnorr_digest(&self.signing_payload()), key).as_ref()));
+    }
+
+    /// Version, network and piece width; and, when `signed` (fetched over HTTP), the publisher
+    /// signature by one of `keys`.
+    pub fn check(&self, genesis: &RpcHash, signed: bool, keys: &[&str]) -> Result<(), String> {
+        if self.zkas_chain_tail != TAIL_MANIFEST_VERSION {
+            return Err(format!("unsupported tail manifest version {}", self.zkas_chain_tail));
+        }
+        if self.genesis.parse::<RpcHash>().ok().as_ref() != Some(genesis) {
+            return Err("tail manifest is for another network".into());
+        }
+        if self.piece_daa != TAIL_PIECE_DAA {
+            return Err(format!("tail piece width {} != {TAIL_PIECE_DAA}", self.piece_daa));
+        }
+        if signed {
+            verify_payload(&self.signing_payload(), self.signature.as_deref(), keys)?;
+        }
+        Ok(())
+    }
+}
+
+/// Two boundaries name the same block at the same DAA score with the same tree frontier.
+fn same_boundary(a: &Boundary, b: &Boundary) -> bool {
+    a.block == b.block && a.daa == b.daa && b.frontier_state().is_some_and(|f| a.same_frontier(&f))
+}
+
+/// The pieces of `tail` a client may use with the signed segment list `segments`: those after
+/// the newest published segment that chain from its signed end, each starting exactly (block,
+/// DAA and tree frontier) where the one before ends, in order. Stops at the first piece that
+/// does not continue; empty when none starts at the newest segment end.
+pub fn usable_tail(segments: &Manifest, tail: &TailManifest) -> Vec<TailPiece> {
+    let Some(newest) = segments.segments.iter().max_by_key(|s| s.index) else { return Vec::new() };
+    let mut pieces: Vec<&TailPiece> = tail.pieces.iter().filter(|p| p.segment > newest.index).collect();
+    pieces.sort_by_key(|p| (p.segment, p.piece));
+    let mut at = newest.to.clone();
+    let mut out = Vec::new();
+    for p in pieces {
+        let sane = p.blocks > 0
+            && p.to.daa > p.from.daa
+            && p.to.size >= p.from.size
+            && p.to.daa < p.grid_end()
+            && p.grid_end() <= (p.segment + 1) * SEGMENT_DAA
+            && p.bytes <= MAX_TAIL_PIECE_BYTES;
+        if !sane || !same_boundary(&p.from, &at) || out.len() >= MAX_TAIL_PIECES {
+            break;
+        }
+        at = p.to.clone();
+        out.push(p.clone());
+    }
+    out
+}
+
+fn write_tail_manifest(path: &std::path::Path, m: &mut TailManifest, key: Option<&secp256k1::Keypair>) -> Result<(), String> {
+    m.pieces.sort_by_key(|p| (p.segment, p.piece));
+    match key {
+        Some(k) => m.sign(k),
+        None => m.signature = None,
+    }
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, serde_json::to_vec_pretty(m).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+    std::fs::rename(&tmp, path).map_err(|e| e.to_string())
+}
+
+fn write_atomic(dir: &std::path::Path, name: &str, bytes: &[u8]) -> Result<(), String> {
+    let tmp = dir.join(format!("{name}.tmp"));
+    std::fs::write(&tmp, bytes).map_err(|e| e.to_string())?;
+    std::fs::rename(&tmp, dir.join(name)).map_err(|e| e.to_string())
+}
+
+/// Publish the tail: every complete 15-minute piece after the newest segment in
+/// `<out_dir>/manifest-v2.json` that ends `TAIL_MARGIN_DAA` below the tip, signed with
+/// `ZKAS_CHAIN_FILES_KEY` when set. Reads the segment manifest, never writes it. Pieces already
+/// listed are kept while the node still places their ends at the same blocks (a reorg drops the
+/// piece and everything after it, which are then exported again); pieces of segments since
+/// published are dropped. Returns how many pieces were written.
+pub async fn export_tail(node: &str, out_dir: &std::path::Path) -> Result<usize, String> {
+    use kaspa_rpc_core::api::rpc::RpcApi;
+    let t0 = std::time::Instant::now();
+    let client = kaspa_grpc_client::GrpcClient::connect_with_args(
+        kaspa_rpc_core::notify::mode::NotificationMode::Direct,
+        format!("grpc://{node}"),
+        None,
+        true,
+        None,
+        false,
+        Some(500_000),
+        Default::default(),
+    )
+    .await
+    .map_err(|e| format!("connect {node}: {e}"))?;
+    let genesis = RpcHash::from_bytes(kaspa_consensus_core::config::params::MAINNET_PARAMS.genesis.hash.as_bytes());
+    let tip = client.get_block_dag_info().await.map_err(|e| e.to_string())?.virtual_daa_score;
+    let manifest: Manifest = serde_json::from_slice(&std::fs::read(out_dir.join(MANIFEST_FILE)).map_err(|e| format!("{MANIFEST_FILE}: {e}"))?)
+        .map_err(|e| format!("{MANIFEST_FILE}: {e}"))?;
+    manifest.check(&genesis)?;
+    let newest = manifest.segments.iter().max_by_key(|s| s.index).ok_or("no published segment to continue from")?.clone();
+    let key = publisher_key_from_env()?;
+    let path = out_dir.join(TAIL_MANIFEST_FILE);
+    let mut tm = match std::fs::read(&path) {
+        Ok(b) => serde_json::from_slice::<TailManifest>(&b).map_err(|e| format!("existing tail manifest: {e}"))?,
+        Err(_) => TailManifest::new(&genesis),
+    };
+    tm.check(&genesis, false, &[])?;
+    let place = |daa: u64| {
+        let c = client.clone();
+        async move {
+            let req = kaspa_rpc_core::GetShieldedTreeStateRequest { block_hash: None, below_daa_score: Some(daa) };
+            let ts = c.get_shielded_tree_state_call(None, req).await.map_err(|e| format!("place {daa}: {e}"))?;
+            if ts.daa_score >= daa {
+                return Err(format!("node has no frontier locator (placed {daa} at {})", ts.daa_score));
+            }
+            Ok::<_, String>(Boundary::from_tree_state(&ts))
+        }
+    };
+    // Keep what still chains from the newest segment end, and still stands on the node: a piece
+    // within two hours of the tip is re-placed (older ones are past any reorg, as segments are).
+    let before = tm.pieces.len();
+    let mut kept = usable_tail(&manifest, &tm);
+    let mut dropped_reorg = 0usize;
+    if let Some(i) = {
+        let mut bad = None;
+        for (i, p) in kept.iter().enumerate() {
+            if p.to.daa + EXPORT_TIP_MARGIN_DAA < tip {
+                continue;
+            }
+            let now = place(p.grid_end()).await?;
+            if !same_boundary(&p.to, &now) {
+                bad = Some(i);
+                break;
+            }
+        }
+        bad
+    } {
+        dropped_reorg = kept.len() - i;
+        log::warn!("chain tail: the node no longer places piece {}/{} where it was published; it and {} after it are exported again", kept[i].segment, kept[i].piece, dropped_reorg - 1);
+        kept.truncate(i);
+    }
+    tm.pieces = kept;
+    let (mut from, mut grid_end) = match tm.pieces.last() {
+        Some(p) => (p.to.clone(), p.grid_end() + TAIL_PIECE_DAA),
+        None => (newest.to.clone(), (newest.index + 1) * SEGMENT_DAA + TAIL_PIECE_DAA),
+    };
+    let mut written = 0usize;
+    while grid_end + TAIL_MARGIN_DAA <= tip && tm.pieces.len() < MAX_TAIL_PIECES {
+        let segment = (grid_end - 1) / SEGMENT_DAA;
+        let piece = (((grid_end - 1) % SEGMENT_DAA) / TAIL_PIECE_DAA) as u32;
+        let to = place(grid_end).await?;
+        let to_hash = to.hash().ok_or("bad end hash")?;
+        if to.block == from.block {
+            // No chain block in these 15 minutes: nothing to publish; the next piece starts here.
+            grid_end += TAIL_PIECE_DAA;
+            continue;
+        }
+        let mut cursor = from.hash().ok_or("bad start hash")?;
+        let mut blocks: Vec<RpcShieldedChainBlock> = Vec::new();
+        'pages: loop {
+            let page = client.get_shielded_blocks(cursor, 2000).await.map_err(|e| format!("piece {segment}/{piece}: {e}"))?;
+            if page.reorged {
+                return Err(format!("piece {segment}/{piece}: the node reports a reorg below the cursor"));
+            }
+            if page.blocks.is_empty() {
+                return Err(format!("piece {segment}/{piece}: reached the tip before the end block"));
+            }
+            for b in page.blocks {
+                if b.daa_score > to.daa {
+                    return Err(format!("piece {segment}/{piece}: passed daa {} without meeting the end block", to.daa));
+                }
+                cursor = b.hash;
+                let end = b.hash == to_hash;
+                blocks.push(b);
+                if end {
+                    break 'pages;
+                }
+            }
+        }
+        verify_segment(&from, &to, &blocks).map_err(|e| format!("piece {segment}/{piece} failed verification: {e}"))?;
+        let bytes = encode_segment(&genesis, segment, &blocks);
+        let sha = sha256_hex(&bytes);
+        let file = format!("tail-{segment:06}-{piece:02}-{}.zks", &sha[..16]);
+        write_atomic(out_dir, &file, &bytes)?;
+        let light = light_file_of(&genesis, segment, &blocks).map_err(|e| format!("piece {segment}/{piece}: {e}"))?;
+        let lsha = sha256_hex(&light);
+        let lfile = format!("tlg-{segment:06}-{piece:02}-{}.zkl", &lsha[..16]);
+        write_atomic(out_dir, &lfile, &light)?;
+        tm.pieces.push(TailPiece {
+            segment,
+            piece,
+            file,
+            sha256: sha,
+            bytes: bytes.len() as u64,
+            blocks: blocks.len() as u64,
+            light_file: Some(lfile),
+            light_sha256: Some(lsha),
+            light_bytes: Some(light.len() as u64),
+            from: from.clone(),
+            to: to.clone(),
+        });
+        written += 1;
+        from = to;
+        grid_end += TAIL_PIECE_DAA;
+        // A manifest every few pieces: a long first run that stops loses little.
+        if written % 16 == 0 {
+            write_tail_manifest(&path, &mut tm, key.as_ref())?;
+        }
+    }
+    if written > 0 || tm.pieces.len() != before || dropped_reorg > 0 || tm.signature.is_none() == key.is_some() {
+        write_tail_manifest(&path, &mut tm, key.as_ref())?;
+    }
+    // Files no manifest lists any more leave after TAIL_FILE_KEEP.
+    let listed: HashSet<String> = tm.pieces.iter().flat_map(|p| [Some(p.file.clone()), p.light_file.clone()]).flatten().collect();
+    let mut removed = 0usize;
+    if let Ok(rd) = std::fs::read_dir(out_dir) {
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().to_string();
+            if !(name.starts_with("tail-") || name.starts_with("tlg-")) || listed.contains(&name) {
+                continue;
+            }
+            let old = e.metadata().and_then(|m| m.modified()).ok().and_then(|m| m.elapsed().ok()).is_some_and(|age| age > TAIL_FILE_KEEP);
+            if old && std::fs::remove_file(e.path()).is_ok() {
+                removed += 1;
+            }
+        }
+    }
+    let (bytes, lbytes): (u64, u64) = tm.pieces.iter().fold((0, 0), |(a, b), p| (a + p.bytes, b + p.light_bytes.unwrap_or(0)));
+    log::info!(
+        "chain tail: {written} piece(s) written, {} listed after segment {} (DAA {} to {}, {} KB full, {} KB light), {removed} old file(s) removed, {:.1} s",
+        tm.pieces.len(),
+        newest.index,
+        tm.pieces.first().map_or(newest.to.daa, |p| p.from.daa),
+        tm.pieces.last().map_or(newest.to.daa, |p| p.to.daa),
+        bytes / 1024,
+        lbytes / 1024,
+        t0.elapsed().as_secs_f64()
+    );
+    Ok(written)
+}
+
+impl ChainFiles {
+    /// The tail manifest one mirror serves, if well formed, for this network and — over HTTP —
+    /// signed by the publisher.
+    async fn tail_manifest_from(&self, base: &str) -> Result<TailManifest, String> {
+        let b = self.get_from(base, TAIL_MANIFEST_FILE, MAX_TAIL_MANIFEST_BYTES).await?;
+        let m = serde_json::from_slice::<TailManifest>(&b).map_err(|e| e.to_string())?;
+        m.check(&self.genesis, is_http(base), PUBLISHER_KEYS)?;
+        Ok(m)
+    }
+
+    /// The usable tail ([`usable_tail`]) against the current signed segment list, cached for
+    /// `TAIL_MANIFEST_TTL`. `None` while no mirror publishes a tail.
+    async fn tail_chain(&self) -> Option<Arc<Vec<TailPiece>>> {
+        if self.is_disabled() {
+            return None;
+        }
+        let mut held = self.tail.lock().await;
+        if let Some((at, c)) = held.as_ref()
+            && at.elapsed() < TAIL_MANIFEST_TTL
+        {
+            return Some(c.clone());
+        }
+        if self.tail_failed.lock().unwrap().is_some_and(|at| at.elapsed() < MANIFEST_RETRY) {
+            return held.as_ref().map(|(_, c)| c.clone());
+        }
+        let man = self.manifest().await?;
+        for base in &self.bases {
+            match self.tail_manifest_from(base).await {
+                Ok(tm) => {
+                    let chain = usable_tail(&man, &tm);
+                    let newest = man.segments.iter().map(|s| s.index).max().unwrap_or(0);
+                    if chain.is_empty() && tm.pieces.iter().any(|p| p.segment > newest + 1) {
+                        // The tail moved on past a segment published after our copy of the segment
+                        // list was fetched: fetch that list again on its next use.
+                        if let Some((at, _)) = self.manifest.lock().await.as_mut() {
+                            *at = std::time::Instant::now().checked_sub(MANIFEST_TTL).unwrap_or(*at);
+                        }
+                        log::debug!("chain tail: the tail continues a segment this engine has not seen listed yet; the segment list is fetched again");
+                    }
+                    let chain = Arc::new(chain);
+                    *held = Some((std::time::Instant::now(), chain.clone()));
+                    *self.tail_failed.lock().unwrap() = None;
+                    return Some(chain);
+                }
+                Err(e) => log::debug!("chain tail: manifest from {base} not used ({e})"),
+            }
+        }
+        *self.tail_failed.lock().unwrap() = Some(std::time::Instant::now());
+        held.as_ref().map(|(_, c)| c.clone())
+    }
+
+    /// One tail file's bytes, matching `sha256` and `bytes`, from the mirrors in order. Never
+    /// kept on disk: pieces are superseded by their segment within ~14 hours.
+    async fn fetch_tail_file(&self, name: &str, sha256: &str, bytes: u64) -> Result<Vec<u8>, String> {
+        let mut last = String::from("no mirrors configured");
+        for base in &self.bases {
+            match self.get_from(base, name, bytes.min(MAX_TAIL_PIECE_BYTES)).await {
+                Ok(b) => {
+                    if is_http(base) {
+                        self.bytes_downloaded.fetch_add(b.len() as u64, Ordering::Relaxed);
+                    }
+                    if b.len() as u64 == bytes && sha256_hex(&b) == sha256 {
+                        return Ok(b);
+                    }
+                    last = format!("{base} served a tail piece that does not match the tail manifest");
+                }
+                Err(e) => last = e,
+            }
+        }
+        Err(last)
+    }
+
+    /// Load one piece: its light form on an engine reading light files (when published), else
+    /// the full file; each checked against the manifest like a segment (count, last block).
+    async fn load_piece(&self, p: &TailPiece) -> Result<usize, String> {
+        let genesis = self.genesis;
+        let segment = p.segment;
+        let from = p.from.hash().ok_or("bad start hash")?;
+        let to = p.to.hash().ok_or("bad end hash")?;
+        let mut seg: Option<Loaded> = None;
+        if self.light_enabled()
+            && let (Some(name), Some(sha), Some(n)) = (p.light_file.as_deref(), p.light_sha256.as_deref(), p.light_bytes)
+        {
+            let got = async {
+                let bytes = self.fetch_tail_file(name, sha, n).await?;
+                let g = genesis.as_bytes();
+                let l = tokio::task::spawn_blocking(move || light::LightSegment::parse(&bytes, &g, segment)).await.map_err(|e| e.to_string())??;
+                let last = l.block(l.len().saturating_sub(1)).and_then(|b| b.hash).map(RpcHash::from_bytes);
+                if l.len() as u64 != p.blocks || last != Some(to) {
+                    return Err("light piece does not match the tail manifest".to_string());
+                }
+                Ok::<_, String>(l)
+            }
+            .await;
+            match got {
+                Ok(l) => {
+                    let pos = (0..l.len()).filter(|&i| l.keeps_hash(i)).filter_map(|i| Some((RpcHash::from_bytes(l.block(i)?.hash?), i))).collect();
+                    seg = Some(Loaded {
+                        index: segment,
+                        from,
+                        to,
+                        from_daa: p.from.daa,
+                        to_daa: p.to.daa,
+                        light: Some(l),
+                        to_frontier: p.to.frontier_state(),
+                        body: Vec::new(),
+                        offsets: Vec::new(),
+                        pos,
+                        used_ms: AtomicU64::new(self.now_ms()),
+                    });
+                }
+                Err(e) => log::warn!("chain tail: light piece {}/{} not used ({e}); reading the full piece", p.segment, p.piece),
+            }
+        }
+        let seg = match seg {
+            Some(s) => s,
+            None => {
+                let bytes = self.fetch_tail_file(&p.file, &p.sha256, p.bytes).await?;
+                let (body, idx) = tokio::task::spawn_blocking(move || {
+                    let (body, n) = segment_body(&bytes, &genesis, segment)?;
+                    let idx = index_body(&body, n)?;
+                    Ok::<_, String>((body, idx))
+                })
+                .await
+                .map_err(|e| e.to_string())??;
+                if idx.len() as u64 != p.blocks || idx.last().map(|b| b.0) != Some(to) {
+                    return Err("tail piece content does not match the tail manifest".into());
+                }
+                Loaded {
+                    index: segment,
+                    from,
+                    to,
+                    from_daa: p.from.daa,
+                    to_daa: p.to.daa,
+                    light: None,
+                    to_frontier: p.to.frontier_state(),
+                    pos: idx.iter().enumerate().map(|(i, b)| (b.0, i)).collect(),
+                    offsets: idx.iter().map(|b| b.2).collect(),
+                    body,
+                    used_ms: AtomicU64::new(self.now_ms()),
+                }
+            }
+        };
+        let n = seg.len();
+        let seg = Arc::new(seg);
+        let mut held = self.tail_loaded.lock().unwrap();
+        held.retain(|s| !(s.from == seg.from && s.to == seg.to));
+        held.push_back(seg.clone());
+        while held.len() > TAIL_HELD {
+            let Some(lru) =
+                held.iter().enumerate().filter(|(_, s)| !Arc::ptr_eq(s, &seg)).min_by_key(|(_, s)| s.used_ms.load(Ordering::Relaxed)).map(|(i, _)| i)
+            else {
+                break;
+            };
+            held.remove(lru);
+        }
+        self.tail_pieces_loaded.fetch_add(1, Ordering::Relaxed);
+        Ok(n)
+    }
+
+    /// Load, in the background, the tail pieces a page ending at DAA `daa` will read next: those
+    /// ending above it and starting within the segment read-ahead reach, at most
+    /// `TAIL_READ_AHEAD`. A wallet deep in history fetches no tail; one at the tip neither (the
+    /// tail ends ten minutes below it).
+    async fn prefetch_tail(self: &Arc<Self>, daa: u64) {
+        let Some(chain) = self.tail_chain().await else { return };
+        let reach = daa.saturating_add(READ_AHEAD_SEGMENTS as u64 * SEGMENT_DAA);
+        let wanted: Vec<TailPiece> = chain.iter().filter(|p| p.to.daa > daa && p.from.daa <= reach).take(TAIL_READ_AHEAD).cloned().collect();
+        for p in wanted {
+            let (Some(from), Some(to)) = (p.from.hash(), p.to.hash()) else { continue };
+            let skip = {
+                let held = self.tail_loaded.lock().unwrap();
+                let mut loading = self.tail_loading.lock().unwrap();
+                held.iter().any(|s| s.from == from && s.to == to) || !loading.insert((p.segment, p.piece))
+            };
+            if skip {
+                continue;
+            }
+            let me = self.clone();
+            tokio::spawn(async move {
+                let t0 = std::time::Instant::now();
+                let r = me.load_piece(&p).await;
+                me.tail_loading.lock().unwrap().remove(&(p.segment, p.piece));
+                match r {
+                    Ok(n) => log::debug!("chain tail: piece {}/{} ready: {n} blocks, {} ms", p.segment, p.piece, t0.elapsed().as_millis()),
+                    Err(e) => log::warn!("chain tail: piece {}/{} not used ({e}); the node serves that range", p.segment, p.piece),
+                }
+            });
+        }
     }
 }
 
@@ -2594,6 +3160,196 @@ mod tests {
         insert_bounded(&mut l2, mk(99, 0), LOADED_SEGMENTS);
         assert!(held(&l2).contains(&99));
         assert_eq!(l2.len(), LOADED_SEGMENTS);
+    }
+
+    /// A boundary with a real (parseable) frontier, for the tail tests.
+    fn tail_bnd(x: u8, daa: u64, size: u64) -> Boundary {
+        Boundary::from_frontier(&RpcHash::from_bytes([x; 32]), daa, &kaspa_shielded_core::tree::FrontierState { size, leaf: Some([x; 32]), ommers: vec![[x ^ 0x55; 32]] })
+    }
+
+    fn tail_piece(segment: u64, piece: u32, from: &Boundary, to: &Boundary) -> TailPiece {
+        TailPiece {
+            segment,
+            piece,
+            file: format!("tail-{segment}-{piece}.zks"),
+            sha256: "ab".repeat(32),
+            bytes: 10,
+            blocks: 3,
+            light_file: None,
+            light_sha256: None,
+            light_bytes: None,
+            from: from.clone(),
+            to: to.clone(),
+        }
+    }
+
+    /// Only pieces that chain, frontier for frontier, from the newest signed segment end are used,
+    /// in order; a piece of a published segment, a gap, a changed frontier or a piece outside its
+    /// grid ends the usable tail.
+    #[test]
+    fn the_tail_is_used_only_where_it_chains_from_the_newest_segment_end() {
+        let s8 = 8 * SEGMENT_DAA;
+        let end7 = tail_bnd(1, s8 - 5, 100);
+        let mut m = manifest_for_test();
+        m.segments[0].to = end7.clone();
+        let (b2, b3, b4) = (tail_bnd(2, s8 + 800, 110), tail_bnd(3, s8 + 1700, 120), tail_bnd(4, s8 + 2600, 125));
+        let mut tm = TailManifest::new(&RpcHash::from_bytes([9; 32]));
+        // Listed out of order, with a piece of the published segment 7 the client must skip.
+        tm.pieces = vec![tail_piece(8, 1, &b2, &b3), tail_piece(7, 47, &tail_bnd(9, s8 - 900, 90), &end7), tail_piece(8, 0, &end7, &b2), tail_piece(8, 2, &b3, &b4)];
+        let got = usable_tail(&m, &tm);
+        assert_eq!(got.iter().map(|p| (p.segment, p.piece)).collect::<Vec<_>>(), vec![(8, 0), (8, 1), (8, 2)]);
+        // The same block with another frontier does not continue the chain.
+        let mut forged = b3.clone();
+        forged.size += 1;
+        tm.pieces[3] = tail_piece(8, 2, &forged, &b4);
+        assert_eq!(usable_tail(&m, &tm).len(), 2, "a piece whose start frontier differs ends the tail");
+        // A gap (piece 1 missing) leaves only piece 0.
+        tm.pieces.retain(|p| p.piece != 1);
+        assert_eq!(usable_tail(&m, &tm).len(), 1);
+        // A piece whose end lies past its own grid point is refused.
+        let mut tm2 = TailManifest::new(&RpcHash::from_bytes([9; 32]));
+        tm2.pieces = vec![tail_piece(8, 0, &end7, &tail_bnd(2, s8 + 901, 110))];
+        assert!(usable_tail(&m, &tm2).is_empty());
+        // Nothing starts at the newest segment end: nothing is used.
+        let mut tm3 = TailManifest::new(&RpcHash::from_bytes([9; 32]));
+        tm3.pieces = vec![tail_piece(8, 1, &b2, &b3)];
+        assert!(usable_tail(&m, &tm3).is_empty());
+    }
+
+    /// The tail manifest is signed like the segment manifest: over HTTP only the publisher key
+    /// verifies it, and the signature binds every piece.
+    #[test]
+    fn the_tail_manifest_signature_binds_its_pieces() {
+        let g = RpcHash::from_bytes([9; 32]);
+        let kp = secp256k1::Keypair::new(secp256k1::SECP256K1, &mut secp256k1::rand::thread_rng());
+        let pk = kp.x_only_public_key().0.to_string();
+        let mut tm = TailManifest::new(&g);
+        tm.pieces = vec![tail_piece(8, 0, &tail_bnd(1, 10, 1), &tail_bnd(2, 20, 2))];
+        assert!(tm.check(&g, true, &[pk.as_str()]).is_err(), "unsigned is refused over HTTP");
+        assert!(tm.check(&g, false, &[]).is_ok(), "a local directory needs no signature");
+        tm.sign(&kp);
+        let back: TailManifest = serde_json::from_slice(&serde_json::to_vec_pretty(&tm).unwrap()).unwrap();
+        back.check(&g, true, &[pk.as_str()]).expect("signed by the publisher");
+        assert!(back.check(&g, true, PUBLISHER_KEYS).is_err(), "a test key is not the publisher's");
+        let mut t = back.clone();
+        t.pieces[0].sha256 = "cd".repeat(32);
+        assert!(t.check(&g, true, &[pk.as_str()]).is_err(), "a swapped file hash");
+        let mut t = back.clone();
+        t.pieces[0].to.size += 1;
+        assert!(t.check(&g, true, &[pk.as_str()]).is_err(), "a changed frontier");
+        assert!(back.check(&RpcHash::from_bytes([8; 32]), false, &[]).is_err(), "another network");
+        let mut t = back;
+        t.piece_daa = 600;
+        assert!(t.check(&g, false, &[]).is_err(), "another piece width");
+    }
+
+    /// End to end from a mirror directory: the tail manifest is read against the segment list,
+    /// pieces are fetched and checked, and pages run from the newest segment end through the
+    /// pieces exactly as `GetShieldedBlocks` would, adopting each piece's signed frontier at its
+    /// end; a light engine reads the light pieces. A piece whose bytes differ is not used.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pages_run_from_the_newest_segment_through_the_tail_pieces() {
+        let g = RpcHash::from_bytes([9; 32]);
+        let dir = std::env::temp_dir().join(format!("cf-tail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let s8 = 8 * SEGMENT_DAA;
+        // Blocks with distinct hashes 1..=600 (the hash is the index), DAA s8 + i.
+        let blocks: Vec<RpcShieldedChainBlock> = (0..600u32)
+            .map(|i| {
+                let mut b = block((i % 7) as u8, (i % 3) as usize, (i % 4) as usize);
+                let mut h = [0u8; 32];
+                h[..4].copy_from_slice(&(i + 1).to_le_bytes());
+                h[31] = 0xcd;
+                b.hash = RpcHash::from_bytes(h);
+                b.blue_score = 10_000 + i as u64;
+                b.daa_score = s8 + i as u64;
+                b
+            })
+            .collect();
+        let end7 = tail_bnd(0xab, s8 - 1, 100);
+        let mut m = manifest_for_test();
+        m.segments[0].to = end7.clone();
+        std::fs::write(dir.join(MANIFEST_FILE), serde_json::to_vec(&m).unwrap()).unwrap();
+        let bnd_at = |i: usize, size: u64| Boundary::from_frontier(&blocks[i].hash, blocks[i].daa_score, &kaspa_shielded_core::tree::FrontierState { size, leaf: Some([i as u8; 32]), ommers: vec![] });
+        let mut tm = TailManifest::new(&g);
+        let mut from = end7.clone();
+        for (piece, range) in [(0u32, 0..250usize), (1, 250..600)] {
+            let part = &blocks[range.clone()];
+            let to = bnd_at(range.end - 1, 100 + range.end as u64);
+            let bytes = encode_segment(&g, 8, part);
+            let light = light_file_of(&g, 8, part).unwrap();
+            let (file, lfile) = (format!("tail-8-{piece}.zks"), format!("tlg-8-{piece}.zkl"));
+            std::fs::write(dir.join(&file), &bytes).unwrap();
+            std::fs::write(dir.join(&lfile), &light).unwrap();
+            tm.pieces.push(TailPiece {
+                segment: 8,
+                piece,
+                file,
+                sha256: sha256_hex(&bytes),
+                bytes: bytes.len() as u64,
+                blocks: part.len() as u64,
+                light_file: Some(lfile),
+                light_sha256: Some(sha256_hex(&light)),
+                light_bytes: Some(light.len() as u64),
+                from: from.clone(),
+                to: to.clone(),
+            });
+            from = to;
+        }
+        std::fs::write(dir.join(TAIL_MANIFEST_FILE), serde_json::to_vec(&tm).unwrap()).unwrap();
+
+        // A daemon (full pieces).
+        let cf = ChainFiles::new(&dir.display().to_string(), g);
+        cf.note_sink(1 << 40);
+        let chain = cf.tail_chain().await.expect("a tail");
+        assert_eq!(chain.len(), 2);
+        let low = end7.hash().unwrap();
+        assert!(cf.page(low, 100).is_none(), "nothing loaded yet: the node serves it");
+        cf.prefetch_tail(end7.daa).await;
+        for _ in 0..200 {
+            if cf.tail_loaded.lock().unwrap().len() == 2 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(cf.tail_loaded.lock().unwrap().len(), 2, "both pieces read ahead");
+        assert!(cf.covers(&low));
+        let p = cf.page(low, 1000).unwrap();
+        assert_eq!(p.blocks.len(), 250, "the first piece, ending at its end");
+        assert!(p.blocks.iter().zip(&blocks).all(|(a, b)| blocks_digest(std::slice::from_ref(a)) == blocks_digest(std::slice::from_ref(b))), "exactly the node's blocks");
+        assert_eq!(cf.frontier_at(&blocks[249].hash).map(|f| f.size), Some(350), "the signed frontier at the piece's end");
+        let p = cf.page(blocks[249].hash, 1000).unwrap();
+        assert_eq!(p.blocks.first().map(|b| b.hash), Some(blocks[250].hash), "the next piece continues after it");
+        assert_eq!(p.blocks.len(), 350);
+        let p = cf.page(blocks[399].hash, 10).unwrap();
+        assert_eq!(p.blocks.iter().map(|b| b.hash).collect::<Vec<_>>(), blocks[400..410].iter().map(|b| b.hash).collect::<Vec<_>>(), "a cursor inside a piece");
+        assert!(cf.page(blocks[599].hash, 10).is_none(), "past the tail: the node");
+        assert_eq!(cf.stats().tail_pages, 3);
+        assert_eq!(cf.stats().tail_pieces_loaded, 2);
+        cf.disable("test");
+        assert!(cf.tail_loaded.lock().unwrap().is_empty(), "a disable drops the pieces too");
+
+        // A device engine reads the light pieces: pages end at kept hashes, the last block kept.
+        let cf = ChainFiles::new(&dir.display().to_string(), g);
+        cf.set_light(true);
+        cf.note_sink(1 << 40);
+        let chain = cf.tail_chain().await.unwrap();
+        cf.load_piece(&chain[0]).await.unwrap();
+        let (p, light) = cf.page_ext(low, 1000).unwrap();
+        assert!(light);
+        assert_eq!(p.blocks.len(), 250);
+        assert_eq!(p.blocks[249].hash, blocks[249].hash);
+        assert_eq!(cf.align_limit(&blocks[130].hash, blocks[130].daa_score), Some(69), "a stranded cursor realigns on the node");
+
+        // A piece whose bytes differ from the manifest is refused.
+        std::fs::write(dir.join("tail-8-1.zks"), b"poisoned").unwrap();
+        std::fs::write(dir.join("tlg-8-1.zkl"), b"poisoned").unwrap();
+        let cf = ChainFiles::new(&dir.display().to_string(), g);
+        let chain = cf.tail_chain().await.unwrap();
+        assert!(cf.load_piece(&chain[1]).await.is_err());
+        assert!(cf.load_piece(&chain[0]).await.is_ok());
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     fn manifest_for_test() -> Manifest {
