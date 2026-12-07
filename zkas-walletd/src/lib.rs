@@ -11156,7 +11156,13 @@ async fn sync_one_wallet(state: Arc<AppState>, token: String, w: Wallet, chain_l
     if token != CHAIN_TREE_TOKEN && !e.db.poisoned() {
         if e.caught_up || !e.preview_roll.is_empty() {
             e.lookahead.clear();
-        } else if e.lookahead_at.is_none_or(|t| t.elapsed() >= LOOKAHEAD_EVERY) {
+        } else {
+            // The mempool preview is refreshed only for wallets at the tip (`mempool_loop`), so a
+            // wallet that fell behind would keep its last figure, and a transaction in it that has
+            // since been mined would be counted again by the lookahead.
+            e.mempool = Preview::default();
+        }
+        if !e.caught_up && e.preview_roll.is_empty() && e.lookahead_at.is_none_or(|t| t.elapsed() >= LOOKAHEAD_EVERY) {
             e.lookahead_at = Some(std::time::Instant::now());
             let resume = e.lookahead_resume();
             let from_daa = (e.lookahead_floor() + 1).max(chain_len.saturating_sub(LOOKAHEAD_DAA));
