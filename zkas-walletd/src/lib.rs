@@ -18038,8 +18038,14 @@ pub fn set_scan_threads(n: usize) {
 /// Every core this device has, whatever cpuset the calling thread is in right now (see
 /// [`scan_pool`]): the larger of the configured processor count and the current affinity.
 pub fn device_cpus() -> usize {
-    let conf = unsafe { libc::sysconf(libc::_SC_NPROCESSORS_CONF) };
-    let conf = if conf > 0 { conf as usize } else { 0 };
+    // sysconf is Unix-only; elsewhere (Windows) the current affinity is the count.
+    #[cfg(unix)]
+    let conf = match unsafe { libc::sysconf(libc::_SC_NPROCESSORS_CONF) } {
+        n if n > 0 => n as usize,
+        _ => 0,
+    };
+    #[cfg(not(unix))]
+    let conf = 0usize;
     conf.max(std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1)).max(1)
 }
 
