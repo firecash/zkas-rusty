@@ -639,7 +639,40 @@ pub struct Engine {
     /// when the payment is submitted (`mark_sent`), so its history row names the recipient and
     /// memo once mined. A few at most: a payment the user did not confirm is simply replaced.
     prepared_known: std::collections::VecDeque<([u8; 32], kaspa_shielded_core::walletdb::KnownDetails)>,
+    /// A wallet that is BEHIND has no unsettled-margin preview (that is built only when a page
+    /// reaches the margin), so a payment mined while it catches up stayed invisible until the
+    /// scan got there. This is walletd's lookahead: the newest [`LOOKAHEAD_DAA`] of the chain
+    /// ABOVE the cursor, trial-decrypted block by block into pending in/out. Never ingested,
+    /// never spendable, not persisted; an entry stops counting once the scan passes its block,
+    /// and the look is emptied when a page reaches the margin (the margin preview takes over).
+    look: Lookahead,
 }
+
+/// One chain block of a behind wallet's look at the tip (walletd `LookaheadEntry`).
+#[derive(Clone)]
+struct LookEntry {
+    hash: [u8; 32],
+    blue_score: u64,
+    daa_score: u64,
+    preview: Preview,
+}
+
+#[derive(Default)]
+struct Lookahead {
+    entries: std::collections::VecDeque<LookEntry>,
+    /// The sink blue score the look last saw: entries `TIP_MARGIN` below it are settled.
+    sink: u64,
+}
+
+/// How far below the tip (DAA) a behind wallet looks for payments it has not reached yet
+/// (walletd `LOOKAHEAD_DAA`, ~1 hour).
+pub const LOOKAHEAD_DAA: u64 = 3_600;
+/// Blocks in one gateway page (its maximum): the look keeps one page more than the window.
+const LOOKAHEAD_PAGE: u64 = 1_000;
+/// Witness work a scan receipt may cost at export (Sinsemilla appends: leaves to climb times
+/// the live witnesses plus the lagging tree; ~0.1 ms each in wasm). A wallet whose coins are
+/// further behind than this is moved without a receipt and scans for itself.
+pub const RECEIPT_MAX_APPENDS: u64 = 400_000;
 
 /// Blocks decoded and trial-decrypted per batch (walletd's page size).
 const INGEST_CHUNK: usize = 1_000;
@@ -693,7 +726,7 @@ impl Engine {
         let fs = b.frontier()?;
         let mut db = WalletDb::from_fvk(&fvk).ok_or("not a valid full viewing key")?;
         db.apply_frontier(&fs).ok_or("the boundary frontier does not build a tree")?;
-        Ok(Engine { db, low: h32_hex(&b.block)?, scanned: b.daa, birthday, hash_every_leaf: false, unsettled: Preview::default(), unsettled_nfs: Default::default(), mempool: Preview::default(), anchor: None, prepared_known: Default::default() , reserved: Vec::new() })
+        Ok(Engine { db, low: h32_hex(&b.block)?, scanned: b.daa, birthday, hash_every_leaf: false, unsettled: Preview::default(), unsettled_nfs: Default::default(), mempool: Preview::default(), anchor: None, prepared_known: Default::default() , reserved: Vec::new(), look: Lookahead::default() })
     }
 
     pub fn restore_from(fvk_hex: &str, bytes: &[u8]) -> Result<Engine, String> {
@@ -708,7 +741,7 @@ impl Engine {
         let len = r.u64()? as usize;
         let body = r.take(len)?;
         let db = WalletDb::from_checkpoint_fvk(&fvk, body).ok_or("checkpoint does not restore for this key")?;
-        Ok(Engine { db, low, scanned, birthday, hash_every_leaf: false, unsettled: Preview::default(), unsettled_nfs: Default::default(), mempool: Preview::default(), anchor: None, prepared_known: Default::default() , reserved: Vec::new() })
+        Ok(Engine { db, low, scanned, birthday, hash_every_leaf: false, unsettled: Preview::default(), unsettled_nfs: Default::default(), mempool: Preview::default(), anchor: None, prepared_known: Default::default() , reserved: Vec::new(), look: Lookahead::default() })
     }
 
     /// A wallet adopted from a wallet service's scan receipt (`GET /api/wallet/scan-receipt`)
@@ -733,7 +766,7 @@ impl Engine {
         if db.size() != fs.size || db.anchor() != node_anchor {
             return Err("this receipt's commitment tree does not match the chain at the block it resumes from".into());
         }
-        Ok(Engine { db, low: h32_hex(&b.block)?, scanned: meta.scanned_daa, birthday, hash_every_leaf: false, unsettled: Preview::default(), unsettled_nfs: Default::default(), mempool: Preview::default(), anchor: None, prepared_known: Default::default() , reserved: Vec::new() })
+        Ok(Engine { db, low: h32_hex(&b.block)?, scanned: meta.scanned_daa, birthday, hash_every_leaf: false, unsettled: Preview::default(), unsettled_nfs: Default::default(), mempool: Preview::default(), anchor: None, prepared_known: Default::default() , reserved: Vec::new(), look: Lookahead::default() })
     }
 
     /// See [`Engine::hash_every_leaf`].
@@ -958,8 +991,143 @@ impl Engine {
             self.unsettled_nfs = nfs;
             // A send whose nullifier never appeared within the expiry was lost: its notes return.
             self.db.reclaim_expired(self.scanned, PENDING_SPEND_EXPIRY_DAA);
+            // The margin preview covers these blocks now: the look would count them twice.
+            self.look.entries.clear();
+        } else {
+            // Behind (a whole page ingested, more to come): what the margin and the mempool showed
+            // when the wallet was last at the tip is stale, and some of it is ingested now — counted
+            // in the balance AND as pending. Both are taken again at the tip (walletd drops its
+            // mempool figure the same way); meanwhile the look shows what is arriving.
+            self.unsettled = Preview::default();
+            self.unsettled_nfs.clear();
+            self.mempool = Preview::default();
         }
         serde_json::to_string(&Ingested { ingested: n, low: self.low(), scanned: self.scanned, at_margin, sink_blue_score: sink }).map_err(|e| e.to_string())
+    }
+
+    /// What the look adds to pending in/out now: the blocks the scan has not ingested yet.
+    fn look_pending(&self) -> Preview {
+        let mut p = Preview::default();
+        for e in self.look.entries.iter().filter(|e| e.daa_score > self.scanned) {
+            p.add(e.preview);
+        }
+        p
+    }
+
+    /// Where the next look resumes: the newest held block that is settled (`TIP_MARGIN` below
+    /// the sink last seen), or `None` to place a fresh start (walletd `lookahead_resume`).
+    pub fn look_resume(&self) -> Option<String> {
+        let settled = self.look.sink.checked_sub(TIP_MARGIN)?;
+        self.look.entries.iter().rev().find(|e| e.blue_score <= settled && e.hash != [0u8; 32]).map(|e| hex::encode(e.hash))
+    }
+
+    /// Fold in a gateway page the page read with `after=after_hex` for the look (walletd
+    /// `lookahead_apply`). When `after` is a block the look holds, what followed it is replaced
+    /// by the page; otherwise (a fresh start, or the wallet ingested past it) the page replaces
+    /// everything. Blocks already held keep their preview (matched by hash, so a reorged block
+    /// is never reused); new ones are trial-decrypted. Nothing is ingested: the tree, the
+    /// cursor, the balance and the spendable amount are untouched. Then every block the scan has
+    /// ingested, and every block older than the window below `tip_daa`, is dropped.
+    pub fn look_page(&mut self, bytes: &[u8], after_hex: &str, tip_daa: u64) -> Result<String, String> {
+        let (sink, reorged, blocks) = parse_page(bytes)?;
+        if reorged {
+            self.look.entries.clear();
+            return Ok(serde_json::json!({ "reorged": true, "blocks": 0, "held": 0 }).to_string());
+        }
+        let after = h32_hex(after_hex)?;
+        let mut known: std::collections::HashMap<[u8; 32], Preview> = self.look.entries.iter().map(|e| (e.hash, e.preview)).collect();
+        match self.look.entries.iter().position(|e| e.hash == after) {
+            Some(i) => self.look.entries.truncate(i + 1),
+            None => self.look.entries.clear(),
+        }
+        if sink > 0 {
+            self.look.sink = sink;
+        }
+        for b in &blocks {
+            let preview = match known.remove(&b.hash) {
+                Some(p) if b.hash != [0u8; 32] => p,
+                // Already ingested: it counts for nothing, and is kept only as a resume point.
+                _ if b.daa_score <= self.scanned => Preview::default(),
+                _ => {
+                    let (cb, compact) = decode(b).map_err(|e| format!("block {}: {e}", hex::encode(b.hash)))?;
+                    let cbp: Vec<_> = cb.iter().map(|(d, v, _)| (d.clone(), *v)).collect();
+                    self.db.preview_block_compact(&cbp, &compact)
+                }
+            };
+            self.look.entries.push_back(LookEntry { hash: b.hash, blue_score: b.blue_score, daa_score: b.daa_score, preview });
+        }
+        let floor = self.scanned;
+        let oldest = tip_daa.saturating_sub(LOOKAHEAD_DAA + LOOKAHEAD_PAGE);
+        // The newest ingested-or-old entry stays as the resume point; the rest below it carries
+        // no pending value.
+        if let Some(i) = self.look.entries.iter().rposition(|e| e.daa_score <= floor || e.daa_score < oldest) {
+            self.look.entries.drain(..i);
+            // Kept only to resume from: a block that old is no longer "just arrived".
+            if let Some(e) = self.look.entries.front_mut() {
+                e.preview = Preview::default();
+            }
+        }
+        // Behind, the mempool figure is stale (walletd d0ed6810): a transaction mined since would
+        // be counted by the look and the mempool both. It is taken again at the tip.
+        self.mempool = Preview::default();
+        let p = self.look_pending();
+        Ok(serde_json::json!({
+            "reorged": false,
+            "blocks": blocks.len(),
+            "last": blocks.last().map(|b| hex::encode(b.hash)),
+            "full": blocks.len() as u64 >= LOOKAHEAD_PAGE,
+            "sink": sink,
+            "held": self.look.entries.len(),
+            "pending_in_sompi": p.incoming.to_string(),
+            "pending_out_sompi": p.outgoing.to_string(),
+        })
+        .to_string())
+    }
+
+    /// Forget the look (the wallet reached the tip, or the page stopped it).
+    pub fn look_clear(&mut self) {
+        self.look.entries.clear();
+    }
+
+    /// This wallet's scan as a portable receipt, in exactly the shape walletd's
+    /// `GET /api/wallet/scan-receipt` answers (`WalletDb::to_scan_receipt`): the notes, a live
+    /// witness for each and the tree frontier at the cursor, resuming at `scanned()` from block
+    /// `low()`. What moving a wallet out of this browser costs instead of a rescan from its
+    /// birthday. Nothing secret is in it (no nullifiers, no key).
+    ///
+    /// The witnesses are climbed to the tip of what was ingested first; that costs one
+    /// Sinsemilla append per leaf per live witness, so a wallet further behind than
+    /// [`RECEIPT_MAX_APPENDS`] answers an error, as does a coin witnessed only from its slice
+    /// (no leaf stream to build a witness from): the target then scans for itself.
+    pub fn scan_receipt(&mut self) -> Result<String, String> {
+        if self.db.notes().is_empty() && self.db.pending_spends().is_empty() {
+            self.db.compact_if_holding_nothing();
+        }
+        let size = self.db.size();
+        let upto = self.db.witnessed_upto().max(self.db.base_size());
+        if upto < size {
+            let work = (size - upto).saturating_mul(self.db.notes().len() as u64 + 1);
+            if work > RECEIPT_MAX_APPENDS {
+                return Err(format!("the coins' witnesses are {} leaves behind; too far to climb for a receipt", size - upto));
+            }
+            self.db.advance_witnesses(size);
+        }
+        while let Some(p) = self.db.next_note_needing_witness() {
+            if !self.db.install_witness(p, size) {
+                break;
+            }
+        }
+        let bytes = self.db.to_scan_receipt(genesis(), self.scanned)?;
+        Ok(serde_json::json!({
+            "receipt": hex::encode(&bytes),
+            "bytes": bytes.len(),
+            "notes": self.db.notes().len(),
+            "scannedDaa": self.scanned,
+            "anchorLeaves": size,
+            "lowBlock": self.low(),
+            "genesis": hex::encode(genesis()),
+        })
+        .to_string())
     }
 }
 
@@ -1042,6 +1210,25 @@ impl Engine {
     pub fn ingest_page_until(&mut self, bytes: &[u8], stop_hex: &str) -> Result<String, JsValue> {
         let stop: [u8; 32] = hex::decode(stop_hex.trim()).ok().and_then(|v| v.try_into().ok()).ok_or_else(|| err("stop must be a 32-byte block hash"))?;
         self.page_until(bytes, Some(stop)).map_err(err)
+    }
+
+    /// A gateway page read for the look at the tip (see [`Engine::look_page`]).
+    pub fn lookahead_page(&mut self, bytes: &[u8], after_hex: &str, tip_daa: u64) -> Result<String, JsValue> {
+        self.look_page(bytes, after_hex, tip_daa).map_err(err)
+    }
+
+    /// Where the next look resumes (see [`Engine::look_resume`]).
+    pub fn lookahead_resume(&self) -> Option<String> {
+        self.look_resume()
+    }
+
+    pub fn lookahead_clear(&mut self) {
+        self.look_clear();
+    }
+
+    /// This wallet's scan receipt (see [`Engine::scan_receipt`]), JSON as walletd answers it.
+    pub fn export_receipt(&mut self) -> Result<String, JsValue> {
+        self.scan_receipt().map_err(err)
     }
 
     /// This wallet's tree frontier at `low()`, as the gateway's /tree answers it — for the
@@ -1744,8 +1931,10 @@ impl Engine {
             history: self.db.history().len(),
             spendable_sompi: self.spendable().to_string(),
             maturing_sompi: self.db.balance().saturating_sub(self.spendable()).to_string(),
-            pending_in_sompi: (self.unsettled.incoming + self.mempool.incoming).to_string(),
-            pending_out_sompi: (self.unsettled.outgoing + self.mempool.outgoing).to_string(),
+            // Plus, for a wallet that is behind, what the newest blocks above its cursor carry
+            // (the look; empty whenever the margin preview is live).
+            pending_in_sompi: (self.unsettled.incoming + self.mempool.incoming + self.look_pending().incoming).to_string(),
+            pending_out_sompi: (self.unsettled.outgoing + self.mempool.outgoing + self.look_pending().outgoing).to_string(),
             pending_change_sompi: self.db.pending_change().to_string(),
             spend_ready: self.anchor.is_some(),
         })
@@ -2221,6 +2410,25 @@ mod send_tests {
         assert!(Engine::from_receipt(&stranger, &receipt, &serde_json::to_string(&node).unwrap(), 900).is_err());
     }
 
+    /// A funded browser wallet's own receipt carries its coins, witnessed at the cursor, and is
+    /// adopted with the same balance; a coin's witness the wallet never climbed is climbed first.
+    #[test]
+    fn a_funded_browser_wallet_exports_a_receipt_with_its_coins() {
+        let sk = [28u8; 32];
+        let (mut e, _) = funded(sk);
+        let r: serde_json::Value = serde_json::from_str(&e.scan_receipt().unwrap()).unwrap();
+        assert_eq!(r["notes"], 6);
+        let bytes = hex::decode(r["receipt"].as_str().unwrap()).unwrap();
+        let fs = e.db.tip_frontier_state().unwrap();
+        let node = Boundary { block: e.low(), daa: e.scanned(), size: fs.size, leaf: hex::encode(fs.leaf.unwrap()), ommers: fs.ommers.iter().map(hex::encode).collect() };
+        let fvk = hex::encode(e.db.fvk().to_bytes());
+        let got = Engine::from_receipt(&fvk, &bytes, &serde_json::to_string(&node).unwrap(), 0).unwrap();
+        assert_eq!(got.db.balance(), e.db.balance());
+        assert_eq!(got.db.notes().len(), 6);
+        let (db, _) = WalletDb::from_scan_receipt(sk, genesis(), &bytes).expect("walletd's importer takes it");
+        assert_eq!(db.balance(), e.db.balance());
+    }
+
     /// Several payees in one browser payment, and private sends (not readable back from the seed).
     #[test]
     fn a_browser_payment_pays_several_and_can_be_private() {
@@ -2612,7 +2820,7 @@ mod wasm_prover_fixture {
         for b in 0..4u8 {
             db.ingest_block(&[(derive_coinbase_note_desc(mine, &[b, 3, 3]), 500_000_000)], &[]);
         }
-        let e = Engine { db, low: [1; 32], scanned: 1000, birthday: 0, hash_every_leaf: false, unsettled: Preview::default(), unsettled_nfs: Default::default(), mempool: Preview::default(), anchor: None, prepared_known: Default::default() , reserved: Vec::new() };
+        let e = Engine { db, low: [1; 32], scanned: 1000, birthday: 0, hash_every_leaf: false, unsettled: Preview::default(), unsettled_nfs: Default::default(), mempool: Preview::default(), anchor: None, prepared_known: Default::default() , reserved: Vec::new(), look: Lookahead::default() };
         let fs = e.db.tip_frontier_state().unwrap();
         let boundary = Boundary { block: hex::encode([78u8; 32]), daa: 1000, size: fs.size, leaf: hex::encode(fs.leaf.unwrap()), ommers: fs.ommers.iter().map(hex::encode).collect() };
         std::fs::write(format!("{dir}/checkpoint.bin"), e.checkpoint()).unwrap();
@@ -2804,5 +3012,173 @@ mod light_tests {
         // The full segment then finds the coin.
         e.ingest(&blocks, None).unwrap();
         assert_eq!(e.db.notes().len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod look_tests {
+    //! The behind wallet's look at the tip, and the scan receipt it can now export.
+    use super::*;
+    use kaspa_shielded_core::wallet::scan::address_bytes_from_seed;
+    use std::io::Write;
+
+    fn h(n: u64) -> [u8; 32] {
+        let mut b = [0u8; 32];
+        b[..8].copy_from_slice(&n.to_le_bytes());
+        b[31] = 0xAB;
+        b
+    }
+
+    /// A chain block at `daa` (blue score = daa), one coinbase output of `value` to `to`.
+    fn block(daa: u64, to: [u8; 43], value: u64) -> Vec<u8> {
+        let mut o = Vec::new();
+        o.extend_from_slice(&h(daa));
+        o.extend_from_slice(&daa.to_le_bytes());
+        o.extend_from_slice(&daa.to_le_bytes());
+        o.extend_from_slice(&(1_700_000_000_000u64 + daa).to_le_bytes());
+        o.extend_from_slice(&h(daa ^ 0xFFFF));
+        o.extend_from_slice(&1u32.to_le_bytes());
+        o.extend_from_slice(&43u16.to_le_bytes());
+        o.extend_from_slice(&to);
+        o.extend_from_slice(&value.to_le_bytes());
+        o.push(0);
+        o.extend_from_slice(&0u32.to_le_bytes());
+        o.extend_from_slice(&0u32.to_le_bytes());
+        o
+    }
+
+    fn page(sink: u64, reorged: bool, blocks: &[Vec<u8>]) -> Vec<u8> {
+        let mut raw = PAGE_MAGIC.to_vec();
+        raw.extend_from_slice(&genesis());
+        raw.extend_from_slice(&sink.to_le_bytes());
+        raw.push(reorged as u8);
+        raw.extend_from_slice(&(blocks.len() as u32).to_le_bytes());
+        for b in blocks {
+            raw.extend_from_slice(b);
+        }
+        let mut z = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        z.write_all(&raw).unwrap();
+        z.finish().unwrap()
+    }
+
+    fn other(n: u8) -> [u8; 43] {
+        address_bytes_from_seed([n; 32]).unwrap()
+    }
+
+    /// An engine whose cursor is at DAA `scanned`, holding nothing.
+    fn behind(sk: [u8; 32], scanned: u64) -> Engine {
+        let db = WalletDb::from_seed(sk).unwrap();
+        Engine { db, low: h(scanned), scanned, birthday: 0, hash_every_leaf: false, unsettled: Preview::default(), unsettled_nfs: Default::default(), mempool: Preview::default(), anchor: None, prepared_known: Default::default(), reserved: Vec::new(), look: Lookahead::default() }
+    }
+
+    fn st(e: &Engine) -> serde_json::Value {
+        serde_json::from_str(&e.status()).unwrap()
+    }
+
+    /// A payment mined above a behind wallet's cursor shows as pending in at once; the balance,
+    /// spendable and maturing are untouched; it stops counting once the scan passes its block.
+    #[test]
+    fn a_behind_wallet_sees_a_payment_above_its_cursor_as_pending_only() {
+        let sk = [61u8; 32];
+        let mine = address_bytes_from_seed(sk).unwrap();
+        let mut e = behind(sk, 1_000);
+        let blocks: Vec<_> = (5_000..5_010u64).map(|d| block(d, if d == 5_004 { mine } else { other(9) }, 250_000_000)).collect();
+        let r: serde_json::Value = serde_json::from_str(&e.look_page(&page(5_300, false, &blocks), &hex::encode(h(4_999)), 5_300).unwrap()).unwrap();
+        assert_eq!(r["blocks"], 10);
+        assert_eq!(r["pending_in_sompi"], "250000000");
+        let s = st(&e);
+        assert_eq!(s["pending_in_sompi"], "250000000");
+        assert_eq!(s["balance_sompi"], "0");
+        assert_eq!(s["spendable_sompi"], "0");
+        assert_eq!(s["maturing_sompi"], "0");
+        // The scan reaches the block: counted by the balance from now on, never twice.
+        e.scanned = 5_004;
+        assert_eq!(st(&e)["pending_in_sompi"], "0");
+    }
+
+    /// The next look resumes from the newest settled block, keeps the previews it holds (a block
+    /// read again is never counted twice), and a page that does not continue the look replaces it.
+    #[test]
+    fn the_look_resumes_from_its_newest_settled_block_without_counting_twice() {
+        let sk = [62u8; 32];
+        let mine = address_bytes_from_seed(sk).unwrap();
+        let mut e = behind(sk, 1_000);
+        assert_eq!(e.look_resume(), None, "nothing held: a fresh start");
+        let first: Vec<_> = (5_000..5_300u64).map(|d| block(d, if d == 5_010 { mine } else { other(9) }, 100)).collect();
+        e.look_page(&page(5_300, false, &first), &hex::encode(h(4_999)), 5_300).unwrap();
+        // Settled = at least TIP_MARGIN below the sink: block 5,100.
+        assert_eq!(e.look_resume(), Some(hex::encode(h(5_100))));
+        // The same blocks again after it, plus newer ones: still one payment.
+        let again: Vec<_> = (5_101..5_400u64).map(|d| block(d, if d == 5_350 { mine } else { other(9) }, 100)).collect();
+        e.look_page(&page(5_400, false, &again), &hex::encode(h(5_100)), 5_400).unwrap();
+        assert_eq!(st(&e)["pending_in_sompi"], "200", "5,010 kept, 5,350 added");
+        // A page after a block the look does not hold replaces everything.
+        let fresh: Vec<_> = (5_390..5_400u64).map(|d| block(d, other(9), 100)).collect();
+        e.look_page(&page(5_400, false, &fresh), &hex::encode(h(77)), 5_400).unwrap();
+        assert_eq!(st(&e)["pending_in_sompi"], "0");
+        // Blocks below the window are dropped.
+        let late: Vec<_> = (5_000..5_010u64).map(|d| block(d, mine, 100)).collect();
+        e.look_page(&page(20_000, false, &late), &hex::encode(h(4_999)), 20_000).unwrap();
+        assert!(e.look.entries.len() <= 1, "older than the window: nothing counts");
+        assert_eq!(st(&e)["pending_in_sompi"], "0");
+    }
+
+    /// A reorged page empties the look; a page that reaches the margin does too (the margin
+    /// preview covers those blocks), and a page that does not drops the stale margin and mempool.
+    #[test]
+    fn the_look_is_emptied_by_a_reorg_and_at_the_margin() {
+        let sk = [63u8; 32];
+        let mine = address_bytes_from_seed(sk).unwrap();
+        let mut e = behind(sk, 1_000);
+        let blocks: Vec<_> = (5_000..5_010u64).map(|d| block(d, mine, 100)).collect();
+        e.look_page(&page(5_300, false, &blocks), &hex::encode(h(4_999)), 5_300).unwrap();
+        assert_eq!(st(&e)["pending_in_sompi"], "1000");
+        let r: serde_json::Value = serde_json::from_str(&e.look_page(&page(5_300, true, &[]), &hex::encode(h(5_009)), 5_300).unwrap()).unwrap();
+        assert_eq!(r["reorged"], true);
+        assert_eq!(st(&e)["pending_in_sompi"], "0");
+
+        // A stale margin/mempool figure from the last time at the tip is dropped by a catch-up page.
+        e.look_page(&page(5_300, false, &blocks), &hex::encode(h(4_999)), 5_300).unwrap();
+        e.mempool = Preview { incoming: 7, outgoing: 0 };
+        e.unsettled = Preview { incoming: 5, outgoing: 0 };
+        let catchup: Vec<_> = (1_001..1_011u64).map(|d| block(d, other(9), 100)).collect();
+        e.low = h(1_000);
+        let r: serde_json::Value = serde_json::from_str(&e.page(&page(9_000, false, &catchup)).unwrap()).unwrap();
+        assert_eq!(r["at_margin"], false);
+        assert_eq!(st(&e)["pending_in_sompi"], "1000", "the look only: margin and mempool dropped");
+        // Reaching the margin: the look goes, the margin preview counts the payment once.
+        let tip: Vec<_> = (1_011..1_020u64).map(|d| block(d, if d == 1_015 { mine } else { other(9) }, 100)).collect();
+        let r: serde_json::Value = serde_json::from_str(&e.page(&page(1_100, false, &tip)).unwrap()).unwrap();
+        assert_eq!(r["at_margin"], true);
+        assert_eq!(e.look.entries.len(), 0);
+        assert_eq!(st(&e)["pending_in_sompi"], "100");
+    }
+
+    /// An empty wallet's receipt is walletd's format: walletd's importer (`from_scan_receipt_fvk`)
+    /// and this engine's (`from_receipt`) both take it, resuming at the cursor with the same tree.
+    #[test]
+    fn an_empty_browser_wallet_exports_a_receipt_both_importers_take() {
+        let sk = [64u8; 32];
+        let mut e = behind(sk, 1_000);
+        let blocks: Vec<_> = (1_001..1_301u64).map(|d| block(d, other(9), 100)).collect();
+        e.page(&page(9_000, false, &blocks)).unwrap();
+        assert_eq!(e.scanned(), 1_300);
+        let r: serde_json::Value = serde_json::from_str(&e.scan_receipt().unwrap()).unwrap();
+        assert_eq!(r["scannedDaa"], 1_300);
+        assert_eq!(r["lowBlock"], hex::encode(h(1_300)));
+        assert_eq!(r["anchorLeaves"], 300);
+        let bytes = hex::decode(r["receipt"].as_str().unwrap()).unwrap();
+        assert_eq!(r["bytes"], bytes.len());
+        let fvk = e.db.fvk().to_bytes();
+        let (db, meta) = WalletDb::from_scan_receipt_fvk(&fvk, genesis(), &bytes).expect("walletd's importer takes it");
+        assert_eq!(meta.scanned_daa, 1_300);
+        assert_eq!(db.size(), 300);
+        assert_eq!(db.anchor(), e.db.anchor());
+        let node = e.tip_frontier().unwrap();
+        let mut nb: serde_json::Value = serde_json::from_str(&node).unwrap();
+        nb["daa"] = 1_300.into();
+        let got = Engine::from_receipt(&hex::encode(fvk), &bytes, &nb.to_string(), 0).expect("the browser importer takes it");
+        assert_eq!(got.scanned(), 1_300);
+        assert_eq!(got.low(), hex::encode(h(1_300)));
     }
 }
