@@ -5643,8 +5643,9 @@ fn lookahead_enabled() -> bool {
 const LOOKAHEAD_EVERY_SLOW: std::time::Duration = std::time::Duration::from_secs(60);
 /// The tip read of `LookMode::Tiny` (2 minutes at one block per second).
 const LOOKAHEAD_TINY_DAA: u64 = 120;
-/// `LookMode::Tiny` runs only while the catch-up still needs at least this long on this link.
-const LOOKAHEAD_FAR_ETA: std::time::Duration = std::time::Duration::from_secs(120);
+/// `LookMode::Tiny` runs only while the catch-up still needs at least this long on this link
+/// (a nearer one shows the payment itself within a minute).
+const LOOKAHEAD_FAR_ETA: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// Whether node pages arrive fast enough that a look costs the catch-up nothing that matters:
 /// an unpaced engine (hosted), or a paced one measured at full pages under `NODE_PAGE_FAST`.
@@ -24743,7 +24744,8 @@ mod rc34_fix_tests {
         assert_eq!(look_mode(true, false, mins(0)), LookMode::Full);
         assert_eq!(look_mode(false, true, mins(30)), LookMode::FilesOnly, "slow + tail: CDN only, never the node");
         assert_eq!(look_mode(false, false, mins(5)), LookMode::Tiny, "slow, no tail, far behind: the tip only");
-        assert_eq!(look_mode(false, false, mins(1)), LookMode::Off, "the catch-up gets there within two minutes itself");
+        assert_eq!(look_mode(false, false, mins(1)), LookMode::Tiny, "a minute or more to go: the tip is looked at");
+        assert_eq!(look_mode(false, false, Some(std::time::Duration::from_secs(30))), LookMode::Off, "the catch-up gets there within a minute itself");
         assert_eq!(look_mode(false, false, None), LookMode::Off, "the link is not measured yet");
     }
 
