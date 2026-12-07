@@ -2109,14 +2109,24 @@ impl ChainFiles {
                     let t0 = std::time::Instant::now();
                     let r = me2.load(&entry).await;
                     me2.loading.lock().unwrap().remove(&entry.index);
+                    // It names the form actually loaded (a light file is about half the segment in bytes),
+                    // and the session line counts every way the files served a wallet: pages read from
+                    // them and whole segments a probe skipped. Pages alone read "0 pages served" on a
+                    // phone whose restore had just skipped 260 segments by their probes (7 Dec).
+                    let held = me2.loaded.lock().unwrap().iter().find(|s| s.index == entry.index).map(|s| s.light.is_some());
                     match r {
                         Ok(n) => log::info!(
-                            "chain files: segment {} ready: {n} blocks, {} KB, {} ms ({} MB downloaded this session, {} pages served from files)",
+                            "chain files: segment {} ready ({}): {n} blocks, {} ms (this session: {} MB downloaded, {} pages read from files, {} segments skipped by probes)",
                             entry.index,
-                            entry.bytes / 1024,
+                            match held {
+                                Some(true) => "light file",
+                                Some(false) => "full segment",
+                                None => "already let go",
+                            },
                             t0.elapsed().as_millis(),
                             me2.bytes_downloaded.load(Ordering::Relaxed) / 1_048_576,
-                            me2.pages_served.load(Ordering::Relaxed)
+                            me2.pages_served.load(Ordering::Relaxed),
+                            me2.probes_jumped.load(Ordering::Relaxed)
                         ),
                         Err(e) => log::warn!("chain files: segment {} not used ({e}); the node serves that range", entry.index),
                     }
