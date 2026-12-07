@@ -13882,8 +13882,22 @@ async fn wallet_scan_receipt_import(
     }
 
     let mut e = w.lock().await;
-    if e.scanned > was_scanned {
-        return Err(err(StatusCode::CONFLICT, "the wallet advanced while the receipt was being checked; retry"));
+    // The wallet may have scanned on while the receipt was checked (the node calls above take
+    // seconds). That is no reason to refuse: the receipt replaces the wallet's state whole and was
+    // checked against the node on its own, so it is as good as it was as long as it still reaches
+    // past where the wallet is. Refusing whenever the wallet moved at all lost the race nearly
+    // every time for a wallet just registered from genesis, which scans published chain files at
+    // full speed from its first second (a moved phone wallet, 7 Dec).
+    if e.scanned >= meta.scanned_daa as usize {
+        return Err(err(
+            StatusCode::CONFLICT,
+            format!("this wallet has already scanned to DAA {}; the receipt only reaches {}", e.scanned, meta.scanned_daa),
+        ));
+    }
+    if e.scanned != was_scanned {
+        log::info!(
+            "wallet {token_p}: scanned on while its receipt was checked; the receipt still reaches further and is adopted",
+            token_p = log_pseudonym(&token));
     }
     // Marked BEFORE the state is swapped in, so no checkpoint of the receipt's view is ever
     // on disk without it (the sync loop saves under this same entry lock).
