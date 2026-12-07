@@ -5475,7 +5475,7 @@ enum LookaheadRead {
 /// node's one-call locator, the same one birthday placement uses). `None` when there is nothing
 /// to read or the node cannot place the start near the tip. Bounded per call; a slow node only
 /// delays the look to the next refresh.
-async fn lookahead_read(client: &GrpcClient, cache: &Mutex<PageCache>, resume: Option<RpcHash>, from_daa: u64, tip_daa: u64) -> Option<LookaheadRead> {
+async fn lookahead_read(client: &GrpcClient, state: &Arc<AppState>, resume: Option<RpcHash>, from_daa: u64, tip_daa: u64) -> Option<LookaheadRead> {
     let mut low = match resume {
         Some(h) => h,
         None => {
@@ -5494,14 +5494,22 @@ async fn lookahead_read(client: &GrpcClient, cache: &Mutex<PageCache>, resume: O
     };
     let mut pages = Vec::new();
     for _ in 0..LOOKAHEAD_MAX_PAGES {
-        let page = match tokio::time::timeout(LOOKAHEAD_RPC_TIMEOUT, fetch_shielded_page_traced(client, cache, low, SHIELDED_PAGE)).await {
-            Ok(Ok((p, _))) => p,
+        // Paced like the catch-up (`note_node_page`), and never dropped half-way: the fetch runs on
+        // in its own task when the look stops waiting, so the page lands in the cache for the next
+        // look instead of being sent by the node to nobody, the waste that stalled a slow phone link.
+        let limit = page_size_at(&state.page_cache, low, node_page_limit()).await;
+        let task = {
+            let (cl, st) = (client.clone(), state.clone());
+            tokio::spawn(async move { tokio::time::timeout(PAGE_FETCH_CEILING, fetch_shielded_page_traced(&cl, &st.page_cache, low, limit)).await })
+        };
+        let page = match tokio::time::timeout(LOOKAHEAD_RPC_TIMEOUT, task).await {
+            Ok(Ok(Ok(Ok((p, _))))) => p,
             _ => break,
         };
         if page.reorged {
             return Some(LookaheadRead::Reorged);
         }
-        let full = page.blocks.len() as u64 >= SHIELDED_PAGE;
+        let full = page.blocks.len() as u64 >= limit;
         let next = page.blocks.last().map(|b| b.hash);
         pages.push(page);
         match next {
@@ -11392,9 +11400,12 @@ async fn sync_one_wallet(state: Arc<AppState>, token: String, w: Wallet, chain_l
         if !e.caught_up && e.preview_roll.is_empty() && e.lookahead_at.is_none_or(|t| t.elapsed() >= LOOKAHEAD_EVERY) {
             e.lookahead_at = Some(std::time::Instant::now());
             let resume = e.lookahead_resume();
-            let from_daa = (e.lookahead_floor() + 1).max(chain_len.saturating_sub(LOOKAHEAD_DAA));
+            // The window start on a 900-DAA grid: a first look that did not finish asks for the same
+            // page again (now in the cache or on its way) rather than one 15 blocks later each time.
+            let window = chain_len.saturating_sub(LOOKAHEAD_DAA) / 900 * 900;
+            let from_daa = (e.lookahead_floor() + 1).max(window);
             drop(e);
-            let read = lookahead_read(&sync_client, &state.page_cache, resume, from_daa, chain_len).await;
+            let read = lookahead_read(&sync_client, &state, resume, from_daa, chain_len).await;
             e = w.lock().await;
             if let Some(read) = read {
                 let had = e.lookahead_pending();
