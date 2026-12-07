@@ -2727,8 +2727,15 @@ const NODE_PAGE_FAST: std::time::Duration = std::time::Duration::from_millis(250
 /// `PAGE_FETCH_CEILING`, so a page read ahead arrives before its own fetch gives up.
 const READ_AHEAD_QUEUE: std::time::Duration = std::time::Duration::from_secs(40);
 
+/// Whether node pages are paced to the link: set for a single-wallet engine (phone, desktop) at
+/// start. A hosted daemon talks to a node next to it and keeps full pages.
+static NODE_PAGE_PACING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// The page size to ask the node for now (chain-file pages keep `SHIELDED_PAGE`).
 fn node_page_limit() -> u64 {
+    if !NODE_PAGE_PACING.load(std::sync::atomic::Ordering::Relaxed) {
+        return SHIELDED_PAGE;
+    }
     NODE_PAGE_LIMIT.load(std::sync::atomic::Ordering::Relaxed)
 }
 
@@ -2756,6 +2763,9 @@ async fn page_size_at(cache: &Mutex<PageCache>, low: RpcHash, want: u64) -> u64 
 /// Read-ahead depth for node pages: `configured`, cut so the pages queued ahead cost at most
 /// `READ_AHEAD_QUEUE` at the measured pace (at least one).
 fn node_read_ahead(configured: usize) -> usize {
+    if !NODE_PAGE_PACING.load(std::sync::atomic::Ordering::Relaxed) {
+        return configured;
+    }
     match NODE_PAGE_COST_MS.load(std::sync::atomic::Ordering::Relaxed) {
         // Not measured yet: two pages, not eight. Eight full pages asked for at once before the
         // first answer was ~5 MB queued on a link that turned out to carry 20 KB/s.
@@ -2809,6 +2819,14 @@ mod node_page_pace_tests {
         NODE_PAGE_LIMIT.store(SHIELDED_PAGE, Relaxed);
         NODE_PAGE_COST_MS.store(0, Relaxed);
         *NODE_PAGE_LAST_DONE.lock().unwrap() = None;
+        NODE_PAGE_PACING.store(false, Relaxed);
+        note_node_page(SHIELDED_PAGE, SHIELDED_PAGE as usize, std::time::Duration::from_secs(25));
+        assert_eq!(node_page_limit(), SHIELDED_PAGE, "a hosted daemon is not paced");
+        assert_eq!(node_read_ahead(8), 8);
+        NODE_PAGE_LIMIT.store(SHIELDED_PAGE, Relaxed);
+        NODE_PAGE_COST_MS.store(0, Relaxed);
+        *NODE_PAGE_LAST_DONE.lock().unwrap() = None;
+        NODE_PAGE_PACING.store(true, Relaxed);
         assert_eq!(node_read_ahead(8), 2, "unmeasured: two pages");
         // 25 s pages (a ~700 KB page at ~28 KB/s).
         note_node_page(SHIELDED_PAGE, SHIELDED_PAGE as usize, std::time::Duration::from_secs(25));
@@ -2832,6 +2850,7 @@ mod node_page_pace_tests {
         assert_eq!(node_read_ahead(8), 1, "at least one page ahead");
         NODE_PAGE_LIMIT.store(SHIELDED_PAGE, Relaxed);
         NODE_PAGE_COST_MS.store(0, Relaxed);
+        NODE_PAGE_PACING.store(false, Relaxed);
     }
 }
 
@@ -4813,17 +4832,28 @@ async fn chain_ahead(state: std::sync::Arc<AppState>, client: GrpcClient, mut an
 async fn deep_prefetch(state: std::sync::Arc<AppState>, client: GrpcClient, start: RpcHash, depth: usize, limit: u64) {
     // One read-ahead at a time. A new one was spawned on every chunk of every pass, and while the
     // node was slow they piled up, each queueing its own pages on the one connection.
-    static RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    struct Running;
+    // One whose channel died (its fetches wait out `PAGE_FETCH_CEILING`) stops counting after a
+    // minute, so a reconnect is not left without read-ahead.
+    static RUNNING: std::sync::Mutex<Option<(u64, std::time::Instant)>> = std::sync::Mutex::new(None);
+    static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    struct Running(u64);
     impl Drop for Running {
         fn drop(&mut self) {
-            RUNNING.store(false, std::sync::atomic::Ordering::Release);
+            let mut r = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
+            if r.is_some_and(|(id, _)| id == self.0) {
+                *r = None;
+            }
         }
     }
-    if RUNNING.swap(true, std::sync::atomic::Ordering::AcqRel) {
-        return;
-    }
-    let _running = Running;
+    let _running = {
+        let mut r = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
+        if r.is_some_and(|(_, at)| at.elapsed() < std::time::Duration::from_secs(60)) {
+            return;
+        }
+        let id = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        *r = Some((id, std::time::Instant::now()));
+        Running(id)
+    };
     let page = SHIELDED_PAGE as usize;
     let warm = |cur: RpcHash| {
         let st = state.clone();
@@ -18661,6 +18691,7 @@ pub async fn serve(cfg: Config, mut shutdown: tokio::sync::oneshot::Receiver<()>
         });
     }
 
+    NODE_PAGE_PACING.store(state.resources.sync_wallets <= 1, std::sync::atomic::Ordering::Relaxed);
     let sync_task = tokio::spawn(sync_loop(state.clone()));
     let shared_tree_audit_task = tokio::spawn(shared_tree_audit_loop(state.clone()));
     let eviction_task = tokio::spawn(eviction_loop(state.clone()));
@@ -18723,6 +18754,10 @@ pub async fn serve(cfg: Config, mut shutdown: tokio::sync::oneshot::Receiver<()>
                                 // immortal connections per reconnect, which filled a public
                                 // node's 256 slots with tens of thousands from one address.
                                 let old = state.clients.write().await.take();
+                                // Fetches still waiting on the old channel keep their page's
+                                // in-flight gate until `PAGE_FETCH_CEILING`; forget the gates so the
+                                // same pages are asked for on the new channel at once.
+                                state.page_cache.lock().await.in_flight.clear();
                                 if let Some(old) = old {
                                     // Bounded: a shutdown that hangs must not freeze this loop,
                                     // which is what drives the reconnect in the first place.
