@@ -1248,6 +1248,13 @@ pub struct ChainFiles {
     pub tail_pieces_loaded: AtomicU64,
     /// Pages served from tail pieces (also counted in `pages_served`).
     pub tail_pages: AtomicU64,
+    /// A device engine ([`Self::set_private`]): what concerns its wallet is never asked of the
+    /// node by window or span; the signed files answer it (see [`Self::full_window`]).
+    private_reads: std::sync::atomic::AtomicBool,
+    /// One light-to-full upgrade at a time (several wallets may hit the same segment).
+    upgrade_lock: tokio::sync::Mutex<()>,
+    /// Light segments or pieces replaced by their full form because a window concerned a wallet.
+    pub full_upgrades: AtomicU64,
 }
 
 /// One detail chunk held in memory, by its file's SHA-256 (a tail chunk and the chunk that
@@ -1357,6 +1364,9 @@ impl ChainFiles {
             tail_loading: Mutex::new(HashSet::new()),
             tail_pieces_loaded: AtomicU64::new(0),
             tail_pages: AtomicU64::new(0),
+            private_reads: std::sync::atomic::AtomicBool::new(false),
+            upgrade_lock: tokio::sync::Mutex::new(()),
+            full_upgrades: AtomicU64::new(0),
         })
     }
 
@@ -2182,6 +2192,11 @@ impl ChainFiles {
                 Err(e) => log::warn!("light files: segment {} not used ({e}); reading the full segment", entry.index),
             }
         }
+        self.load_full(entry).await
+    }
+
+    /// Load the full form of `entry` (replacing a light form held for it).
+    async fn load_full(&self, entry: &SegmentEntry) -> Result<usize, String> {
         let bytes = self.fetch_segment(entry).await?;
         let genesis = self.genesis;
         let index = entry.index;
@@ -2252,10 +2267,130 @@ impl ChainFiles {
             used_ms: AtomicU64::new(self.now_ms()),
         });
         let mut held = self.loaded.lock().unwrap();
+        if held.iter().any(|s| s.index == index && s.light.is_none()) {
+            // Upgraded to the full form meanwhile (`upgrade_full`): keep that.
+            return Ok(Some(n));
+        }
         held.retain(|s| s.index != index);
         insert_bounded(&mut held, loaded, if self.all_local() { LOCAL_LOADED_SEGMENTS } else { self.remote_cap });
         self.segments_loaded.fetch_add(1, Ordering::Relaxed);
         Ok(Some(n))
+    }
+}
+
+impl ChainFiles {
+    /// A device engine (one wallet, a phone's or a desktop's, over HTTP): every block that may
+    /// concern its wallet is read from the signed files, never asked of the node by window or
+    /// span (see [`Self::full_window`]). Asking the node for exactly the ~100-block windows that
+    /// hold this wallet's payments told the node operator which transactions were the wallet's.
+    pub fn set_private(&self, on: bool) {
+        self.private_reads.store(on, Ordering::Relaxed);
+    }
+
+    pub fn is_private(&self) -> bool {
+        self.private_reads.load(Ordering::Relaxed)
+    }
+
+    /// The held LIGHT segment or piece with blocks after `low` (its start, or a kept hash other
+    /// than its last): `(is_tail, index, from, to)`.
+    fn light_holder(&self, low: &RpcHash) -> Option<(bool, u64, RpcHash, RpcHash)> {
+        let after = |s: &Loaded| &s.from == low || (&s.to != low && s.pos.contains_key(low));
+        if let Some(s) = self.loaded.lock().unwrap().iter().find(|s| s.light.is_some() && after(s)) {
+            return Some((false, s.index, s.from, s.to));
+        }
+        self.tail_loaded.lock().unwrap().iter().find(|s| s.light.is_some() && after(s)).map(|s| (true, s.index, s.from, s.to))
+    }
+
+    /// Replace the light form holding `low` by the full segment or piece, from the mirrors (the
+    /// disk cache first for a segment). Nothing to do when the form held there is already full.
+    pub async fn upgrade_full(&self, low: &RpcHash) -> Result<(), String> {
+        let _one = self.upgrade_lock.lock().await;
+        let Some((tail, index, from, to)) = self.light_holder(low) else { return Ok(()) };
+        if tail {
+            let chain = self.tail_chain().await.ok_or("no tail manifest")?;
+            let p = chain
+                .iter()
+                .find(|p| p.from.hash() == Some(from) && p.to.hash() == Some(to))
+                .cloned()
+                .ok_or("the tail piece is no longer listed")?;
+            self.load_piece_as(&p, true).await?;
+        } else {
+            let man = self.manifest().await.ok_or("no manifest")?;
+            let e = man.segments.iter().find(|s| s.index == index).cloned().ok_or("the segment is no longer listed")?;
+            self.load_full(&e).await?;
+        }
+        let n = self.full_upgrades.fetch_add(1, Ordering::Relaxed) + 1;
+        log::info!(
+            "chain files: a {} that may concern a wallet read in full from the files ({n} this session, {} MB downloaded in all)",
+            if tail { "tail piece" } else { "segment" },
+            self.bytes_downloaded.load(Ordering::Relaxed) / 1_048_576
+        );
+        Ok(())
+    }
+
+    /// The `len` blocks after `low`, whole, from the signed files: the light segment or piece
+    /// holding `low` is replaced by its full form first (as the browser engine downloads the
+    /// whole segment on any hit). This is what a light page's windows that may concern a wallet
+    /// are resolved from on a device engine, so the node learns nothing wallet-specific.
+    pub async fn full_window(&self, low: &RpcHash, len: usize) -> Result<Vec<RpcShieldedChainBlock>, String> {
+        if self.is_disabled() {
+            return Err("chain files are off".into());
+        }
+        self.upgrade_full(low).await?;
+        self.full_blocks_after(low, len).ok_or_else(|| "the full segment does not hold this window".to_string())
+    }
+
+    fn full_blocks_after(&self, low: &RpcHash, len: usize) -> Option<Vec<RpcShieldedChainBlock>> {
+        let loaded = self.loaded.lock().unwrap();
+        let tail = self.tail_loaded.lock().unwrap();
+        let (seg, at) = loaded.iter().chain(tail.iter()).filter(|s| s.light.is_none()).find_map(|s| {
+            let at = if &s.from == low { 0 } else { s.pos.get(low)? + 1 };
+            (at < s.len()).then(|| (s.clone(), at))
+        })?;
+        if at + len > seg.len() {
+            return None;
+        }
+        seg.used_ms.store(self.now_ms(), Ordering::Relaxed);
+        (at..at + len).map(|i| seg.block(i)).collect()
+    }
+
+    /// For the lookahead: hold every listed tail piece that ends above DAA `from_daa` in its
+    /// FULL form (its records are previewed as they are), and say where they run:
+    /// `(first piece start, last piece end, last piece end DAA)`. A page read from the first
+    /// start then runs through them from the files alone. `None` without a usable tail there.
+    pub async fn tail_full_from(&self, from_daa: u64) -> Option<(RpcHash, RpcHash, u64)> {
+        if self.is_disabled() || self.is_paused() {
+            return None;
+        }
+        let chain = self.tail_chain().await?;
+        let wanted: Vec<TailPiece> = chain.iter().filter(|p| p.to.daa > from_daa).cloned().collect();
+        let (first, last) = (wanted.first()?, wanted.last()?);
+        // A window above the tail (it ends at least ten minutes below the tip) and none below its
+        // start: the first piece must begin at or below the window, or the files do not cover it.
+        if first.from.daa > from_daa {
+            return None;
+        }
+        for p in &wanted {
+            let (f, t) = (p.from.hash()?, p.to.hash()?);
+            let full_held = self.tail_loaded.lock().unwrap().iter().any(|s| s.from == f && s.to == t && s.light.is_none());
+            if !full_held {
+                if let Err(e) = self.load_piece_as(p, true).await {
+                    log::debug!("chain tail: piece {}/{} for the lookahead not used ({e})", p.segment, p.piece);
+                    return None;
+                }
+            }
+        }
+        Some((first.from.hash()?, last.to.hash()?, last.to.daa))
+    }
+
+    /// The newest listed tail piece end, `(block, DAA)`.
+    pub async fn tail_end(&self) -> Option<(RpcHash, u64)> {
+        if self.is_disabled() {
+            return None;
+        }
+        let chain = self.tail_chain().await?;
+        let last = chain.last()?;
+        Some((last.to.hash()?, last.to.daa))
     }
 }
 
@@ -2669,12 +2804,18 @@ impl ChainFiles {
     /// Load one piece: its light form on an engine reading light files (when published), else
     /// the full file; each checked against the manifest like a segment (count, last block).
     async fn load_piece(&self, p: &TailPiece) -> Result<usize, String> {
+        self.load_piece_as(p, false).await
+    }
+
+    /// [`Self::load_piece`]; `full` loads the full file even on an engine reading light files.
+    async fn load_piece_as(&self, p: &TailPiece, full: bool) -> Result<usize, String> {
         let genesis = self.genesis;
         let segment = p.segment;
         let from = p.from.hash().ok_or("bad start hash")?;
         let to = p.to.hash().ok_or("bad end hash")?;
         let mut seg: Option<Loaded> = None;
         if self.light_enabled()
+            && !full
             && let (Some(name), Some(sha), Some(n)) = (p.light_file.as_deref(), p.light_sha256.as_deref(), p.light_bytes)
         {
             let got = async {
@@ -2740,6 +2881,10 @@ impl ChainFiles {
         let n = seg.len();
         let seg = Arc::new(seg);
         let mut held = self.tail_loaded.lock().unwrap();
+        if seg.light.is_some() && held.iter().any(|s| s.from == seg.from && s.to == seg.to && s.light.is_none()) {
+            // Upgraded to the full form meanwhile (`upgrade_full`): keep that.
+            return Ok(n);
+        }
         held.retain(|s| !(s.from == seg.from && s.to == seg.to));
         held.push_back(seg.clone());
         while held.len() > TAIL_HELD {
@@ -3349,6 +3494,121 @@ mod tests {
         let chain = cf.tail_chain().await.unwrap();
         assert!(cf.load_piece(&chain[1]).await.is_err());
         assert!(cf.load_piece(&chain[0]).await.is_ok());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A mirror directory with segment 7's end and two tail pieces (blocks 0..250, 250..600) in
+    /// full and light form: `(dir, genesis, blocks, segment 7's end)`.
+    fn tail_fixture(tag: &str) -> (std::path::PathBuf, RpcHash, Vec<RpcShieldedChainBlock>, Boundary) {
+        let g = RpcHash::from_bytes([9; 32]);
+        let dir = std::env::temp_dir().join(format!("cf-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let s8 = 8 * SEGMENT_DAA;
+        let blocks: Vec<RpcShieldedChainBlock> = (0..600u32)
+            .map(|i| {
+                let mut b = block((i % 7) as u8, (i % 3) as usize, (i % 4) as usize);
+                let mut h = [0u8; 32];
+                h[..4].copy_from_slice(&(i + 1).to_le_bytes());
+                h[31] = 0xcd;
+                b.hash = RpcHash::from_bytes(h);
+                b.blue_score = 10_000 + i as u64;
+                b.daa_score = s8 + i as u64;
+                b
+            })
+            .collect();
+        let end7 = tail_bnd(0xab, s8 - 1, 100);
+        let mut m = manifest_for_test();
+        m.segments[0].to = end7.clone();
+        std::fs::write(dir.join(MANIFEST_FILE), serde_json::to_vec(&m).unwrap()).unwrap();
+        let bnd_at = |i: usize, size: u64| Boundary::from_frontier(&blocks[i].hash, blocks[i].daa_score, &kaspa_shielded_core::tree::FrontierState { size, leaf: Some([i as u8; 32]), ommers: vec![] });
+        let mut tm = TailManifest::new(&g);
+        let mut from = end7.clone();
+        for (piece, range) in [(0u32, 0..250usize), (1, 250..600)] {
+            let part = &blocks[range.clone()];
+            let to = bnd_at(range.end - 1, 100 + range.end as u64);
+            let bytes = encode_segment(&g, 8, part);
+            let light = light_file_of(&g, 8, part).unwrap();
+            let (file, lfile) = (format!("tail-8-{piece}.zks"), format!("tlg-8-{piece}.zkl"));
+            std::fs::write(dir.join(&file), &bytes).unwrap();
+            std::fs::write(dir.join(&lfile), &light).unwrap();
+            tm.pieces.push(TailPiece {
+                segment: 8,
+                piece,
+                file,
+                sha256: sha256_hex(&bytes),
+                bytes: bytes.len() as u64,
+                blocks: part.len() as u64,
+                light_file: Some(lfile),
+                light_sha256: Some(sha256_hex(&light)),
+                light_bytes: Some(light.len() as u64),
+                from: from.clone(),
+                to: to.clone(),
+            });
+            from = to;
+        }
+        std::fs::write(dir.join(TAIL_MANIFEST_FILE), serde_json::to_vec(&tm).unwrap()).unwrap();
+        (dir, g, blocks, end7)
+    }
+
+    /// rc34 audit P0: a device engine resolves a light window that may concern its wallet from
+    /// the full piece on the mirror, never from the node. The window comes back exactly as the
+    /// node would page it, the light piece is replaced by its full form (later pages are full),
+    /// and a light load racing it never puts the light form back.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_light_window_is_read_whole_from_the_full_file_not_the_node() {
+        let (dir, g, blocks, end7) = tail_fixture("p0");
+        let cf = ChainFiles::new(&dir.display().to_string(), g);
+        cf.set_light(true);
+        cf.set_private(true);
+        assert!(cf.is_private());
+        cf.note_sink(1 << 40);
+        let chain = cf.tail_chain().await.unwrap();
+        cf.load_piece(&chain[0]).await.unwrap();
+        cf.load_piece(&chain[1]).await.unwrap();
+        let low = end7.hash().unwrap();
+        let (_, light) = cf.page_ext(low, 1000).unwrap();
+        assert!(light, "the light piece serves first");
+        // A window after a kept hash inside the first piece (blocks 100..200).
+        let got = cf.full_window(&blocks[99].hash, 100).await.expect("from the full piece");
+        assert_eq!(got.len(), 100);
+        assert!(got.iter().zip(&blocks[100..200]).all(|(a, b)| blocks_digest(std::slice::from_ref(a)) == blocks_digest(std::slice::from_ref(b))), "exactly the node's blocks");
+        assert_eq!(cf.full_upgrades.load(Ordering::Relaxed), 1);
+        let (p, light) = cf.page_ext(low, 1000).unwrap();
+        assert!(!light, "the piece is held in full from now on");
+        assert_eq!(p.blocks.len(), 250);
+        // The second piece is still light; its window from its start upgrades it too.
+        let got = cf.full_window(&blocks[249].hash, 100).await.unwrap();
+        assert_eq!(got[0].hash, blocks[250].hash);
+        assert_eq!(cf.full_upgrades.load(Ordering::Relaxed), 2);
+        // A window asked again costs nothing more.
+        cf.full_window(&blocks[99].hash, 100).await.unwrap();
+        assert_eq!(cf.full_upgrades.load(Ordering::Relaxed), 2);
+        // A light load arriving late keeps the full form.
+        cf.load_piece(&chain[0]).await.unwrap();
+        assert!(!cf.page_ext(low, 1000).unwrap().1, "never downgraded");
+        // A window the files do not hold is an error (the caller retries, then rests the files).
+        assert!(cf.full_window(&RpcHash::from_bytes([0x77; 32]), 10).await.is_err());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The lookahead's tail: every piece ending above the window is held in FULL (its records are
+    /// previewed as they are), and pages run through them from the first piece's start.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_lookahead_holds_the_tail_in_full() {
+        let (dir, g, blocks, end7) = tail_fixture("look");
+        let cf = ChainFiles::new(&dir.display().to_string(), g);
+        cf.set_light(true);
+        cf.note_sink(1 << 40);
+        let (start, end, end_daa) = cf.tail_full_from(blocks[300].daa_score).await.expect("the tail covers it");
+        assert_eq!(start, blocks[249].hash, "the piece holding the window starts after the first");
+        assert_eq!(end, blocks[599].hash);
+        assert_eq!(end_daa, blocks[599].daa_score);
+        let (p, light) = cf.page_ext(start, 1000).unwrap();
+        assert!(!light);
+        assert_eq!(p.blocks.len(), 350);
+        assert_eq!(cf.tail_end().await, Some((blocks[599].hash, blocks[599].daa_score)));
+        assert!(cf.tail_full_from(end7.daa - 1).await.is_none(), "a window below the tail's start is not covered");
         std::fs::remove_dir_all(&dir).ok();
     }
 

@@ -108,6 +108,9 @@ struct Cli {
     /// here; this only decides how many cores divide it.
     #[arg(long, value_name = "N")]
     proof_threads: Option<usize>,
+    /// Serve no loopback operator routes (`/api/admin/*`).
+    #[arg(long)]
+    no_operator_routes: bool,
     /// Tokio worker threads serving HTTP, RPC, and background coordination.
     /// Default: twice the available CPU count, so CPU-heavy scan tasks cannot
     /// occupy every runtime worker and starve status/health requests.
@@ -362,6 +365,8 @@ async fn run(cli: Cli) {
     }
 
     let mut resources = zkas_walletd::ResourceLimits::default();
+    // The daemon keeps its loopback operator routes (an embedded app engine has none).
+    resources.operator_routes = !cli.no_operator_routes;
     if let Some(v) = cli.sync_wallets.filter(|v| *v > 0) {
         resources.sync_wallets = v;
     }

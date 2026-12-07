@@ -551,6 +551,10 @@ pub struct Config {
 
 #[derive(Clone, Debug)]
 pub struct ResourceLimits {
+    /// Serve the loopback operator routes (`/api/admin/*`). Off by default, so an engine embedded
+    /// in an app (whose loopback port any other app on the device can reach) has none; the
+    /// `zkas-walletd` daemon turns them on (`--no-operator-routes` turns them off there).
+    pub operator_routes: bool,
     /// Refuse a full scan whose span exceeds this many blocks and surface a clear
     /// error instead. Unset = never refuse (servers). A phone sets it: when fast-sync
     /// is impossible (pruned node, birthday older than its checkpoint) the fallback
@@ -667,6 +671,7 @@ impl Default for ResourceLimits {
         // than baking a hosted-machine size into the binary.
         let max_resident_wallets = mem_available_mb().map(|mb| (mb / 192).clamp(4, 256) as usize).unwrap_or(32);
         Self {
+            operator_routes: false,
             max_full_scan_blocks: None,
             sync_wallets: cores.saturating_sub(1).clamp(1, 8),
             sync_wallet_memory_mb: 512,
@@ -1812,7 +1817,21 @@ fn wallet_exists(dir: &str, token: &str) -> bool {
     std::path::Path::new(&wallet_path(dir, token)).exists()
 }
 
+/// Wallet files in `dir` that hold a seed without encryption.
+fn plaintext_seed_files(dir: &str) -> usize {
+    let Ok(rd) = std::fs::read_dir(dir) else { return 0 };
+    rd.filter_map(|d| d.ok())
+        .filter(|d| d.path().extension().is_some_and(|x| x == "json"))
+        .filter_map(|d| std::fs::read(d.path()).ok())
+        .filter_map(|b| serde_json::from_slice::<WalletFile>(&b).ok())
+        .filter(|wf| !wf.encrypted && !wf.seed_hex.is_empty())
+        .count()
+}
+
 fn save_seed(dir: &str, token: &str, network: &str, seed: &[u8; 32], birthday: u64, secret: Option<&str>) -> std::io::Result<()> {
+    if secret.is_none() {
+        log::warn!("no wallet secret set: this wallet's seed is stored in PLAINTEXT (0600 on unix)");
+    }
     let (seed_hex, encrypted) = match secret {
         Some(s) => {
             let blob = encrypt_seed(seed, s).map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
@@ -2729,6 +2748,15 @@ static NODE_PAGE_LIMIT: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomic
 static NODE_PAGE_COST_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// When the last node page finished arriving.
 static NODE_PAGE_LAST_DONE: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+/// A birthday held below the settled depth of the tip `tip` (see `frontier_below_daa`).
+fn birthday_settled(birthday: u64, tip: u64) -> u64 {
+    if tip > BIRTHDAY_SETTLED_DAA { birthday.min(tip - BIRTHDAY_SETTLED_DAA) } else { birthday }
+}
+
+/// Whether a node page finished arriving within `within`.
+fn node_pages_flowing(within: std::time::Duration) -> bool {
+    NODE_PAGE_LAST_DONE.lock().unwrap_or_else(|p| p.into_inner()).is_some_and(|t| t.elapsed() < within)
+}
 /// Smallest node page the pacing goes down to.
 const NODE_PAGE_MIN: u64 = 125;
 /// A page costing more than this halves the page; under `NODE_PAGE_FAST` it doubles back.
@@ -2754,16 +2782,21 @@ fn node_page_limit() -> u64 {
 /// cursor that is already cached or on its way serves the ask (its first `want` blocks are the
 /// same blocks), so the pace shrinking never throws away a page the link is still carrying.
 async fn page_size_at(cache: &Mutex<PageCache>, low: RpcHash, want: u64) -> u64 {
-    if want >= SHIELDED_PAGE {
+    if want >= SHIELDED_PAGE && !NODE_PAGE_PACING.load(std::sync::atomic::Ordering::Relaxed) {
         return want;
     }
     let c = cache.lock().await;
-    let mut size = SHIELDED_PAGE;
-    while size > want {
+    let held = |size: u64| {
         let key = (low, size);
-        let cached = c.map.get(&key).is_some_and(|(at, ttl, _)| at.elapsed() < *ttl);
-        let coming = c.in_flight.get(&key).is_some_and(|g| Arc::strong_count(g) > 1);
-        if cached || coming {
+        c.map.get(&key).is_some_and(|(at, ttl, _)| at.elapsed() < *ttl) || c.in_flight.get(&key).is_some_and(|g| Arc::strong_count(g) > 1)
+    };
+    // Any size on the pacing ladder already cached or on its way at this cursor, the biggest
+    // first: a bigger one carries the same first blocks, and a smaller one (asked before the pace
+    // grew back) is the page the link is carrying now. Asking for another size there downloaded
+    // the same blocks twice (rc34 audit: every slow-link run fetched some cursors at 1000 and 500).
+    let mut size = SHIELDED_PAGE;
+    while size >= NODE_PAGE_MIN {
+        if held(size) {
             return size;
         }
         size /= 2;
@@ -4806,14 +4839,19 @@ mod page_at_tip_tests {
 /// dedups against the sync loop's own fetch and its one-page prefetch. This keeps the node busy
 /// back to back while the loop ingests, at the cost of one fetch in flight at a time; it never
 /// spends node time on anything but pages the loop will read.
-async fn chain_ahead(state: std::sync::Arc<AppState>, client: GrpcClient, mut anchor: RpcHash, mut remaining: usize, limit: u64) {
+async fn chain_ahead(state: std::sync::Arc<AppState>, client: GrpcClient, mut anchor: RpcHash, mut remaining: usize, limit: u64, beat: Option<(&str, u64)>) {
     while remaining > 0 {
-        let size = page_size_at(&state.page_cache, anchor, limit).await;
+        // The pace NOW, not when the read-ahead started: it may have shrunk meanwhile.
+        let want = if limit < SHIELDED_PAGE { node_page_limit().min(limit) } else { limit };
+        let size = page_size_at(&state.page_cache, anchor, want).await;
         let fetched = tokio::time::timeout(PAGE_FETCH_CEILING, fetch_shielded_page(&client, &state.page_cache, anchor, size)).await;
         match fetched {
             Ok(Ok(page)) if !page.reorged && !page.blocks.is_empty() && !page_at_tip(&page) => {
                 anchor = page.blocks.last().map(|b| b.hash).unwrap_or(anchor);
                 remaining -= 1;
+                if let Some((token, id)) = beat {
+                    deep_prefetch_beat(token, id);
+                }
             }
             // Error, reorg, or the tip: nothing further to read ahead.
             _ => return,
@@ -4840,31 +4878,58 @@ async fn chain_ahead(state: std::sync::Arc<AppState>, client: GrpcClient, mut an
 /// Fire-and-forget and cache-only: it never advances a cursor or touches the tree, so
 /// a failed or reorged scout can only waste a fetch, never a note. `depth` includes
 /// the page at `start` itself.
-async fn deep_prefetch(state: std::sync::Arc<AppState>, client: GrpcClient, start: RpcHash, depth: usize, limit: u64) {
-    // One read-ahead at a time. A new one was spawned on every chunk of every pass, and while the
-    // node was slow they piled up, each queueing its own pages on the one connection.
-    // One whose channel died (its fetches wait out `PAGE_FETCH_CEILING`) stops counting after a
-    // minute, so a reconnect is not left without read-ahead.
-    static RUNNING: std::sync::Mutex<Option<(u64, std::time::Instant)>> = std::sync::Mutex::new(None);
+/// The running read-ahead of each wallet: `(id, when it last brought a page)`.
+static DEEP_PREFETCH_RUNNING: std::sync::Mutex<Option<HashMap<String, (u64, std::time::Instant)>>> = std::sync::Mutex::new(None);
+/// A read-ahead that brought no page for this long is taken as stuck on a dead channel.
+const DEEP_PREFETCH_STUCK: std::time::Duration = std::time::Duration::from_secs(60);
+
+fn deep_prefetch_beat(token: &str, id: u64) {
+    let mut r = DEEP_PREFETCH_RUNNING.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((rid, at)) = r.get_or_insert_with(HashMap::new).get_mut(token)
+        && *rid == id
+    {
+        *at = std::time::Instant::now();
+    }
+}
+
+/// Take the read-ahead slot of `token`: `None` while one of its read-aheads is alive (it brought
+/// a page within `DEEP_PREFETCH_STUCK`, or started that recently).
+fn deep_prefetch_claim(token: &str) -> Option<u64> {
     static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-    struct Running(u64);
+    let mut r = DEEP_PREFETCH_RUNNING.lock().unwrap_or_else(|e| e.into_inner());
+    let m = r.get_or_insert_with(HashMap::new);
+    if m.get(token).is_some_and(|(_, at)| at.elapsed() < DEEP_PREFETCH_STUCK) {
+        return None;
+    }
+    let id = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    m.insert(token.to_string(), (id, std::time::Instant::now()));
+    Some(id)
+}
+
+fn deep_prefetch_release(token: &str, id: u64) {
+    let mut r = DEEP_PREFETCH_RUNNING.lock().unwrap_or_else(|e| e.into_inner());
+    let m = r.get_or_insert_with(HashMap::new);
+    if m.get(token).is_some_and(|(rid, _)| *rid == id) {
+        m.remove(token);
+    }
+}
+
+async fn deep_prefetch(state: std::sync::Arc<AppState>, client: GrpcClient, token: String, start: RpcHash, depth: usize, limit: u64) {
+    // One read-ahead per wallet at a time. A new one was spawned on every chunk of every pass, and
+    // while the node was slow they piled up, each queueing its own pages on the one connection.
+    // The slot is held while the read-ahead is alive: it renews on every page it brings, so a
+    // chain of paced pages taking minutes keeps it (a fixed 60 s let a second one start beside a
+    // slow first, the pile-up again); one stuck on a dead channel brings none and lets go after
+    // `DEEP_PREFETCH_STUCK`. Per wallet: on a multi-wallet engine each catching-up wallet has its own.
+    struct Running(String, u64);
     impl Drop for Running {
         fn drop(&mut self) {
-            let mut r = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
-            if r.is_some_and(|(id, _)| id == self.0) {
-                *r = None;
-            }
+            deep_prefetch_release(&self.0, self.1);
         }
     }
-    let _running = {
-        let mut r = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
-        if r.is_some_and(|(_, at)| at.elapsed() < std::time::Duration::from_secs(60)) {
-            return;
-        }
-        let id = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        *r = Some((id, std::time::Instant::now()));
-        Running(id)
-    };
+    let Some(id) = deep_prefetch_claim(&token) else { return };
+    let _running = Running(token.clone(), id);
+    let beat = Some((token.as_str(), id));
     let page = SHIELDED_PAGE as usize;
     let warm = |cur: RpcHash| {
         let st = state.clone();
@@ -4881,7 +4946,7 @@ async fn deep_prefetch(state: std::sync::Arc<AppState>, client: GrpcClient, star
     // scout's answer is a third of a page in bytes, and the boundaries it finds are full pages.
     let pace = NODE_PAGE_COST_MS.load(std::sync::atomic::Ordering::Relaxed);
     if limit != SHIELDED_PAGE || pace == 0 || pace > NODE_PAGE_FAST.as_millis() as u64 {
-        chain_ahead(state.clone(), client.clone(), start, depth, limit).await;
+        chain_ahead(state.clone(), client.clone(), start, depth, limit, beat).await;
         return;
     }
     // Page 1: the very next page the loop will ask for (deduped against the loop's
@@ -4910,7 +4975,7 @@ async fn deep_prefetch(state: std::sync::Arc<AppState>, client: GrpcClient, star
             // Scouting costs more than it saves on this node: read ahead along the chain of
             // pages instead. `anchor`'s page is already warming (or known); the chain starts
             // there and covers the rest of the depth.
-            chain_ahead(state.clone(), client.clone(), anchor, depth - warmed + 1, SHIELDED_PAGE).await;
+            chain_ahead(state.clone(), client.clone(), anchor, depth - warmed + 1, SHIELDED_PAGE, beat).await;
             return;
         }
         let t_scout = std::time::Instant::now();
@@ -4960,6 +5025,40 @@ async fn deep_prefetch(state: std::sync::Arc<AppState>, client: GrpcClient, star
         }
         anchor = meta.blocks[2 * page - 1].hash;
     }
+}
+
+/// Forget the in-flight gate of `key` only if it is still the one this fetch took. A reconnect
+/// clears every gate (`in_flight.clear()`) so pages are asked for again on the new channel; an
+/// old-channel fetch finishing later used to remove the NEW fetch's gate, and a third asker then
+/// started a duplicate fetch of the same page on a slow link.
+fn release_gate(c: &mut PageCache, key: (RpcHash, u64), gate: &Arc<tokio::sync::Semaphore>) {
+    if c.in_flight.get(&key).is_some_and(|g| Arc::ptr_eq(g, gate)) {
+        c.in_flight.remove(&key);
+    }
+}
+
+/// Take the in-flight gate of page `(low, limit)` now, before the fetch task that will use it
+/// runs, so [`page_size_at`] sees the page as coming from the moment it is decided on. The
+/// returned clone is held by that task until its fetch ends.
+async fn reserve_page(cache: &Mutex<PageCache>, low: RpcHash, limit: u64) -> Arc<tokio::sync::Semaphore> {
+    let mut c = cache.lock().await;
+    c.in_flight.entry((low, limit)).or_insert_with(|| Arc::new(tokio::sync::Semaphore::new(1))).clone()
+}
+
+/// Fetch page `(low, limit)` in its own task (see `PAGE_FETCH_CEILING`), its gate reserved first.
+fn spawn_page_fetch(
+    state: &Arc<AppState>,
+    client: &GrpcClient,
+    low: RpcHash,
+    limit: u64,
+    gate: Arc<tokio::sync::Semaphore>,
+) -> tokio::task::JoinHandle<Result<Result<(Arc<DecodedPage>, bool), kaspa_rpc_core::RpcError>, tokio::time::error::Elapsed>> {
+    let (cl, st) = (client.clone(), state.clone());
+    tokio::spawn(async move {
+        let r = tokio::time::timeout(PAGE_FETCH_CEILING, fetch_shielded_page_traced(&cl, &st.page_cache, low, limit)).await;
+        drop(gate);
+        r
+    })
 }
 
 async fn fetch_shielded_page(
@@ -5081,7 +5180,7 @@ async fn fetch_shielded_page_opts(
             Err(e) => {
                 // Release the slot on the way out or the next asker inherits a gate whose
                 // leader is gone and waits for an answer nobody is producing.
-                cache.lock().await.in_flight.remove(&key);
+                release_gate(&mut *cache.lock().await, key, &gate);
                 return Err(e);
             }
         },
@@ -5120,7 +5219,7 @@ async fn fetch_shielded_page_opts(
         Err(why) => {
             // Reject the whole page: never ingest a partial or inconsistent page. Release the
             // in-flight slot so the next asker refetches instead of waiting on a dead leader.
-            cache.lock().await.in_flight.remove(&key);
+            release_gate(&mut *cache.lock().await, key, &gate);
             log::warn!("rejecting shielded page from the node: {why}");
             return Err(kaspa_rpc_core::RpcError::General(format!("inconsistent shielded page: {why}")));
         }
@@ -5201,7 +5300,7 @@ async fn fetch_shielded_page_opts(
             c.map.remove(&old);
         }
     }
-    c.in_flight.remove(&key);
+    release_gate(&mut c, key, &gate);
     Ok((decoded, true))
 }
 
@@ -5329,6 +5428,8 @@ struct WalletEntry {
     lookahead_sink: u64,
     /// When the lookahead was last refreshed.
     lookahead_at: Option<std::time::Instant>,
+    /// The shared lookahead generation last folded in (see [`SharedLook::generation`]).
+    lookahead_gen: u64,
     /// DAA score of the newest chain block this wallet has INGESTED. `scanned` moves only on
     /// blocks with a hash (a light page's in-between blocks have none), so it can trail what has
     /// been ingested; the lookahead counts only blocks above both.
@@ -5481,6 +5582,7 @@ enum LookaheadRead {
     /// start when `resume` is `None` (everything held is replaced).
     Pages { resume: Option<RpcHash>, pages: Vec<Arc<DecodedPage>> },
     /// The node says the resume block left the selected chain: start over next time.
+    #[cfg_attr(not(test), allow(dead_code))]
     Reorged,
 }
 
@@ -5491,7 +5593,13 @@ enum LookaheadRead {
 struct SharedLook {
     covers_from: u64,
     pages: Arc<Vec<Arc<DecodedPage>>>,
+    /// When it was last refreshed (a refresh that read nothing new counts: it paces the next).
     at: std::time::Instant,
+    /// Bumped whenever `pages` changes; a wallet folds the pages in only when it moved.
+    generation: u64,
+    /// How many leading pages came from the published tail pieces, and the block they end at.
+    file_pages: usize,
+    files_end: Option<RpcHash>,
 }
 
 /// The pages of `s` a wallet looking from DAA `from_daa` reads: all but those wholly below it.
@@ -5507,105 +5615,282 @@ fn look_page_settled(p: &DecodedPage, sink: u64) -> bool {
         && p.blocks.last().is_some_and(|b| b.blue_score.saturating_add(SYNC_TIP_MARGIN) <= sink && b.hash.as_bytes() != [0u8; 32])
 }
 
+/// How the lookahead may read, decided per refresh from the link (rc34 audit P1-1/P1-3, owner:
+/// arriving funds still show quickly, and on a slow link the look costs the catch-up ~nothing).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LookMode {
+    /// A fast link (a hosted daemon beside its node, or a measured-fast phone link): the newest
+    /// hour from the tail pieces where published, the rest from the node, incrementally.
+    Full,
+    /// A slow link with the published tail: the tail pieces only, from the CDN. The node link
+    /// stays the catch-up's; the newest ~10-25 minutes above the tail are the catch-up's next pages.
+    FilesOnly,
+    /// A slow link without a tail, the wallet far behind: only the newest `LOOKAHEAD_TINY_DAA`,
+    /// read once, then the new blocks every `LOOKAHEAD_EVERY_SLOW`.
+    Tiny,
+    /// A slow link, nothing published, the catch-up near enough: no look (it reaches the tip soon).
+    Off,
+}
+
+/// The lookahead is on unless `ZKAS_WALLETD_LOOKAHEAD=0` (for A/B measurements).
+fn lookahead_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("ZKAS_WALLETD_LOOKAHEAD").as_deref() != Ok("0"))
+}
+
+/// Refresh period on a slow link: the new blocks are the same bytes at any period, but each
+/// request costs a round trip on a link that has none to spare.
+const LOOKAHEAD_EVERY_SLOW: std::time::Duration = std::time::Duration::from_secs(60);
+/// The tip read of `LookMode::Tiny` (2 minutes at one block per second).
+const LOOKAHEAD_TINY_DAA: u64 = 120;
+/// `LookMode::Tiny` runs only while the catch-up still needs at least this long on this link.
+const LOOKAHEAD_FAR_ETA: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// Whether node pages arrive fast enough that a look costs the catch-up nothing that matters:
+/// an unpaced engine (hosted), or a paced one measured at full pages under `NODE_PAGE_FAST`.
+fn node_link_fast() -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    if !NODE_PAGE_PACING.load(Relaxed) {
+        return true;
+    }
+    let cost = NODE_PAGE_COST_MS.load(Relaxed);
+    cost > 0 && cost <= NODE_PAGE_FAST.as_millis() as u64 && NODE_PAGE_LIMIT.load(Relaxed) >= SHIELDED_PAGE
+}
+
+/// How long the catch-up of `behind` blocks would take from the node at the measured pace, if known.
+fn node_catch_up_eta(behind: u64) -> Option<std::time::Duration> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let cost = NODE_PAGE_COST_MS.load(Relaxed);
+    let limit = NODE_PAGE_LIMIT.load(Relaxed).max(1);
+    (cost > 0).then(|| std::time::Duration::from_millis(behind.saturating_mul(cost) / limit))
+}
+
+fn look_mode(fast: bool, tail: bool, eta: Option<std::time::Duration>) -> LookMode {
+    match (fast, tail) {
+        (true, _) => LookMode::Full,
+        (false, true) => LookMode::FilesOnly,
+        (false, false) if eta.is_some_and(|t| t >= LOOKAHEAD_FAR_ETA) => LookMode::Tiny,
+        _ => LookMode::Off,
+    }
+}
+
+/// How often the shared look is refreshed on this link.
+fn lookahead_every() -> std::time::Duration {
+    if node_link_fast() { LOOKAHEAD_EVERY } else { LOOKAHEAD_EVERY_SLOW }
+}
+
+/// A full page read from the published files alone (`None` when they do not serve it in full).
+/// Decoded here and not put in the page cache: it is the lookahead's.
+async fn file_page_full(cache: &Mutex<PageCache>, low: RpcHash, limit: u64) -> Option<Arc<DecodedPage>> {
+    let (files, pool) = {
+        let c = cache.lock().await;
+        (c.files.clone()?, c.pool.clone())
+    };
+    let (raw, light) = files.page_ext(low, limit)?;
+    if light || raw.blocks.is_empty() {
+        return None;
+    }
+    let blocks = tokio::task::block_in_place(|| {
+        pool.install(|| {
+            use rayon::prelude::*;
+            raw.blocks.par_iter().map(decode_block).collect::<Result<Vec<_>, String>>()
+        })
+    })
+    .ok()?;
+    Some(Arc::new(DecodedPage {
+        reorged: false,
+        sink_blue_score: raw.sink_blue_score,
+        blocks,
+        epks: Vec::new(),
+        rpc_ns: 0,
+        decode_ns: 0,
+        low,
+        limit,
+        cohort: std::sync::Mutex::new(HashMap::new()),
+        file_digests: None,
+        light: false,
+        light_digests: Vec::new(),
+    }))
+}
+
+/// What a behind wallet looking from DAA `from_daa` can use of the shared look right now, and
+/// whether a refresh is due. Never waits for the node (rc34 audit P1-1: the look used to be
+/// awaited inside the wallet's pass, on the sync connection, up to 15 s + 4 x 15 s).
+fn lookahead_held(state: &AppState, from_daa: u64) -> (Option<SharedLook>, bool) {
+    let held = state.lookahead.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let usable = held.filter(|s| s.covers_from <= from_daa);
+    let due = usable.as_ref().is_none_or(|s| s.at.elapsed() >= lookahead_every());
+    (usable, due)
+}
+
+/// Refresh the shared look in the background, once at a time: what a wallet asks for is served
+/// from what is held until this lands, and a later pass folds it in. `floor` is the asking
+/// wallet's scan floor (for the slow-link rule), `tip_daa` the chain's DAA.
+fn spawn_lookahead_refresh(client: GrpcClient, state: Arc<AppState>, from_daa: u64, tip_daa: u64, floor: u64) {
+    tokio::spawn(async move {
+        let Ok(_one) = state.lookahead_refresh.try_lock() else { return };
+        refresh_shared_lookahead(&client, &state, from_daa, tip_daa, floor).await;
+    });
+}
+
 /// Read the newest part of the chain for the wallets that are behind, ONCE for all of them, from
 /// DAA `from_daa` (a 900-DAA grid point, so wallets a few minutes apart ask the same question).
 ///
-/// Each behind wallet used to read for itself, from its own cursor with its own placed start:
-/// after a restart every wallet of a hosted daemon read ~2 full pages of the same newest hour
-/// under its own page key, plus a locator call, and nothing was shared. Now one read serves the
-/// cohort: what is held is reused while it is younger than `LOOKAHEAD_EVERY` and reaches down to
-/// `from_daa`; a refresh keeps the settled pages ([`look_page_settled`]) and reads on from the
-/// last of them, so a steady refresh costs the tip page alone; a wallet whose window starts lower
-/// than what is held places a new start. One refresh runs at a time: a wallet that finds one
-/// running uses what is held rather than wait. Bounded per call like the catch-up: a slow node
-/// only delays the look to the next refresh.
-async fn shared_lookahead(client: &GrpcClient, state: &Arc<AppState>, from_daa: u64, tip_daa: u64) -> Option<LookaheadRead> {
-    let usable = |s: &SharedLook| s.covers_from <= from_daa;
-    let fresh = |s: &SharedLook| usable(s) && s.at.elapsed() < LOOKAHEAD_EVERY;
-    let snapshot = || state.lookahead.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    if let Some(s) = snapshot().filter(fresh) {
-        return Some(look_pages(&s, from_daa));
-    }
-    let Ok(_refresh) = state.lookahead_refresh.try_lock() else {
-        return snapshot().filter(usable).map(|s| look_pages(&s, from_daa));
+/// The part the published tail covers is read from its pieces (held in full: their records are
+/// previewed as they are, and the node is not asked). Above the tail, or without one, the node is
+/// read only as [`LookMode`] allows, and incrementally: from the newest block held, unsettled or
+/// not, so a steady refresh costs the new blocks only (it re-read the whole unsettled margin, ~200
+/// blocks, every 15 s: ~35 MB an hour on a phone, rc34 audit P1-3). A read that brings nothing
+/// keeps everything held (an arriving payment used to blink out on every timed-out refresh, P1-4);
+/// a reorged answer drops only the unsettled pages.
+async fn refresh_shared_lookahead(client: &GrpcClient, state: &Arc<AppState>, from_daa: u64, tip_daa: u64, floor: u64) {
+    let held = state.lookahead.lock().unwrap_or_else(|e| e.into_inner()).clone().filter(|s| s.covers_from <= from_daa);
+    let files = state.page_cache.lock().await.files.clone();
+    let tail = match files.as_ref() {
+        Some(f) => f.tail_full_from(from_daa).await,
+        None => None,
     };
-    // Another wallet may have refreshed while this one waited for the lock.
-    let held = snapshot();
-    if let Some(s) = held.as_ref().filter(|s| fresh(s)) {
-        return Some(look_pages(s, from_daa));
-    }
-    let mut kept: Vec<Arc<DecodedPage>> = Vec::new();
-    let mut covers_from = from_daa;
-    if let Some(s) = held.as_ref().filter(|s| usable(s)) {
-        covers_from = s.covers_from;
-        let sink = s.pages.iter().map(|p| p.sink_blue_score).max().unwrap_or(0);
-        for p in s.pages.iter() {
-            if !look_page_settled(p, sink) {
-                break;
+    let fast = node_link_fast();
+    let mode = look_mode(fast, tail.is_some(), node_catch_up_eta(tip_daa.saturating_sub(floor)));
+    let (mut covers_from, mut a_pages, mut b_pages, mut files_end) = match held.as_ref() {
+        Some(s) => (s.covers_from, s.pages[..s.file_pages].to_vec(), s.pages[s.file_pages..].to_vec(), s.files_end),
+        None => (from_daa, Vec::new(), Vec::new(), None),
+    };
+    let mut changed = held.is_none();
+    // Part A: the tail pieces.
+    match tail {
+        Some((start, end, _)) if files_end != Some(end) => {
+            // Read on from where the held part ended when it is still the tail's, else afresh.
+            let mut low = match files_end {
+                Some(old) if file_page_full(&state.page_cache, old, 1).await.is_some() => old,
+                _ => {
+                    a_pages.clear();
+                    covers_from = from_daa;
+                    start
+                }
+            };
+            for _ in 0..256 {
+                let Some(p) = file_page_full(&state.page_cache, low, SHIELDED_PAGE).await else { break };
+                let last = p.blocks.last().map(|b| b.hash).unwrap_or(low);
+                a_pages.push(p);
+                low = last;
+                if last == end {
+                    break;
+                }
             }
-            kept.push(p.clone());
+            if files_end != Some(low) {
+                files_end = Some(low);
+                // The node part read from the old end now overlaps the files: read it again above them.
+                b_pages.clear();
+                changed = true;
+            }
         }
-        // Pages wholly below every window still asked for leave from the front.
-        let window = tip_daa.saturating_sub(LOOKAHEAD_DAA + SHIELDED_PAGE);
-        let floor = window.min(from_daa);
-        while kept.len() > 1 && kept[0].blocks.last().is_some_and(|b| b.daa_score < floor) {
-            covers_from = kept[0].blocks.last().map_or(covers_from, |b| b.daa_score + 1);
-            kept.remove(0);
-        }
-    }
-    let mut low = match kept.last().and_then(|p| p.blocks.last()) {
-        Some(b) => b.hash,
+        Some(_) => {}
         None => {
-            if from_daa == 0 || from_daa + SYNC_MARGIN >= tip_daa {
-                return None;
+            if files_end.is_some() {
+                a_pages.clear();
+                b_pages.clear();
+                files_end = None;
+                covers_from = from_daa;
+                changed = true;
             }
-            covers_from = from_daa;
-            let req = kaspa_rpc_core::GetShieldedTreeStateRequest { block_hash: None, below_daa_score: Some(from_daa) };
-            let ts = tokio::time::timeout(LOOKAHEAD_RPC_TIMEOUT, client.get_shielded_tree_state_call(None, req)).await.ok()?.ok()?;
-            // A node without the locator answers with its finality point instead, hours below:
-            // reading up from there would be a second catch-up, not a look at the tip.
-            if ts.daa_score >= from_daa || ts.daa_score + LOOKAHEAD_DAA < from_daa {
-                return None;
-            }
-            ts.block_hash
         }
+    }
+    // Part B: the node, above the files.
+    let node_pages = match mode {
+        LookMode::Full => LOOKAHEAD_MAX_PAGES,
+        LookMode::Tiny => 1,
+        LookMode::FilesOnly | LookMode::Off => 0,
     };
-    let mut read = Vec::new();
-    for _ in 0..LOOKAHEAD_MAX_PAGES {
-        // Paced like the catch-up (`note_node_page`), and never dropped half-way: the fetch runs on
-        // in its own task when the look stops waiting, so the page lands in the cache for the next
-        // look instead of being sent by the node to nobody, the waste that stalled a slow phone link.
-        let limit = page_size_at(&state.page_cache, low, node_page_limit()).await;
-        let task = {
-            let (cl, st) = (client.clone(), state.clone());
-            tokio::spawn(async move { tokio::time::timeout(PAGE_FETCH_CEILING, fetch_shielded_page_opts(&cl, &st.page_cache, low, limit, true)).await })
+    if node_pages > 0 {
+        let resume = b_pages.last().and_then(|p| p.blocks.last()).map(|b| b.hash).filter(|h| h.as_bytes() != [0u8; 32]);
+        let start = match (resume, files_end) {
+            (Some(h), _) => Some(h),
+            (None, Some(end)) if mode == LookMode::Full => Some(end),
+            (None, _) => {
+                let below = if mode == LookMode::Tiny { tip_daa.saturating_sub(LOOKAHEAD_TINY_DAA).max(from_daa) } else { from_daa };
+                if below == 0 || below + SYNC_MARGIN >= tip_daa {
+                    None
+                } else {
+                    let req = kaspa_rpc_core::GetShieldedTreeStateRequest { block_hash: None, below_daa_score: Some(below) };
+                    match tokio::time::timeout(LOOKAHEAD_RPC_TIMEOUT, client.get_shielded_tree_state_call(None, req)).await {
+                        // A node without the locator answers with its finality point, hours below.
+                        Ok(Ok(ts)) if ts.daa_score < below && ts.daa_score + LOOKAHEAD_DAA >= below => {
+                            if a_pages.is_empty() {
+                                covers_from = covers_from.min(below);
+                            }
+                            Some(ts.block_hash)
+                        }
+                        _ => None,
+                    }
+                }
+            }
         };
-        let page = match tokio::time::timeout(LOOKAHEAD_RPC_TIMEOUT, task).await {
-            Ok(Ok(Ok(Ok((p, _))))) => p,
-            _ => break,
-        };
-        if page.reorged {
-            *state.lookahead.lock().unwrap_or_else(|e| e.into_inner()) = None;
-            return Some(LookaheadRead::Reorged);
-        }
-        let full = page.blocks.len() as u64 >= limit;
-        let next = page.blocks.last().map(|b| b.hash);
-        read.push(page);
-        match next {
-            Some(h) if full && h.as_bytes() != [0u8; 32] => low = h,
-            _ => break,
+        if let Some(mut low) = start {
+            for _ in 0..node_pages {
+                let limit = page_size_at(&state.page_cache, low, node_page_limit()).await;
+                let gate = reserve_page(&state.page_cache, low, limit).await;
+                let task = {
+                    let (cl, st) = (client.clone(), state.clone());
+                    tokio::spawn(async move {
+                        let r = tokio::time::timeout(PAGE_FETCH_CEILING, fetch_shielded_page_opts(&cl, &st.page_cache, low, limit, true)).await;
+                        drop(gate);
+                        r
+                    })
+                };
+                let page = match task.await {
+                    Ok(Ok(Ok((p, _)))) => p,
+                    _ => break,
+                };
+                if page.reorged {
+                    // Only what can still change goes; the read resumes from the newest settled block.
+                    let sink = b_pages.iter().map(|p| p.sink_blue_score).max().unwrap_or(0).max(page.sink_blue_score);
+                    let keep = b_pages.iter().take_while(|p| look_page_settled(p, sink)).count();
+                    if keep != b_pages.len() {
+                        b_pages.truncate(keep);
+                        changed = true;
+                    }
+                    break;
+                }
+                if page.blocks.is_empty() {
+                    break;
+                }
+                let full = page.blocks.len() as u64 >= limit;
+                let next = page.blocks.last().map(|b| b.hash);
+                b_pages.push(page);
+                changed = true;
+                LOOKAHEAD_READS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                match next {
+                    Some(h) if full && h.as_bytes() != [0u8; 32] => low = h,
+                    _ => break,
+                }
+            }
         }
     }
-    LOOKAHEAD_READS.fetch_add(read.len() as u64, std::sync::atomic::Ordering::Relaxed);
-    if read.is_empty() && kept.is_empty() {
-        // Nothing read and nothing to keep: leave what is held for the wallets it serves.
-        return held.filter(usable).map(|s| look_pages(&s, from_daa));
+    // Pages wholly below every window still asked for leave from the front.
+    let window = tip_daa.saturating_sub(LOOKAHEAD_DAA + SHIELDED_PAGE);
+    let bottom = window.min(from_daa);
+    let mut pages: Vec<Arc<DecodedPage>> = a_pages.iter().chain(b_pages.iter()).cloned().collect();
+    let mut file_pages = a_pages.len();
+    while pages.len() > 1 && pages[0].blocks.last().is_some_and(|b| b.daa_score < bottom) {
+        covers_from = pages[0].blocks.last().map_or(covers_from, |b| b.daa_score + 1);
+        pages.remove(0);
+        file_pages = file_pages.saturating_sub(1);
+        changed = true;
     }
-    kept.extend(read);
-    let s = SharedLook { covers_from, pages: Arc::new(kept), at: std::time::Instant::now() };
-    *state.lookahead.lock().unwrap_or_else(|e| e.into_inner()) = Some(s.clone());
-    Some(look_pages(&s, from_daa))
+    static LOOK_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let generation = if changed { LOOK_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1 } else { held.as_ref().map_or(0, |s| s.generation) };
+    let s = SharedLook { covers_from, pages: Arc::new(pages), at: std::time::Instant::now(), generation, file_pages, files_end };
+    *state.lookahead.lock().unwrap_or_else(|e| e.into_inner()) = Some(s);
+    if changed {
+        log::debug!("lookahead: refreshed ({mode:?}), generation {generation}");
+    }
 }
+
+/// Consecutive light windows whose full chain file could not be read (see `resolve_light_page`).
+static FULL_WINDOW_FAILURES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// After this many, the files rest and the node serves whole pages for `UNCONFIRMED_PAUSE`.
+const FULL_WINDOW_RETRIES: u32 = 3;
 
 /// Pages the lookahead has read (the shared refreshes), for `scan_stats` and load tests.
 static LOOKAHEAD_READS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -5700,6 +5985,7 @@ impl WalletEntry {
             lookahead: VecDeque::new(),
             lookahead_sink: 0,
             lookahead_at: None,
+            lookahead_gen: 0,
             ingested_daa: 0,
             decrypt_ahead: HashMap::new(),
             need_full_page: false,
@@ -6003,12 +6289,39 @@ impl WalletEntry {
         }
         let mut blocks = resp.blocks.clone();
         let mut from_node = vec![false; blocks.len()];
+        let files = cache.lock().await.files.clone();
+        let private = files.as_ref().is_some_and(|f| f.is_private());
         for &(start, end) in &windows {
             let cursor = if start == 0 { resp.low } else { resp.blocks[start - 1].hash };
             let len = end + 1 - start;
-            let node = match tokio::time::timeout(SYNC_RPC_TIMEOUT, client.get_shielded_blocks(cursor, len as u64)).await {
-                Ok(Ok(p)) => p,
-                _ => return Err("the node did not serve a block window this wallet needs; retrying".into()),
+            // A device engine takes the window from the full segment or piece on the CDN (the
+            // whole file, as the browser engine does), never from the node: asking the node for
+            // exactly the windows that hold this wallet's payments named them to its operator.
+            // When the full file cannot be had, the files rest (`pause`) and the node serves
+            // whole pages of the ordinary page grid for a while: the node then sees an engine
+            // that stopped reading files at this page, not which blocks of it were the wallet's.
+            let node = if private {
+                let f = files.as_ref().expect("private implies files");
+                match f.full_window(&cursor, len).await {
+                    Ok(b) => {
+                        FULL_WINDOW_FAILURES.store(0, std::sync::atomic::Ordering::Relaxed);
+                        kaspa_rpc_core::GetShieldedBlocksResponse { blocks: b, reorged: false, sink_blue_score: resp.sink_blue_score }
+                    }
+                    Err(why) => {
+                        let n = FULL_WINDOW_FAILURES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                        if n >= FULL_WINDOW_RETRIES {
+                            FULL_WINDOW_FAILURES.store(0, std::sync::atomic::Ordering::Relaxed);
+                            log::warn!("chain files: the full file for a window could not be read {n} times ({why}); the node serves whole pages for a while");
+                            f.pause(chain_files::UNCONFIRMED_PAUSE);
+                        }
+                        return Err(format!("the published chain data for a block window this wallet needs could not be read ({why}); retrying"));
+                    }
+                }
+            } else {
+                match tokio::time::timeout(SYNC_RPC_TIMEOUT, client.get_shielded_blocks(cursor, len as u64)).await {
+                    Ok(Ok(p)) => p,
+                    _ => return Err("the node did not serve a block window this wallet needs; retrying".into()),
+                }
             };
             // A reorged or short answer is the NODE not serving this window right now (not
             // synced to it yet, a different chain view for a moment), not evidence against the
@@ -6019,8 +6332,8 @@ impl WalletEntry {
             let same = node.blocks[len - 1].hash == resp.blocks[end].hash
                 && (0..len).all(|k| chain_files::light_digest(&node.blocks[k]) == Some(resp.light_digests[start + k]));
             if !same {
-                if let Some(f) = cache.lock().await.files.clone() {
-                    f.disable("a light file window differs from the node's blocks");
+                if let Some(f) = files.as_ref() {
+                    f.disable(if private { "a light file window differs from its full file" } else { "a light file window differs from the node's blocks" });
                 }
                 log::error!(
                     "wallet {token_p}: the node's blocks differ from the light file's; chain files disabled, the node serves every page",
@@ -6067,7 +6380,9 @@ impl WalletEntry {
         self.stats.light_windows += windows.len() as u64;
         if !windows.is_empty() {
             log::debug!(
-                "wallet {token_p}: light page: blocks re-read from the node, {} ms",
+                "wallet {token_p}: light page: {} window(s) read whole from the {}, {} ms",
+                windows.len(),
+                if private { "full chain file" } else { "node" },
                 t0.elapsed().as_millis(),
                 token_p = log_pseudonym(token)
             );
@@ -6240,7 +6555,7 @@ impl WalletEntry {
         let full_limit = if files_cover_low { SHIELDED_PAGE } else { node_page_limit() };
         if state.resources.prefetch_depth > 1 && self.preview_roll.is_empty() && !probe_next {
             let depth = if files_cover_low { state.resources.prefetch_depth } else { node_read_ahead(state.resources.prefetch_depth) };
-            tokio::spawn(deep_prefetch(state.clone(), client.clone(), self.low, depth, full_limit));
+            tokio::spawn(deep_prefetch(state.clone(), client.clone(), token.to_string(), self.low, depth, full_limit));
         }
         let mut need_full_page = self.need_full_page;
         // The shared chain tree takes ONE page per call: every borrowing wallet's spend
@@ -6335,10 +6650,8 @@ impl WalletEntry {
             // most `SYNC_RPC_TIMEOUT`, and a page still arriving then keeps arriving; the next pass
             // takes it from the cache (or rides the same fetch) instead of asking the node again.
             let fetch_task = {
-                let (cl, st, low) = (client.clone(), state.clone(), self.low);
-                tokio::spawn(async move {
-                    tokio::time::timeout(PAGE_FETCH_CEILING, fetch_shielded_page_traced(&cl, &st.page_cache, low, page_limit)).await
-                })
+                let gate = reserve_page(cache, self.low, page_limit).await;
+                spawn_page_fetch(state, client, self.low, page_limit, gate)
             };
             let fetched = match tokio::time::timeout(SYNC_RPC_TIMEOUT, fetch_task).await {
                 Ok(Ok(Ok(r))) => Some(r),
@@ -6550,17 +6863,16 @@ impl WalletEntry {
             // page: that was tried and measured slower end to end (892 vs 2,219
             // blocks/s) because the page is also the unit of work held under the
             // wallet lock - overlap attacks the fetch without touching that trade.
+            // The next page at the size the pace asks for NOW (or one already coming there), not
+            // at this page's size: a page ridden at 1000 after the pace dropped to 500 used to
+            // prefetch the next at 1000 again while the read-ahead asked for 500 from the same
+            // cursor, so the slow link carried those blocks twice (rc34 audit P1-2).
             if catch_up_page && page_limit == full_limit && resp.blocks.len() as u64 == page_limit {
                 if let Some(next_cursor) = resp.blocks.last().map(|b| b.hash) {
-                    let st = state.clone();
-                    let cl = client.clone();
-                    tokio::spawn(async move {
-                        let _ = tokio::time::timeout(
-                            PAGE_FETCH_CEILING,
-                            fetch_shielded_page(&cl, &st.page_cache, next_cursor, page_limit),
-                        )
-                        .await;
-                    });
+                    let want = if cache.lock().await.files.as_ref().is_some_and(|f| f.covers(&next_cursor)) { SHIELDED_PAGE } else { node_page_limit() };
+                    let size = page_size_at(cache, next_cursor, want).await;
+                    let gate = reserve_page(cache, next_cursor, size).await;
+                    drop(spawn_page_fetch(state, client, next_cursor, size, gate));
                 }
             }
             let settled = resp.sink_blue_score.saturating_sub(SYNC_TIP_MARGIN);
@@ -6861,8 +7173,13 @@ impl WalletEntry {
                 // everything and gained little from the files). Blocks that change nothing need
                 // no check here; rule 3 covers their leaves.
                 let after = (self.db.notes().len(), self.db.history().len(), self.db.balance());
-                let local_files = cache.lock().await.files.as_ref().is_some_and(|f| f.all_local());
-                if (after != before || !changed_blocks.is_empty()) && !local_files {
+                // Not on a device engine either: re-reading the span that changed this wallet from
+                // the node names its payments to the node operator (the same leak as the light
+                // windows). There the publisher signature over each file's SHA-256 stands for the
+                // records, and rule 3 still checks the tree (every received note's commitment)
+                // against the node at a cursor that says nothing about which blocks mattered.
+                let skip_rule2 = cache.lock().await.files.as_ref().is_some_and(|f| f.all_local() || f.is_private());
+                if (after != before || !changed_blocks.is_empty()) && !skip_rule2 {
                     let (first, last) = match (changed_blocks.first(), changed_blocks.last()) {
                         (Some(&f), Some(&l)) => (f, l),
                         _ => (0, resp.blocks.len().saturating_sub(1)),
@@ -8341,6 +8658,20 @@ fn submit_clock(e: &WalletEntry) -> u64 {
 }
 
 impl WalletEntry {
+    /// Forget everything previewed (margin, mempool, lookahead, decrypt-ahead): what replaced the
+    /// wallet's state (a scan receipt) is counted from scratch by the next pass.
+    fn clear_previews(&mut self) {
+        self.preview = Preview::default();
+        self.preview_roll.clear();
+        self.unsettled_nulls.clear();
+        self.mempool = Preview::default();
+        self.mempool_cache.clear();
+        self.lookahead.clear();
+        self.lookahead_at = None;
+        self.lookahead_gen = 0;
+        self.decrypt_ahead.clear();
+    }
+
     /// The DAA score up to which this wallet's own scan has counted the chain.
     fn lookahead_floor(&self) -> u64 {
         (self.scanned as u64).max(self.ingested_daa)
@@ -9480,10 +9811,19 @@ impl AppState {
         // still inside the reorg window: one reorg later the cursor was off the selected chain
         // and the wallet was retired and rescanned (3 Nov, 50 s after registering). Start below
         // the settled depth instead; starting earlier never skips a note, it scans ~300 blocks.
-        let tip = self.node_tip.lock().await.0;
-        let birthday = if tip > BIRTHDAY_SETTLED_DAA { birthday.min(tip - BIRTHDAY_SETTLED_DAA) } else { birthday };
-        let req = kaspa_rpc_core::GetShieldedTreeStateRequest { block_hash: None, below_daa_score: Some(birthday) };
         let Some(client) = self.request_client().await else { return BirthdayPlacement::Unknown };
+        // The tip is not known in the first seconds after start (the health probe has not
+        // answered yet): ask for it, because without it the settled clamp below was skipped and
+        // a wallet registered then could start inside the reorg window (rc34 audit P2-4).
+        let mut tip = self.node_tip.lock().await.0;
+        if tip == 0 {
+            match tokio::time::timeout(std::time::Duration::from_secs(10), client.get_block_dag_info()).await {
+                Ok(Ok(d)) if d.virtual_daa_score > 0 => tip = d.virtual_daa_score,
+                _ => return BirthdayPlacement::Unknown,
+            }
+        }
+        let birthday = birthday_settled(birthday, tip);
+        let req = kaspa_rpc_core::GetShieldedTreeStateRequest { block_hash: None, below_daa_score: Some(birthday) };
         let ts = match tokio::time::timeout(std::time::Duration::from_secs(30), client.get_shielded_tree_state_call(None, req)).await {
             Ok(Ok(ts)) => ts,
             Ok(Err(e)) => return BirthdayPlacement::from_refusal(&e.to_string()),
@@ -10865,10 +11205,14 @@ async fn mempool_loop(state: Arc<AppState>) {
         // included — was fetched and thrown away ~1.4 times a second for the length of
         // a restore, kept "active" by nothing more than the app's 1 s status poll. A
         // wallet with no snapshot yet has not finished a pass and counts as behind.
-        let ready = {
-            let snaps = state.snapshots.lock().await;
-            active.iter().filter(|t| snaps.get(*t).is_some_and(|s| s.caught_up)).count()
+        // Ready means caught up NOW, read from the wallet itself (a wallet mid-pass holds its lock
+        // and counts as busy, not ready). The last snapshot is not enough: after an app resume it
+        // still said caught up, and the whole mempool was fetched every ~0.7 s on a slow link
+        // through the first catch-up pass (rc34 audit P2-6).
+        let candidates: Vec<(String, Wallet)> = {
+            state.wallets.lock().await.iter().filter(|(k, _)| active.contains(*k)).map(|(k, v)| (k.clone(), v.clone())).collect()
         };
+        let ready = candidates.iter().filter(|(_, w)| w.try_lock().is_ok_and(|e| e.caught_up)).count();
         if ready > 0 {
             // One decode of the mempool, shared by every wallet.
             let bundles: Vec<ShieldedBundle> =
@@ -10895,14 +11239,18 @@ async fn mempool_loop(state: Arc<AppState>) {
                 log::info!("mempool: {} shielded bundle(s) pending", bundles.len());
                 last_seen = bundles.len();
             }
-            let wallets: Vec<(String, Wallet)> = {
-                state.wallets.lock().await.iter().filter(|(k, _)| active.contains(*k)).map(|(k, v)| (k.clone(), v.clone())).collect()
-            };
-            for (token, w) in wallets {
+            for (token, w) in candidates {
                 // try_lock, never lock: if the sync loop is mid-chunk on this wallet, skip it
                 // and catch it next tick. Blocking here would re-couple us to the very queue
                 // this loop exists to escape.
                 let Ok(mut e) = w.try_lock() else { continue };
+                // Only a wallet at the tip: a behind one has no margin preview to de-duplicate
+                // against (its `unsettled_nulls` is empty), so a transaction mined above its
+                // cursor and still in the mempool was counted by the mempool AND the lookahead
+                // (rc34 audit P2-1). The sync pass clears a behind wallet's mempool figure.
+                if !e.caught_up {
+                    continue;
+                }
                 e.scan_mempool(&bundles);
                 let snap = snap_from_entry(state.address_of(&e.db), &e, e.chain_len);
                 drop(e);
@@ -11480,33 +11828,38 @@ async fn sync_one_wallet(state: Arc<AppState>, token: String, w: Wallet, chain_l
 
     drop_held_leaves(&state, &token, &mut e);
 
-    // A wallet that is behind still shows what was just paid to it: read the newest blocks above
-    // its cursor and preview them (see `WalletEntry::lookahead`). Outside the lock, so a slow node
-    // delays only the look, never a status call, a spend or the next pass.
+    // A wallet that is behind still shows what was just paid to it: the newest blocks above its
+    // cursor, previewed (see `WalletEntry::lookahead`). Read in the background, never awaited here,
+    // so a slow node delays only the look, never a status call, a spend or the next pass.
     if token != CHAIN_TREE_TOKEN && !e.db.poisoned() {
         if e.caught_up || !e.preview_roll.is_empty() {
             e.lookahead.clear();
+            e.lookahead_gen = 0;
         } else {
             // The mempool preview is refreshed only for wallets at the tip (`mempool_loop`), so a
             // wallet that fell behind would keep its last figure, and a transaction in it that has
             // since been mined would be counted again by the lookahead.
             e.mempool = Preview::default();
         }
-        if !e.caught_up && e.preview_roll.is_empty() && e.lookahead_at.is_none_or(|t| t.elapsed() >= LOOKAHEAD_EVERY) {
-            e.lookahead_at = Some(std::time::Instant::now());
+        if !e.caught_up && e.preview_roll.is_empty() && lookahead_enabled() {
             // The start on a 900-DAA grid, the wallet's own floor included: wallets a few minutes
             // apart ask the same question, and one shared read answers all of them.
             let window = chain_len.saturating_sub(LOOKAHEAD_DAA) / 900 * 900;
-            let from_daa = (e.lookahead_floor() + 1).max(window) / 900 * 900;
-            drop(e);
-            let read = shared_lookahead(&sync_client, &state, from_daa, chain_len).await;
-            e = w.lock().await;
-            if let Some(read) = read {
+            let floor = e.lookahead_floor();
+            let from_daa = (floor + 1).max(window) / 900 * 900;
+            // Never waited for: what is held is folded in now, and a due refresh runs in its own
+            // task (one at a time); its result is folded in by a later pass.
+            let (held, due) = lookahead_held(&state, from_daa);
+            if due && e.lookahead_at.is_none_or(|t| t.elapsed() >= lookahead_every()) {
+                e.lookahead_at = Some(std::time::Instant::now());
+                spawn_lookahead_refresh(sync_client.clone(), state.clone(), from_daa, chain_len, floor);
+            }
+            if let Some(s) = held.filter(|s| s.generation != e.lookahead_gen) {
+                e.lookahead_gen = s.generation;
                 let had = e.lookahead_pending();
                 // Blocks this wallet's scan already counted are not trial-decrypted again (the
                 // shared pages start on the grid, up to 900 DAA below its floor).
-                let floor = e.lookahead_floor();
-                e.lookahead_apply(read, chain_len, |db, b| {
+                e.lookahead_apply(look_pages(&s, from_daa), chain_len, |db, b| {
                     if b.daa_score <= floor {
                         return Preview::default();
                     }
@@ -12911,7 +13264,10 @@ async fn status(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Json<
         // The cache starts as (0, now): before any answer from the node, "fresh" meant
         // nothing and status reported a connected node at height 0 for 30 s while the
         // engine could not reach it at all.
-        (tip > 0 && at.elapsed() < std::time::Duration::from_secs(30), tip)
+        // Pages arriving from the node are as good a sign of life as a probe answer: on a slow
+        // phone link the 10 s health probe queues behind them, the tip went stale and the status
+        // read "node disconnected" through a catch-up that was flowing (rc34 audit P2-7).
+        (tip > 0 && (at.elapsed() < std::time::Duration::from_secs(30) || node_pages_flowing(std::time::Duration::from_secs(30))), tip)
     };
 
     let mut resp = status_base(&state.network, node_connected, daa_score);
@@ -14119,6 +14475,12 @@ async fn wallet_scan_receipt_export(
     let shared_base = state.chain_tree_base.load(std::sync::atomic::Ordering::Relaxed);
 
     let mut e = w.lock().await;
+    // A receipt carries the wallet's notes, not the ones parked by a send still in flight. Should
+    // that send be lost, this daemon would hand the notes back (reclaim) but the importer never
+    // had them: its balance stays short until a rescan from below them (rc34 audit P1-5).
+    if !e.db.pending_spends().is_empty() {
+        return Err(err(StatusCode::CONFLICT, "a payment from this wallet is still settling; export the receipt once it is confirmed"));
+    }
     // Every note must carry a witness at the anchor, because the importer has no leaf
     // stream to rebuild one from. Top them up first; the export refuses if they still lag.
     tokio::task::block_in_place(|| e.advance_spend_witnesses_bounded(shared_covers, shared_base));
@@ -14162,6 +14524,11 @@ async fn wallet_scan_receipt_import(
     let token = token_from(&headers, state.allow_default_token)?;
     let w = state.get_wallet(&token).await.ok_or_else(|| err(StatusCode::NOT_FOUND, "no wallet loaded"))?;
     let raw = unhex(&req.receipt).ok_or_else(|| err(StatusCode::BAD_REQUEST, "receipt must be hex"))?;
+    // The send gate for the whole adoption, as every send holds it: the receipt replaces the
+    // wallet's state, and a send composed meanwhile would park notes the swap then forgets
+    // (rc34 audit P1-6).
+    let gate = state.send_gate(&token).await;
+    let _sending = gate.lock().await;
 
     // Phase 1: take the key and the current cursor, then let the lock go — parsing is
     // CPU-bound and the node call below must never happen under the entry lock.
@@ -14243,6 +14610,12 @@ async fn wallet_scan_receipt_import(
             "wallet {token_p}: scanned on while its receipt was checked; the receipt still reaches further and is adopted",
             token_p = log_pseudonym(&token));
     }
+    // A parked spend (and the change it owes back) lives only in this wallet's state, which the
+    // receipt replaces: its notes would come back spendable and the next send be refused as a
+    // double spend. Wait for it to settle.
+    if !e.db.pending_spends().is_empty() || e.db.pending_change() > 0 {
+        return Err(err(StatusCode::CONFLICT, "a payment from this wallet is still settling; adopt the receipt once it is confirmed"));
+    }
     // Marked BEFORE the state is swapped in, so no checkpoint of the receipt's view is ever
     // on disk without it (the sync loop saves under this same entry lock).
     std::fs::write(receipt_mark_path(&state.wallet_dir, &token), meta.scanned_daa.to_string()).map_err(|why| {
@@ -14251,10 +14624,15 @@ async fn wallet_scan_receipt_import(
     let balance = db.balance();
     let notes = db.notes().len();
     e.db = db;
-    e.scanned = meta.scanned_daa as usize;
+    // The block the scan resumes from is the locator's, at or below the receipt's DAA: count
+    // from there, as the cursor does (rc34 audit P2-10).
+    e.scanned = (ts.daa_score as usize).min(meta.scanned_daa as usize);
+    e.ingested_daa = e.scanned as u64;
     e.low = low;
     e.caught_up = false;
     e.boundaries.clear();
+    // Everything previewed above the old cursor belonged to the replaced state.
+    e.clear_previews();
     // The receipt's block: a chain block at which this wallet's tree was just checked to be the
     // node's (size and root). Without it the adopted wallet had no matured anchor until it had
     // scanned ~630 blocks past the receipt, although every note in it may be long spendable.
@@ -17445,6 +17823,20 @@ const WARM_ENDPOINT_BUDGET_SECS: u64 = 90;
 /// public proxy, so anyone could force the shared tree's full subtree-cache build, which skips
 /// the memory floor and the not-while-proving gate on purpose. No connection info (a test
 /// router, an embedder that serves without it) is refused too.
+/// [`require_local_operator`], on an engine that has operator routes at all
+/// (`ResourceLimits::operator_routes`). An embedded engine on a phone listens on loopback, where
+/// every other app on the device is "local": `/api/admin/memory` showed them wallet pseudonyms,
+/// note counts and sync state (rc34 audit P2-5). The app never calls these routes.
+fn require_operator(
+    state: &AppState,
+    peer: Option<axum::extract::ConnectInfo<SocketAddr>>,
+) -> Result<(), (StatusCode, Json<serde_json::Value>)> {
+    if !state.resources.operator_routes {
+        return Err(err(StatusCode::NOT_FOUND, "no operator routes on this engine"));
+    }
+    require_local_operator(peer)
+}
+
 fn require_local_operator(
     peer: Option<axum::extract::ConnectInfo<SocketAddr>>,
 ) -> Result<(), (StatusCode, Json<serde_json::Value>)> {
@@ -17462,7 +17854,7 @@ async fn admin_memory(
     axum::extract::State(state): axum::extract::State<Arc<AppState>>,
     peer: Option<axum::extract::ConnectInfo<SocketAddr>>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
-    require_local_operator(peer)?;
+    require_operator(&state, peer)?;
     let rss_kb = std::fs::read_to_string("/proc/self/status")
         .ok()
         .and_then(|st| st.lines().find(|l| l.starts_with("VmRSS:")).and_then(|l| l.split_whitespace().nth(1)).and_then(|v| v.parse::<u64>().ok()))
@@ -17517,7 +17909,7 @@ async fn warm_chain_tree(
     peer: Option<axum::extract::ConnectInfo<SocketAddr>>,
     headers: HeaderMap,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
-    require_local_operator(peer)?;
+    require_operator(&state, peer)?;
     let _token = token_from(&headers, state.allow_default_token)?;
     let ct = state
         .wallets
@@ -17645,7 +18037,7 @@ async fn warm_wallet(
     peer: Option<axum::extract::ConnectInfo<SocketAddr>>,
     headers: HeaderMap,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
-    require_local_operator(peer)?;
+    require_operator(&state, peer)?;
     let token = token_from(&headers, state.allow_default_token)?;
     let w = state
         .get_wallet_internal(&token)
@@ -18733,7 +19125,13 @@ pub async fn serve(cfg: Config, mut shutdown: tokio::sync::oneshot::Receiver<()>
     let require_bearer = cfg.require_bearer;
     let idle_timeout = cfg.idle_timeout;
     if wallet_secret.is_none() {
-        log::warn!("no wallet secret set: seed files are stored in PLAINTEXT (0600 on unix)");
+        // Say what is actually on disk: a phone or desktop engine holds viewing keys only
+        // (watch-only), and "seed files are stored in PLAINTEXT" there alarmed people about a seed
+        // the engine never had.
+        match plaintext_seed_files(&wallet_dir) {
+            0 => log::info!("no wallet secret set: no seed is stored here (watch-only wallets keep only a viewing key); a seed created or imported here would be stored unencrypted (0600 on unix)"),
+            n => log::warn!("no wallet secret set: {n} wallet file(s) here keep their seed in PLAINTEXT (0600 on unix)"),
+        }
     }
     if cfg.allow_default_token {
         log::warn!("allow_default_token: tokenless requests map to the 'default' wallet; use only on a trusted single-user localhost");
@@ -18902,8 +19300,12 @@ pub async fn serve(cfg: Config, mut shutdown: tokio::sync::oneshot::Receiver<()>
                     });
                     if let Some(f) = pc.files.as_ref() {
                         f.set_light(light && !f.all_local());
+                        // A device engine never asks the node for what concerns its wallet: a light
+                        // window that may, and a file page that changed it, are taken from the signed
+                        // full files instead (chain_files rule 3, the tree against the node, stays).
+                        f.set_private(!resources.shared_leaf_store && !f.all_local());
                         if f.light_enabled() {
-                            log::info!("chain files: light files where published (a window that may concern a wallet is read from the node)");
+                            log::info!("chain files: light files where published (a window that may concern a wallet is read whole from the full file on the CDN, never from the node)");
                         }
                     }
                 }
@@ -19075,10 +19477,7 @@ pub async fn serve(cfg: Config, mut shutdown: tokio::sync::oneshot::Receiver<()>
                             // new channel asks for them again from scratch on the same full link.
                             // A channel that is really dead brings no pages either, so it is still
                             // replaced, at most ~20 s later.
-                            let pages_flowing = NODE_PAGE_LAST_DONE
-                                .lock()
-                                .unwrap_or_else(|p| p.into_inner())
-                                .is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(20));
+                            let pages_flowing = node_pages_flowing(std::time::Duration::from_secs(20));
                             let strikes = if pages_flowing { 10 } else { 3 };
                             if failures >= strikes {
                                 log::warn!("node connection failed {failures} health probes ({e}); reconnecting");
@@ -23957,7 +24356,7 @@ mod lookahead_tests {
         assert!(look_page_settled(&b, tip), "its last block is 1,000 below the sink");
         assert!(!look_page_settled(&c, tip), "a short page is bounded by the tip");
         assert!(!look_page_settled(&b, tip - 1_000 + SYNC_TIP_MARGIN - 1), "not yet settled under an older sink");
-        let s = SharedLook { covers_from: tip - 3_000, pages: Arc::new(vec![a, b, c]), at: std::time::Instant::now() };
+        let s = SharedLook { covers_from: tip - 3_000, pages: Arc::new(vec![a, b, c]), at: std::time::Instant::now(), generation: 1, file_pages: 0, files_end: None };
         let lows = |r: LookaheadRead| match r {
             LookaheadRead::Pages { resume, pages } => {
                 assert!(resume.is_none(), "a wallet rebuilds from the shared pages, reusing its previews by hash");
@@ -24078,6 +24477,54 @@ mod lookahead_tests {
         assert!(e.lookahead.is_empty());
     }
 
+    /// rc34 audit P1-6: an adopted receipt replaces the wallet's state; nothing previewed for the
+    /// replaced state (margin, mempool, lookahead) may keep counting.
+    #[test]
+    fn a_receipt_adoption_forgets_every_preview() {
+        let tip = 100_000u64;
+        let mut e = entry_at((tip - 8_400) as usize);
+        e.lookahead_apply(LookaheadRead::Pages { resume: None, pages: vec![page(tip - 1_000, tip, tip)] }, tip, paid_at(tip - 60));
+        e.lookahead_gen = 5;
+        e.mempool = Preview { incoming: 7, outgoing: 0 };
+        e.preview = Preview { incoming: 3, outgoing: 0 };
+        assert!(!e.lookahead_pending().is_zero());
+        e.clear_previews();
+        assert!(e.lookahead_pending().is_zero());
+        assert!(e.mempool.is_zero() && e.preview.is_zero());
+        assert_eq!(e.lookahead_gen, 0, "the next pass folds the shared look in again");
+        let snap = snap_from_entry(String::new(), &e, tip);
+        assert_eq!(snap.pending_in, 0);
+    }
+
+    /// rc34 audit P1-4: the shared look only grows by what a refresh really read; a wallet folds
+    /// it in when its generation moved. A refresh that read nothing leaves the generation, so the
+    /// arriving payment stays shown instead of blinking out.
+    #[test]
+    fn a_refresh_that_read_nothing_keeps_the_arriving_payment() {
+        let tip = 100_000u64;
+        let mut e = entry_at((tip - 8_400) as usize);
+        let s = SharedLook { covers_from: tip - 1_000, pages: Arc::new(vec![page(tip - 1_000, tip, tip)]), at: std::time::Instant::now(), generation: 9, file_pages: 0, files_end: None };
+        let fold = |e: &mut WalletEntry, s: &SharedLook| {
+            if s.generation != e.lookahead_gen {
+                e.lookahead_gen = s.generation;
+                e.lookahead_apply(look_pages(s, tip - 1_000), tip, paid_at(tip - 60));
+            }
+        };
+        fold(&mut e, &s);
+        assert_eq!(e.lookahead_pending().incoming, 1_250_000_000);
+        // The next refresh timed out: the same pages, the same generation, a newer `at`.
+        let again = SharedLook { at: std::time::Instant::now(), ..s.clone() };
+        fold(&mut e, &again);
+        assert_eq!(e.lookahead_pending().incoming, 1_250_000_000, "still arriving");
+        // A refresh that read 15 new blocks on from the newest held one (not the settled margin again).
+        let more = SharedLook { pages: Arc::new(vec![page(tip - 1_000, tip, tip + 15), page(tip + 1, tip + 15, tip + 15)]), generation: 10, ..s.clone() };
+        fold(&mut e, &more);
+        assert_eq!(e.lookahead_pending().incoming, 1_250_000_000);
+        let daas: Vec<u64> = e.lookahead.iter().map(|x| x.daa_score).collect();
+        assert!(daas.windows(2).all(|w| w[1] == w[0] + 1), "contiguous, no duplicates");
+        assert_eq!(daas.last(), Some(&(tip + 15)));
+    }
+
     /// Old blocks fall out of the window, and ingested ones go except the newest (kept as a
     /// resume point, counting nothing).
     #[test]
@@ -24087,5 +24534,132 @@ mod lookahead_tests {
         e.lookahead_apply(LookaheadRead::Pages { resume: None, pages: vec![page(tip - 2_000, tip, tip)] }, tip, |_, _| Preview::default());
         assert_eq!(e.lookahead.front().map(|x| x.daa_score), Some(tip - 500));
         assert!(e.lookahead.len() <= 501);
+    }
+}
+
+#[cfg(test)]
+mod rc34_fix_tests {
+    use super::*;
+
+    fn cache() -> Mutex<PageCache> {
+        let mut r = ResourceLimits::default();
+        r.page_decode_threads = 1;
+        Mutex::new(PageCache::new(&r))
+    }
+
+    /// P1-2: a cursor whose page is already on its way at ANY size on the pacing ladder is asked
+    /// at that size, smaller ones included, so the slow link never carries the same blocks twice;
+    /// and a page reserved before its fetch task runs counts as coming at once.
+    #[tokio::test]
+    async fn a_page_coming_at_any_size_is_ridden_not_asked_again() {
+        let c = cache();
+        let low = RpcHash::from_bytes([3; 32]);
+        assert_eq!(page_size_at(&c, low, 500).await, 500, "nothing held: the pace's size");
+        let gate = reserve_page(&c, low, 250).await;
+        assert_eq!(page_size_at(&c, low, 500).await, 250, "a smaller page already coming is ridden");
+        let big = reserve_page(&c, low, SHIELDED_PAGE).await;
+        assert_eq!(page_size_at(&c, low, 500).await, SHIELDED_PAGE, "the biggest coming first");
+        drop(big);
+        drop(gate);
+        assert_eq!(page_size_at(&c, low, 500).await, 500, "released gates are not coming any more");
+    }
+
+    /// P2-2: a fetch from before a reconnect releases only its OWN gate, not the one the new
+    /// channel's fetch of the same page took after `in_flight.clear()`.
+    #[tokio::test]
+    async fn an_old_fetch_does_not_release_the_new_channels_gate() {
+        let c = cache();
+        let key = (RpcHash::from_bytes([4; 32]), 500u64);
+        let old = reserve_page(&c, key.0, key.1).await;
+        c.lock().await.in_flight.clear(); // the reconnect
+        let new = reserve_page(&c, key.0, key.1).await;
+        assert!(!Arc::ptr_eq(&old, &new));
+        release_gate(&mut *c.lock().await, key, &old);
+        assert!(c.lock().await.in_flight.get(&key).is_some_and(|g| Arc::ptr_eq(g, &new)), "the new gate stays");
+        release_gate(&mut *c.lock().await, key, &new);
+        assert!(c.lock().await.in_flight.get(&key).is_none());
+    }
+
+    /// P2-3: one read-ahead per wallet, held while it brings pages (however long that takes), and
+    /// another wallet's read-ahead is not blocked by it.
+    #[test]
+    fn the_read_ahead_slot_is_per_wallet_and_lives_while_pages_come() {
+        let a = deep_prefetch_claim("rc34-a").expect("free");
+        assert!(deep_prefetch_claim("rc34-a").is_none(), "one at a time for a wallet");
+        let b = deep_prefetch_claim("rc34-b").expect("another wallet has its own");
+        // Age wallet a's slot past the stuck limit, then a page arrives: it is alive again.
+        {
+            let mut r = DEEP_PREFETCH_RUNNING.lock().unwrap();
+            let m = r.as_mut().unwrap();
+            m.get_mut("rc34-a").unwrap().1 = std::time::Instant::now() - DEEP_PREFETCH_STUCK - std::time::Duration::from_secs(1);
+        }
+        deep_prefetch_beat("rc34-a", a);
+        assert!(deep_prefetch_claim("rc34-a").is_none(), "a page just arrived: still running");
+        // No page for longer than the limit: a dead channel; the slot is taken over.
+        {
+            let mut r = DEEP_PREFETCH_RUNNING.lock().unwrap();
+            r.as_mut().unwrap().get_mut("rc34-a").unwrap().1 = std::time::Instant::now() - DEEP_PREFETCH_STUCK - std::time::Duration::from_secs(1);
+        }
+        let a2 = deep_prefetch_claim("rc34-a").expect("stuck: taken over");
+        deep_prefetch_release("rc34-a", a); // the stuck one ending late frees nothing
+        assert!(deep_prefetch_claim("rc34-a").is_none());
+        deep_prefetch_release("rc34-a", a2);
+        deep_prefetch_release("rc34-b", b);
+        assert!(deep_prefetch_claim("rc34-a").is_some());
+        deep_prefetch_release("rc34-a", a2 + 1);
+    }
+
+    /// P2-4: the settled clamp holds whenever the tip is known; `frontier_below_daa` now asks the
+    /// node for the tip instead of skipping the clamp while its cached tip is still 0.
+    #[test]
+    fn a_birthday_is_held_below_the_settled_depth() {
+        let tip = 1_000_000;
+        assert_eq!(birthday_settled(tip, tip), tip - BIRTHDAY_SETTLED_DAA);
+        assert_eq!(birthday_settled(5, tip), 5);
+        assert_eq!(birthday_settled(tip, 0), tip, "unknown tip: no clamp possible, so the caller must not get here");
+    }
+
+    /// P2-5: the operator routes are off on an embedded engine (the default), even from loopback.
+    #[test]
+    fn an_embedded_engine_has_no_operator_routes() {
+        assert!(!ResourceLimits::default().operator_routes, "apps build their engine from the defaults");
+    }
+
+    /// P2-7: pages arriving are a sign of life for `node_connected`.
+    #[test]
+    fn pages_flowing_counts_as_connected() {
+        *NODE_PAGE_LAST_DONE.lock().unwrap() = Some(std::time::Instant::now());
+        assert!(node_pages_flowing(std::time::Duration::from_secs(30)));
+    }
+
+    /// The lookahead plan per link: a fast link reads everything; a slow one never puts the look
+    /// on the node while the tail pieces can serve it, and reads only the tip, only while the
+    /// catch-up still needs minutes, when they cannot.
+    #[test]
+    fn the_lookahead_spares_a_slow_link() {
+        let mins = |m: u64| Some(std::time::Duration::from_secs(60 * m));
+        assert_eq!(look_mode(true, true, None), LookMode::Full);
+        assert_eq!(look_mode(true, false, mins(0)), LookMode::Full);
+        assert_eq!(look_mode(false, true, mins(30)), LookMode::FilesOnly, "slow + tail: CDN only, never the node");
+        assert_eq!(look_mode(false, false, mins(5)), LookMode::Tiny, "slow, no tail, far behind: the tip only");
+        assert_eq!(look_mode(false, false, mins(1)), LookMode::Off, "the catch-up gets there within two minutes itself");
+        assert_eq!(look_mode(false, false, None), LookMode::Off, "the link is not measured yet");
+    }
+
+    /// The "no wallet secret" line says what is on disk: watch-only wallet files hold no seed.
+    #[test]
+    fn only_plaintext_seeds_are_counted() {
+        let dir = std::env::temp_dir().join(format!("rc34-seed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let d = dir.display().to_string();
+        assert_eq!(plaintext_seed_files(&d), 0);
+        save_fvk(&d, "watch", "mainnet", &[7u8; 96], 0, false).unwrap();
+        assert_eq!(plaintext_seed_files(&d), 0, "a watch-only wallet holds no seed");
+        save_seed(&d, "enc", "mainnet", &[5u8; 32], 0, Some("a long passphrase")).unwrap();
+        assert_eq!(plaintext_seed_files(&d), 0, "an encrypted seed is not plaintext");
+        save_seed(&d, "plain", "mainnet", &[6u8; 32], 0, None).unwrap();
+        assert_eq!(plaintext_seed_files(&d), 1);
+        std::fs::remove_dir_all(&dir).ok();
     }
 }
