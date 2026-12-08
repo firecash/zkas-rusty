@@ -1,7 +1,7 @@
 // Runs the wallet engine with EXACTLY the configuration walletd-mobile `start` uses
 // (zkas-signer walletd-mobile/src/lib.rs: rc32 @3475559d, plus device_cpus/set_scan_threads from integ). Bench only.
 //   phone_bench <node host:port> <listen port> <wallet dir>
-// Env: CHAIN_FILES unset = the phone default (default_for_node(node)); "" = off (Fast sync off);
+// Env: NETWORK (default mainnet). CHAIN_FILES unset = the phone default (default_for_node(node)); "" = off (Fast sync off);
 //      anything else = that URL/dir. MEM_BUDGET_MB = the Android memory class (0 = unknown).
 use std::net::SocketAddr;
 fn main() {
@@ -36,7 +36,8 @@ fn main() {
         rpc_server: node,
         listen,
         wallet_dir: dir,
-        network: "mainnet".to_string(),
+        // NETWORK=devnet for a private devnet run (the phone itself is mainnet only).
+        network: std::env::var("NETWORK").unwrap_or_else(|_| "mainnet".to_string()),
         allow_origin: vec!["http://localhost".into(), "https://localhost".into(), "capacitor://localhost".into()],
         allow_default_token: false,
         enable_multiparty: false,
