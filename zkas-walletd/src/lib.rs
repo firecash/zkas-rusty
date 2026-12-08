@@ -2140,6 +2140,8 @@ impl WalletEntry {
     /// Journal that this wallet's scan restarts from its birthday: every credit is re-found and
     /// journaled again; a ledger reviews any that is not.
     fn journal_rebuild(&mut self, dir: &str, token: &str) {
+        // Whatever was verified before, this wallet is being rebuilt: its next load checks again.
+        let _ = std::fs::remove_file(verified_path(dir, token));
         // Only a wallet that journals: a seed wallet, or one with a journal already (a
         // watch-only phone wallet must not get a file for a rebuild alone).
         let journals = self.journal.is_some() || self.key.seed().is_ok() || std::path::Path::new(&deposit_journal_path(dir, token)).exists();
@@ -2757,6 +2759,8 @@ fn birthday_settled(birthday: u64, tip: u64) -> u64 {
 fn node_pages_flowing(within: std::time::Duration) -> bool {
     NODE_PAGE_LAST_DONE.lock().unwrap_or_else(|p| p.into_inner()).is_some_and(|t| t.elapsed() < within)
 }
+/// The node page size a paced (single-wallet) engine starts at.
+const NODE_PAGE_START_PACED: u64 = 250;
 /// Smallest node page the pacing goes down to.
 const NODE_PAGE_MIN: u64 = 125;
 /// A page costing more than this halves the page; under `NODE_PAGE_FAST` it doubles back.
@@ -2810,6 +2814,9 @@ const IDLE_SYNC_POLL_SLOW: std::time::Duration = std::time::Duration::from_secs(
 /// Tip hold is used only within this many DAA of the tip (a caught-up wallet trails it by
 /// ~`SYNC_TIP_MARGIN`); further behind, the catch-up pages and their read-ahead take over.
 const TIP_HOLD_MAX_BEHIND: u64 = 4 * SYNC_TIP_MARGIN;
+/// A tip page that finds the newest held block reorged away reads again from this many held
+/// blocks back before giving the hold up (tip reorgs are a block or two deep).
+const TIP_REORG_STEP_BACK: usize = 24;
 
 /// Node calls this process made, by kind (`/health` `node_rpc`, and one `node_rpc` log line a
 /// minute on a single-wallet engine): what a slow link is spending its round trips on.
@@ -2821,6 +2828,8 @@ struct NodeRpcCounts {
     mempool_info: std::sync::atomic::AtomicU64,
     tree_state: std::sync::atomic::AtomicU64,
     sink: std::sync::atomic::AtomicU64,
+    /// Tip pages that found the newest held block reorged away (not a call; what they cost).
+    tip_reorgs: std::sync::atomic::AtomicU64,
 }
 static NODE_RPC: NodeRpcCounts = NodeRpcCounts {
     pages: std::sync::atomic::AtomicU64::new(0),
@@ -2830,12 +2839,13 @@ static NODE_RPC: NodeRpcCounts = NodeRpcCounts {
     mempool_info: std::sync::atomic::AtomicU64::new(0),
     tree_state: std::sync::atomic::AtomicU64::new(0),
     sink: std::sync::atomic::AtomicU64::new(0),
+    tip_reorgs: std::sync::atomic::AtomicU64::new(0),
 };
 fn rpc_count(c: &std::sync::atomic::AtomicU64) {
     c.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 impl NodeRpcCounts {
-    fn snapshot(&self) -> [u64; 7] {
+    fn snapshot(&self) -> [u64; 8] {
         use std::sync::atomic::Ordering::Relaxed;
         [
             self.pages.load(Relaxed),
@@ -2845,12 +2855,13 @@ impl NodeRpcCounts {
             self.mempool_info.load(Relaxed),
             self.tree_state.load(Relaxed),
             self.sink.load(Relaxed),
+            self.tip_reorgs.load(Relaxed),
         ]
     }
     fn json(&self) -> serde_json::Value {
-        let [pages, page_blocks, dag_info, mempool_entries, mempool_info, tree_state, sink] = self.snapshot();
+        let [pages, page_blocks, dag_info, mempool_entries, mempool_info, tree_state, sink, tip_reorgs] = self.snapshot();
         serde_json::json!({ "pages": pages, "page_blocks": page_blocks, "dag_info": dag_info, "mempool_entries": mempool_entries,
-            "mempool_info": mempool_info, "tree_state": tree_state, "sink": sink })
+            "mempool_info": mempool_info, "tree_state": tree_state, "sink": sink, "tip_reorgs": tip_reorgs })
     }
 }
 
@@ -2894,6 +2905,30 @@ fn node_read_ahead(configured: usize) -> usize {
     }
 }
 
+/// How long a recently measured page of each size took (ms; sizes 125, 250, 500, 1000), and when.
+static NODE_PAGE_COST_AT: std::sync::Mutex<[(u64, Option<std::time::Instant>); 4]> = std::sync::Mutex::new([(0, None); 4]);
+/// A size's cost is remembered this long (a phone moves between links).
+const PAGE_COST_MEMORY: std::time::Duration = std::time::Duration::from_secs(600);
+
+fn page_cost_slot(size: u64) -> Option<usize> {
+    [125u64, 250, 500, 1000].iter().position(|s| *s == size)
+}
+
+/// The cost of a `size` page measured within `PAGE_COST_MEMORY` (0: not known).
+fn page_cost_at(size: u64) -> u64 {
+    let Some(i) = page_cost_slot(size) else { return 0 };
+    let c = NODE_PAGE_COST_AT.lock().unwrap_or_else(|p| p.into_inner())[i];
+    if c.1.is_some_and(|t| t.elapsed() < PAGE_COST_MEMORY) { c.0 } else { 0 }
+}
+
+/// The latest full page of `size` took `ms` (the latest, not an average: an average with what the
+/// size cost before the link changed made a slow page look cheap).
+fn note_page_cost_at(size: u64, ms: u64) {
+    if let Some(i) = page_cost_slot(size) {
+        NODE_PAGE_COST_AT.lock().unwrap_or_else(|p| p.into_inner())[i] = (ms.max(1), Some(std::time::Instant::now()));
+    }
+}
+
 /// Record one page the node served: `limit` asked, `blocks` returned, `rpc` from request to the
 /// whole answer. The node answers one page per connection at a time, so a page queued behind
 /// read-ahead waited for those first; its own cost is at most the time since the previous page
@@ -2916,7 +2951,26 @@ fn note_node_page(limit: u64, blocks: usize, rpc: std::time::Duration) {
     let prev = NODE_PAGE_COST_MS.load(Relaxed);
     let ewma = if prev == 0 { cost } else { (prev * 7 + cost * 3) / 10 };
     NODE_PAGE_COST_MS.store(ewma.max(1), Relaxed);
-    if ewma > NODE_PAGE_SLOW.as_millis() as u64 && cur > NODE_PAGE_MIN {
+    // What each size cost when last measured (recently): a smaller page that is not clearly cheaper
+    // means the time goes to round trips, not bytes (the owner's phone: 500 blocks ~11.4 s, 250
+    // ~11.1 s), and halving the page there only halves the throughput.
+    let known = |size: u64| page_cost_at(size);
+    note_page_cost_at(cur, cost);
+    let here = known(cur);
+    // `small` pages costing more than 3/4 of what pages twice their size cost: round trips, not bytes.
+    let latency_bound = |small: u64, small_ms: u64, big_ms: u64| small < SHIELDED_PAGE && small_ms > 0 && big_ms > 0 && small_ms * 4 > big_ms * 3;
+    let smaller_no_cheaper = latency_bound(cur / 2, known(cur / 2), here);
+    if cur < SHIELDED_PAGE && (latency_bound(cur, here, known(cur * 2)) || (smaller_no_cheaper && known(cur * 2) == 0 && ewma > NODE_PAGE_FAST.as_millis() as u64)) {
+        // Back to the bigger page: as many round trips, more blocks each.
+        let next = cur * 2;
+        NODE_PAGE_LIMIT.store(next, Relaxed);
+        NODE_PAGE_COST_MS.store(known(next).max(1), Relaxed);
+        log::info!(
+            "node pages: {cur} blocks took ~{:.1} s, about what {next} took (~{:.1} s): the link is bound by round trips, not bytes; asking for {next} at a time",
+            ewma as f64 / 1e3,
+            known(next) as f64 / 1e3
+        );
+    } else if ewma > NODE_PAGE_SLOW.as_millis() as u64 && cur > NODE_PAGE_MIN && !smaller_no_cheaper {
         let next = (cur / 2).max(NODE_PAGE_MIN);
         NODE_PAGE_LIMIT.store(next, Relaxed);
         NODE_PAGE_COST_MS.store((ewma * next / cur).max(1), Relaxed);
@@ -2962,15 +3016,38 @@ mod node_page_pace_tests {
         }
         assert_eq!(node_page_limit(), SHIELDED_PAGE, "fast again: back to full pages");
         assert_eq!(node_read_ahead(8), 8);
+        // Bytes-bound: the time follows the size (40 s per 125 blocks, ~2 KB/s).
         for _ in 0..20 {
             *NODE_PAGE_LAST_DONE.lock().unwrap() = None;
-            note_node_page(node_page_limit(), node_page_limit() as usize, std::time::Duration::from_secs(40));
+            let n = node_page_limit();
+            note_node_page(n, n as usize, std::time::Duration::from_millis(320 * n));
         }
         assert_eq!(node_page_limit(), NODE_PAGE_MIN, "never below the floor");
         assert_eq!(node_read_ahead(8), 1, "at least one page ahead");
         NODE_PAGE_LIMIT.store(SHIELDED_PAGE, Relaxed);
         NODE_PAGE_COST_MS.store(0, Relaxed);
         NODE_PAGE_PACING.store(false, Relaxed);
+
+        // Round-trip-bound (the owner's phone, 8 Dec: 500 blocks ~11.4 s, 250 ~11.1 s): one smaller
+        // page is tried, found no cheaper, and the size goes back up, then to full pages; it never
+        // walks down to the floor.
+        *NODE_PAGE_COST_AT.lock().unwrap() = [(0, None); 4];
+        NODE_PAGE_LIMIT.store(500, Relaxed);
+        NODE_PAGE_COST_MS.store(0, Relaxed);
+        NODE_PAGE_PACING.store(true, Relaxed);
+        let mut seen = Vec::new();
+        for _ in 0..12 {
+            *NODE_PAGE_LAST_DONE.lock().unwrap() = None;
+            let n = node_page_limit();
+            seen.push(n);
+            note_node_page(n, n as usize, std::time::Duration::from_millis(11_000 + n / 2));
+        }
+        assert!(seen.iter().all(|n| *n >= 250), "{seen:?}");
+        assert_eq!(node_page_limit(), SHIELDED_PAGE, "flat time: the most blocks per round trip ({seen:?})");
+        NODE_PAGE_LIMIT.store(SHIELDED_PAGE, Relaxed);
+        NODE_PAGE_COST_MS.store(0, Relaxed);
+        NODE_PAGE_PACING.store(false, Relaxed);
+        *NODE_PAGE_COST_AT.lock().unwrap() = [(0, None); 4];
     }
 }
 
@@ -3143,6 +3220,29 @@ struct CheckpointParts {
 /// Transaction details a wallet learned before their history rows existed (its own sends as
 /// built, memos read from the mempool preview), kept beside the checkpoint because the
 /// checkpoint's sections are fixed per version. Losing the file only means a later fetch.
+/// The cursor of this wallet's checkpoint when its tree was last confirmed equal to the node's
+/// (chain-files rule 3) and nothing unconfirmed was ingested since (`<token>.verified`, the block
+/// hash in hex). A load of a checkpoint at exactly that cursor starts verified: a phone switching
+/// between two wallets (one resident at a time) re-verified on every switch, 39 s on its link.
+fn verified_path(dir: &str, token: &str) -> String {
+    format!("{dir}/{token}.verified")
+}
+
+/// After a checkpoint at `low` was written: remember it verified, or forget an older mark.
+fn record_verified(dir: &str, token: &str, low: &RpcHash, verified: bool) {
+    let path = verified_path(dir, token);
+    if verified && !wallet_deleted(dir, token) {
+        let _ = std::fs::write(&path, low.to_string());
+    } else {
+        let _ = std::fs::remove_file(&path);
+    }
+}
+
+/// Whether the checkpoint at `low` is the one last written verified.
+fn checkpoint_verified(dir: &str, token: &str, low: &RpcHash) -> bool {
+    std::fs::read_to_string(verified_path(dir, token)).is_ok_and(|t| t.trim() == low.to_string())
+}
+
 fn known_path(dir: &str, token: &str) -> String {
     format!("{dir}/{token}.known")
 }
@@ -4344,6 +4444,33 @@ const LOAD_BACKOFF_MAX: std::time::Duration = std::time::Duration::from_secs(60)
 fn load_backoff_allows(token: &str) -> bool {
     lock_ok(load_backoff()).get(token).is_none_or(|(next, _)| std::time::Instant::now() >= *next)
 }
+
+/// After a load that did not complete: when the node connections do not exist yet, wait for them
+/// (up to `NODE_WAIT_FOR_LOAD`) and say so (`true`: try the load again now). `false` when the node
+/// was connected all along (a real failure, backed off as before) or does not come in time.
+async fn load_waits_for_node(state: &AppState) -> bool {
+    let connected = async || state.request_client().await.is_some() && state.sync_client().await.is_some();
+    if connected().await {
+        return false;
+    }
+    let t0 = std::time::Instant::now();
+    while t0.elapsed() < NODE_WAIT_FOR_LOAD {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        if connected().await {
+            return true;
+        }
+    }
+    false
+}
+
+/// Tokens whose load is waiting for the node connection (see `spawn_load`).
+fn load_waiting() -> &'static std::sync::Mutex<HashSet<String>> {
+    static W: std::sync::OnceLock<std::sync::Mutex<HashSet<String>>> = std::sync::OnceLock::new();
+    W.get_or_init(Default::default)
+}
+
+/// How long a load waits for the first node connection before it is backed off as failed.
+const NODE_WAIT_FOR_LOAD: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Record a failed load; returns how long the next poll-driven attempt waits (2 s doubling to 60 s).
 fn load_backoff_failed(token: &str) -> std::time::Duration {
@@ -6967,6 +7094,7 @@ impl WalletEntry {
         // A tip page that finds the newest held block reorged away re-reads from the cursor at
         // once, in the same call, rather than ending the pass short of the tip (once).
         let mut tip_retry = true;
+        let mut tip_cursor_retry = true;
         while pages_left > 0 {
             pages_left -= 1;
             // A wallet whose notes are all slice notes skips a published segment that holds
@@ -7142,6 +7270,9 @@ impl WalletEntry {
             // The blocks the node served for THIS request (a tip page: only the new ones).
             let fresh_blocks = resp.blocks.len();
             let resp = if req.tip {
+                if resp.reorged {
+                    rpc_count(&NODE_RPC.tip_reorgs);
+                }
                 // Read once: the next tip page starts after a newer block, so this one is never
                 // asked for again, and a short page kept in the cache could only answer stale.
                 {
@@ -7150,19 +7281,31 @@ impl WalletEntry {
                     c.map.remove(&key);
                     c.order.retain(|k| *k != key);
                 }
+                if resp.reorged && tip_retry && self.tip_held.len() > TIP_REORG_STEP_BACK {
+                    // The newest held block left the selected chain: a reorg at the tip, nearly always
+                    // a block or two deep. Read again from a held block further back (still on the
+                    // chain, or the node says so again and the margin is read from the cursor), not
+                    // the whole margin: measured on mainnet, about one such flip a minute.
+                    log::debug!("wallet {}: the newest held block left the selected chain; reading the newest {TIP_REORG_STEP_BACK} again", log_pseudonym(token));
+                    let keep = self.tip_held.len() - TIP_REORG_STEP_BACK;
+                    self.tip_held.truncate(keep);
+                    tip_retry = false;
+                    pages_left += 1;
+                    continue;
+                }
                 if resp.reorged || resp.light || resp.file_digests.is_some() {
-                    // The newest held block left the selected chain (a reorg inside the margin; the
-                    // cursor is settled, so it is not in question). Let go of the hold and read the
-                    // margin again from the cursor, now: cached pages there predate the reorg.
-                    log::debug!("wallet {}: the newest held block left the selected chain; reading the margin again", log_pseudonym(token));
+                    // The held blocks left the selected chain deeper than that (the cursor is settled,
+                    // so it is not in question). Let go of the hold and read the margin again from the
+                    // cursor, now: cached pages there predate the reorg.
+                    log::debug!("wallet {}: held blocks left the selected chain; reading the margin again", log_pseudonym(token));
                     self.tip_held.clear();
                     let low = self.low;
                     let mut c = cache.lock().await;
                     c.map.retain(|(l, _), _| *l != low);
                     c.order.retain(|(l, _)| *l != low);
                     drop(c);
-                    if tip_retry {
-                        tip_retry = false;
+                    if tip_cursor_retry {
+                        tip_cursor_retry = false;
                         pages_left += 1;
                     }
                     continue;
@@ -10585,6 +10728,10 @@ impl AppState {
         if !load_backoff_allows(token) {
             return;
         }
+        // One load per token waiting for the node at a time (the app polls status every second).
+        if lock_ok(load_waiting()).contains(token) {
+            return;
+        }
         let state = self.clone();
         let token = token.to_string();
         tokio::spawn(async move {
@@ -10598,7 +10745,17 @@ impl AppState {
             // and the log said nothing at all — leaving "it just says Opening forever"
             // with no thread to pull. One line here is the difference between a diagnosis
             // and a guess.
-            if state.get_wallet_internal(&token).await.is_none() {
+            let mut loaded = state.get_wallet_internal(&token).await.is_some();
+            // Not connected to the node yet (the first seconds after a start): that is not a failed
+            // load to back off from (2 s, then 4 s, measured on a phone link as most of the wait
+            // after a reopen), it waits for the connection and tries again the moment it is there.
+            if !loaded && lock_ok(load_waiting()).insert(token.clone()) {
+                if load_waits_for_node(&state).await {
+                    loaded = state.get_wallet_internal(&token).await.is_some();
+                }
+                lock_ok(load_waiting()).remove(&token);
+            }
+            if !loaded {
                 let wait = load_backoff_failed(&token);
                 log::warn!(
                     "wallet {token_p}: load did not complete; it stays 'opening' and the next attempt waits {}s",
@@ -11511,6 +11668,10 @@ impl AppState {
                 let mut e = WalletEntry::from_parts(key, recoverable_history, db, genesis, low, scanned, boundaries, sink_blue);
                 e.boundary_blocks = load_anchor_blocks(&self.wallet_dir, token);
                 e.blind_below = blind_below;
+                if checkpoint_verified(&self.wallet_dir, token, &low) {
+                    e.files_unverified = false;
+                    log::info!("wallet {}: its checkpoint was verified against the node when written; not checked again", log_pseudonym(token));
+                }
                 e
             }
             None => match self.fast_sync_entry(key, recoverable_history, genesis, birthday).await {
@@ -11599,6 +11760,8 @@ impl AppState {
 const RECENT_FILL_GRACE: std::time::Duration = std::time::Duration::from_secs(15 * 60);
 /// How often the virtual chain is asked which of our pending payments it accepted.
 const ACCEPTANCE_POLL: std::time::Duration = std::time::Duration::from_secs(15);
+/// The acceptance loop's cadence on a single-wallet engine while one of its payments is out.
+const ACCEPTANCE_POLL_SINGLE: std::time::Duration = std::time::Duration::from_secs(3);
 /// A pending payment the virtual chain has passed by this much (DAA) without accepting it, and
 /// that the node's mempool no longer holds, is handed back then: not after
 /// `PENDING_SPEND_EXPIRY_DAA`. The chain is the authority on what landed; the timer only ever
@@ -11640,13 +11803,24 @@ async fn chain_block_at_or_below_daa(client: &GrpcClient, daa: u64) -> Option<Rp
 /// accepting is handed back after `RECLAIM_UNSEEN_DAA` (with the mempool's last word) instead of
 /// after an hour. Also what `GET /api/wallet/requests/{id}` answers "landed" from.
 async fn acceptance_loop(state: Arc<AppState>) {
+    let single = state.resources.sync_wallets <= 1;
     loop {
-        tokio::time::sleep(ACCEPTANCE_POLL).await;
-        // Pending payments across the resident wallets (busy ones are read next time).
+        // A single-wallet engine looks every few seconds (no node call while nothing is out): the app shows
+        // "confirming" until this answers (a phone: 161 s after submit, its scan 7,306 blocks
+        // behind, because this loop skipped the wallet while the scan held its lock and then
+        // rested 15 s). One small chain read per look; nothing at all with nothing pending.
+        tokio::time::sleep(if single { ACCEPTANCE_POLL_SINGLE } else { ACCEPTANCE_POLL }).await;
+        // Pending payments across the resident wallets (busy ones are read next time; a
+        // single-wallet engine waits a moment for its wallet, whose pass locks it only to ingest).
         let mut pending: HashMap<[u8; 32], u64> = HashMap::new();
         let wallets: Vec<Wallet> = state.wallets.lock().await.values().cloned().collect();
         for w in wallets {
-            if let Ok(e) = w.try_lock() {
+            let e = match w.try_lock() {
+                Ok(e) => Some(e),
+                Err(_) if single => tokio::time::timeout(std::time::Duration::from_secs(2), w.lock()).await.ok(),
+                Err(_) => None,
+            };
+            if let Some(e) = e {
                 for p in e.db.pending_spends() {
                     if p.txid != [0u8; 32] && p.submitted_daa != 0 {
                         let at = pending.entry(p.txid).or_insert(p.submitted_daa);
@@ -12404,10 +12578,10 @@ async fn read_ahead_unlocked<'a>(
     token: &str,
     w: &'a Wallet,
     e: tokio::sync::MutexGuard<'a, WalletEntry>,
-) -> (tokio::sync::MutexGuard<'a, WalletEntry>, bool) {
+) -> (tokio::sync::MutexGuard<'a, WalletEntry>, Ahead) {
     let e = e;
     if e.db.poisoned() || e.audit_retire || e.reload_from_checkpoint {
-        return (e, true);
+        return (e, Ahead::Ready);
     }
     let inputs = e.page_inputs(e.need_full_page);
     let req = next_page(&state.page_cache, inputs).await;
@@ -12418,7 +12592,7 @@ async fn read_ahead_unlocked<'a>(
         .then_some(e.low);
     let want_sink = !e.sink_live;
     if page.is_none() && tree_at.is_none() && !want_sink {
-        return (e, true);
+        return (e, Ahead::Ready);
     }
     drop(e);
     let t0 = std::time::Instant::now();
@@ -12474,15 +12648,27 @@ async fn read_ahead_unlocked<'a>(
     }
     let mut late = false;
     let mut done: Option<PrefetchedPage> = None;
-    if let (Some(task), Some(r)) = (task, page) {
-        let left = SYNC_RPC_TIMEOUT.saturating_sub(t0.elapsed());
-        match tokio::time::timeout(left, task).await {
-            Ok(Ok(Ok(Ok((p, here))))) => {
-                done = Some(PrefetchedPage { low: r.low, limit: r.limit, wait_ns: t0.elapsed().as_nanos() as u64, fetched: here.then_some((p.rpc_ns, p.decode_ns)) })
+    if let (Some(mut task), Some(r)) = (task, page) {
+        loop {
+            match tokio::time::timeout(std::time::Duration::from_millis(250), &mut task).await {
+                Ok(Ok(Ok(Ok((p, here))))) => {
+                    done = Some(PrefetchedPage { low: r.low, limit: r.limit, wait_ns: t0.elapsed().as_nanos() as u64, fetched: here.then_some((p.rpc_ns, p.decode_ns)) });
+                    break;
+                }
+                // An answer that is an error: the pass asks again and judges it (cursor gone, a strike).
+                Ok(_) => break,
+                Err(_) if t0.elapsed() >= SYNC_RPC_TIMEOUT => {
+                    late = true;
+                    break;
+                }
+                Err(_) => {
+                    // The app is going to the background and asked for this wallet's checkpoint: save
+                    // what is there now rather than after a slow page (the page keeps arriving).
+                    if state.checkpoint_wanted.lock().unwrap_or_else(|p| p.into_inner()).contains(token) {
+                        return (w.lock().await, Ahead::Checkpoint);
+                    }
+                }
             }
-            // An answer that is an error: the pass asks again and judges it (cursor gone, a strike).
-            Ok(_) => {}
-            Err(_) => late = true,
         }
     }
     let mut e = w.lock().await;
@@ -12495,10 +12681,21 @@ async fn read_ahead_unlocked<'a>(
             page.map_or(0, |r| r.limit)
         );
         e.error = Some("node is slow to answer; retrying".into());
-        return (e, false);
+        return (e, Ahead::Late);
     }
     e.prefetched = done;
-    (e, true)
+    (e, Ahead::Ready)
+}
+
+/// What [`read_ahead_unlocked`] leaves the pass to do.
+#[derive(Debug, PartialEq, Eq)]
+enum Ahead {
+    /// Go on with the page (read, or for the pass to ask itself).
+    Ready,
+    /// The page did not come in time: the pass ends as one whose page timed out.
+    Late,
+    /// A checkpoint was asked for meanwhile: the pass ends now and saves.
+    Checkpoint,
 }
 
 async fn sync_one_wallet(state: Arc<AppState>, token: String, w: Wallet, chain_len: u64) -> SyncOutcome {
@@ -12551,11 +12748,15 @@ async fn sync_one_wallet(state: Arc<AppState>, token: String, w: Wallet, chain_l
     let mut chain_tree_pages = 0usize;
     loop {
         if unlocked_reads {
-            let (g, arrived) = read_ahead_unlocked(&state, &sync_client, &token, &w, e).await;
+            let (g, ahead) = read_ahead_unlocked(&state, &sync_client, &token, &w, e).await;
             e = g;
             e.chain_len = chain_len;
+            if ahead == Ahead::Checkpoint {
+                // Saved below as the pass ends; the wallet is still where it was.
+                break;
+            }
             e.caught_up = false;
-            if !arrived {
+            if ahead == Ahead::Late {
                 break;
             }
         }
@@ -13026,7 +13227,7 @@ async fn sync_one_wallet(state: Arc<AppState>, token: String, w: Wallet, chain_l
                 e.blind_below,
             );
             e.stats.ckpt_encode_ns += t_encode.elapsed().as_nanos() as u64;
-            Some((parts, e.scanned, e.boundary_blocks.clone()))
+            Some((parts, e.scanned, e.boundary_blocks.clone(), e.low, !e.files_unverified))
         }
     } else {
         None
@@ -13043,13 +13244,14 @@ async fn sync_one_wallet(state: Arc<AppState>, token: String, w: Wallet, chain_l
     drop(e);
     state.snapshots.lock().await.insert(token.clone(), snap.clone());
     state.persisted_snaps.lock().await.insert(token.clone(), snap);
-    if let Some((buf, scanned, blocks)) = pending_checkpoint {
+    if let Some((buf, scanned, blocks, at, verified)) = pending_checkpoint {
         let dir = state.wallet_dir.clone();
         let who = token.clone();
         let bytes = buf.len() as u64;
         let t_write = std::time::Instant::now();
         let written = tokio::task::spawn_blocking(move || {
             write_checkpoint_bytes(&dir, &who, &buf)?;
+            record_verified(&dir, &who, &at, verified);
             save_anchor_blocks(&dir, &who, &blocks);
             Ok::<(), std::io::Error>(())
         })
@@ -13428,7 +13630,7 @@ async fn evict_wallet(state: &Arc<AppState>, token: &str, why: &str) -> bool {
             e.saved_scanned = e.scanned;
             e.last_checkpoint_at = std::time::Instant::now();
             e.force_checkpoint = false;
-            Some(parts)
+            Some((parts, e.low, !e.files_unverified))
         } else {
             None
         }
@@ -13443,14 +13645,15 @@ async fn evict_wallet(state: &Arc<AppState>, token: &str, why: &str) -> bool {
     if let Ok(mut c) = state.engine_cohort.lock() {
         c.remove(token);
     }
-    if let Some(parts) = parts {
+    if let Some((parts, at, verified)) = parts {
         // The gate is held until the file is written: a reload of this token waits on it and
         // never reads the checkpoint these bytes replace.
         let (dir, who) = (state.wallet_dir.clone(), token.to_string());
         tokio::task::spawn_blocking(move || {
             let _held = held;
-            if let Err(e) = write_checkpoint_bytes(&dir, &who, &parts) {
-                log::warn!("wallet {}: checkpoint write at eviction failed ({e}); its next load resumes from the previous one", log_pseudonym(&who));
+            match write_checkpoint_bytes(&dir, &who, &parts) {
+                Ok(()) => record_verified(&dir, &who, &at, verified),
+                Err(e) => log::warn!("wallet {}: checkpoint write at eviction failed ({e}); its next load resumes from the previous one", log_pseudonym(&who)),
             }
         });
     }
@@ -13701,9 +13904,21 @@ async fn sync_loop(state: Arc<AppState>) {
                 let snaps = state.snapshots.lock().await;
                 snaps.iter().map(|(t, s)| (t.clone(), chain_len.saturating_sub(s.scanned as u64))).collect()
             };
+            // A single-wallet engine (a phone) whose wallet on screen is catching up gives it the
+            // link alone: the node answers one page at a time per connection, and the other wallet's
+            // pages and read-ahead queued in front of the one being looked at (a phone with two
+            // wallets: 95 s of one pass spent waiting on pages it had not asked for).
+            let focus: Option<&String> = if tip_hold_enabled() && watched.len() == 1 {
+                watched.iter().next().filter(|t| behind.get(*t).is_some_and(|b| *b > TIP_HOLD_MAX_BEHIND))
+            } else {
+                None
+            };
             for token in wallet_tokens {
                 if !active.contains(&token) {
                     continue; // parked: nobody is looking at this wallet right now
+                }
+                if focus.is_some_and(|f| *f != token) && token != CHAIN_TREE_TOKEN {
+                    continue; // waits until the wallet on screen is at the tip
                 }
                 // Still being swept by an earlier lap that outran its budget — leave it be.
                 if token == CHAIN_TREE_TOKEN && !state.build_shared_tree {
@@ -20001,8 +20216,9 @@ pub async fn serve(cfg: Config, mut shutdown: tokio::sync::oneshot::Receiver<()>
                     tokio::time::sleep(std::time::Duration::from_secs(3)).await;
                     continue;
                 }
-                let request = connect_node(&rpc_server, "request").await;
-                let sync = connect_node(&rpc_server, "sync").await;
+                // Both at once: on a phone link each connect is a TLS-less h2 handshake of ~2 s, and
+                // one after the other put ~4 s between the app opening and the first node answer.
+                let (request, sync) = tokio::join!(connect_node(&rpc_server, "request"), connect_node(&rpc_server, "sync"));
                 log::info!("connected to node at {rpc_server} (2 connections: request + sync)");
                 *err_slot.lock().unwrap_or_else(|p| p.into_inner()) = None;
                 *slot.write().await = Some(NodeClients { request, sync });
@@ -20324,6 +20540,12 @@ pub async fn serve(cfg: Config, mut shutdown: tokio::sync::oneshot::Receiver<()>
     }
 
     NODE_PAGE_PACING.store(state.resources.sync_wallets <= 1, std::sync::atomic::Ordering::Relaxed);
+    // A paced engine starts at small node pages and grows them while they come fast (doubling per
+    // page under `NODE_PAGE_FAST`): the first page after a reopen was a 1,000-block page, 41.8 s on
+    // the owner's link before anything showed. Pages come in order on one connection either way.
+    if state.resources.sync_wallets <= 1 {
+        NODE_PAGE_LIMIT.store(NODE_PAGE_START_PACED, std::sync::atomic::Ordering::Relaxed);
+    }
     // A single-wallet engine says once a minute what it asked its node (a phone's link is the
     // bottleneck; this is what it was spent on). Counts only, nothing about the wallet.
     if state.resources.sync_wallets <= 1 {
@@ -20336,8 +20558,8 @@ pub async fn serve(cfg: Config, mut shutdown: tokio::sync::oneshot::Receiver<()>
                 last = now;
                 if d.iter().any(|v| *v > 0) {
                     log::info!(
-                        "node_rpc window_s=60 pages={} page_blocks={} dag_info={} mempool_entries={} mempool_info={} tree_state={} sink={}",
-                        d[0], d[1], d[2], d[3], d[4], d[5], d[6]
+                        "node_rpc window_s=60 pages={} page_blocks={} dag_info={} mempool_entries={} mempool_info={} tree_state={} sink={} tip_reorgs={}",
+                        d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7]
                     );
                 }
             }
@@ -20759,6 +20981,7 @@ async fn flush_checkpoints(state: &Arc<AppState>, only: Option<&str>, throttle: 
                 if !ok {
                     return None;
                 }
+                record_verified(&dir, &token, &e.low, !e.files_unverified);
                 e.saved_scanned = e.scanned;
                 e.last_checkpoint_at = std::time::Instant::now();
                 Some(advanced)
@@ -20795,6 +21018,7 @@ async fn flush_checkpoints(state: &Arc<AppState>, only: Option<&str>, throttle: 
         )
         .is_ok()
         {
+            record_verified(&state.wallet_dir, &token, &e.low, !e.files_unverified);
             e.saved_scanned = e.scanned;
             e.last_checkpoint_at = std::time::Instant::now();
             saved += 1;
