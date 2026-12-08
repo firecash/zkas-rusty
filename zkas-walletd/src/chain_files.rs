@@ -582,7 +582,7 @@ pub fn verify_light_manifest(m: &light::LightManifest, genesis: &RpcHash, signed
         return Err("light manifest is for another network".into());
     }
     if signed {
-        verify_payload(&m.signing_payload(), m.signature.as_deref(), PUBLISHER_KEYS)?;
+        verify_payload(&m.signing_payload(), m.signature.as_deref(), &publisher_keys())?;
     }
     Ok(())
 }
@@ -1184,6 +1184,24 @@ fn is_http(base: &str) -> bool {
     base.starts_with("http://") || base.starts_with("https://")
 }
 
+/// The body of a successful response, at most `max` bytes (see [`ChainFiles::get_from`]).
+async fn read_capped(mut r: reqwest::Response, name: &str, max: u64) -> Result<Vec<u8>, String> {
+    if !r.status().is_success() {
+        return Err(format!("HTTP {}", r.status()));
+    }
+    if r.content_length().is_some_and(|n| n > max) {
+        return Err(format!("{name} is larger than {max} bytes"));
+    }
+    let mut out = Vec::new();
+    while let Some(chunk) = r.chunk().await.map_err(|e| e.to_string())? {
+        if out.len() as u64 + chunk.len() as u64 > max {
+            return Err(format!("{name} is larger than {max} bytes"));
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok(out)
+}
+
 /// The wallet side: answers page requests from published segments where it can.
 pub struct ChainFiles {
     /// Mirrors, each an `https://…` URL or a local directory. Segment `k` is fetched from
@@ -1260,6 +1278,83 @@ pub struct ChainFiles {
     upgrade_lock: tokio::sync::Mutex<()>,
     /// Light segments or pieces replaced by their full form because a window concerned a wallet.
     pub full_upgrades: AtomicU64,
+    /// Where the signed manifests fetched over HTTP are kept between runs ([`Self::set_meta_dir`]).
+    meta_dir: Mutex<Option<std::path::PathBuf>>,
+    /// The validators of each manifest held, by file name: a refetch asks "changed since?" and an
+    /// unchanged file costs one round trip instead of its bytes (712 KB for the segment list).
+    validators: Mutex<HashMap<String, Validators>>,
+    /// The node's tip DAA as last seen ([`Self::note_tip_daa`]); 0 = not known yet.
+    tip_daa: AtomicU64,
+    /// The newest segment index the held slice roots were checked against (`u64::MAX`: none).
+    slices_newest: AtomicU64,
+    /// The tail manifest as last fetched (the usable tail is cut from it against the segment list).
+    tail_raw: Mutex<Option<Arc<TailManifest>>>,
+    /// Manifest bytes downloaded this process, and refetches the mirror answered "not modified".
+    pub manifest_bytes: AtomicU64,
+    pub manifests_not_modified: AtomicU64,
+}
+
+/// What a manifest fetch remembers to ask "changed since?" next time, and when it last asked.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct Validators {
+    /// The mirror the held copy came from: its validators mean nothing to another mirror.
+    base: String,
+    etag: Option<String>,
+    last_modified: Option<String>,
+    /// Unix seconds of the last fetch or "not modified" answer.
+    fetched_unix: u64,
+}
+
+/// One conditional manifest fetch from one mirror.
+enum Got {
+    Body(Vec<u8>, Validators),
+    NotModified,
+}
+
+/// How a manifest refresh across the mirrors ended.
+enum Refresh<T> {
+    /// A usable copy (new, or the same file under new validators).
+    Fresh(T),
+    /// The mirror said the held copy is still current.
+    Same,
+    Failed(Vec<String>),
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
+/// Whether a segment newer than segment `newest` can be published yet, at node tip `tip_daa`
+/// (0 = unknown). Segment `k` covers the DAA grid `[k * SEGMENT_DAA, (k + 1) * SEGMENT_DAA)`
+/// and is exported once the chain has passed its end, so segment `newest + 1` cannot exist while
+/// the tip is below `(newest + 2) * SEGMENT_DAA`. Until then the held list is complete and
+/// refetching it (712 KB, ~12 s on a 60 KB/s phone link) can only return the same list: a
+/// daytime reopen never needs it. Unknown tip: the list may be behind, so it is refreshed.
+pub fn newer_segment_possible(newest: Option<u64>, tip_daa: u64) -> bool {
+    match newest {
+        None => true,
+        Some(k) => tip_daa == 0 || tip_daa >= k.saturating_add(2).saturating_mul(SEGMENT_DAA),
+    }
+}
+
+/// Whether a wallet whose pages end at `daa` could be served anything by the tail pieces, at
+/// node tip `tip_daa` (0 = unknown). Pieces end `TAIL_MARGIN_DAA` below the tip at the latest,
+/// so within `TAIL_PIECE_DAA + TAIL_MARGIN_DAA` of the tip they could serve at most part of one
+/// piece: not worth the 60 KB tail manifest every two minutes that an engine at the tip paid.
+pub fn tail_could_serve(daa: u64, tip_daa: u64) -> bool {
+    tip_daa == 0 || tip_daa.saturating_sub(daa) >= TAIL_PIECE_DAA + TAIL_MARGIN_DAA
+}
+
+#[cfg(test)]
+static TEST_PUBLISHER_KEYS: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
+
+/// The keys a manifest fetched over HTTP must be signed by: [`PUBLISHER_KEYS`] (tests add their own).
+fn publisher_keys() -> Vec<&'static str> {
+    #[allow(unused_mut)]
+    let mut keys: Vec<&'static str> = PUBLISHER_KEYS.to_vec();
+    #[cfg(test)]
+    keys.extend(TEST_PUBLISHER_KEYS.lock().unwrap().iter().copied());
+    keys
 }
 
 /// One detail chunk held in memory, by its file's SHA-256 (a tail chunk and the chunk that
@@ -1292,6 +1387,9 @@ pub struct Stats {
     /// Tail pieces loaded and pages they served (see `TAIL_PIECE_DAA`).
     pub tail_pieces_loaded: u64,
     pub tail_pages: u64,
+    /// Manifest KB downloaded this process, and manifest refetches answered "not modified".
+    pub manifest_kb: u64,
+    pub manifests_not_modified: u64,
 }
 
 impl ChainFiles {
@@ -1372,7 +1470,171 @@ impl ChainFiles {
             private_reads: std::sync::atomic::AtomicBool::new(false),
             upgrade_lock: tokio::sync::Mutex::new(()),
             full_upgrades: AtomicU64::new(0),
+            meta_dir: Mutex::new(None),
+            validators: Mutex::new(HashMap::new()),
+            tip_daa: AtomicU64::new(0),
+            slices_newest: AtomicU64::new(u64::MAX),
+            tail_raw: Mutex::new(None),
+            manifest_bytes: AtomicU64::new(0),
+            manifests_not_modified: AtomicU64::new(0),
         })
+    }
+
+    /// Keep the signed manifests fetched over HTTP in `dir` (the segment list, the light and slice
+    /// manifests). A restarted engine starts from them instead of downloading ~920 KB before its
+    /// first page, and asks the mirror only "changed since?" when it does ask. Each is verified
+    /// again when read back, exactly as when it was downloaded.
+    pub fn set_meta_dir(&self, dir: Option<&str>) {
+        *self.meta_dir.lock().unwrap() = dir.map(std::path::PathBuf::from);
+    }
+
+    /// The node's tip as seen by the engine. With it the engine knows when its segment list cannot
+    /// have grown (see [`newer_segment_possible`]) and when the tail cannot help (see [`tail_could_serve`]).
+    pub fn note_tip_daa(&self, daa: u64) {
+        self.tip_daa.fetch_max(daa, Ordering::Relaxed);
+    }
+
+    fn tip(&self) -> u64 {
+        self.tip_daa.load(Ordering::Relaxed)
+    }
+
+    /// The copy of manifest `name` kept on disk and its validators, if there is one.
+    fn meta_load(&self, name: &str) -> Option<(Vec<u8>, Validators)> {
+        let dir = self.meta_dir.lock().unwrap().clone()?;
+        let v: Validators = serde_json::from_slice(&std::fs::read(dir.join(format!("{name}.meta"))).ok()?).ok()?;
+        let bytes = std::fs::read(dir.join(name)).ok()?;
+        Some((bytes, v))
+    }
+
+    /// Keep manifest `name` on disk (body first, then its validators; each written whole and renamed
+    /// into place). A failure only costs a download on the next start.
+    fn meta_store(&self, name: &str, bytes: Option<&[u8]>, v: &Validators) {
+        let Some(dir) = self.meta_dir.lock().unwrap().clone() else { return };
+        let put = |file: String, b: &[u8]| -> std::io::Result<()> {
+            let tmp = dir.join(format!("{file}.{}.tmp", std::process::id()));
+            std::fs::write(&tmp, b)?;
+            std::fs::rename(&tmp, dir.join(&file))
+        };
+        let r = std::fs::create_dir_all(&dir)
+            .and_then(|()| match bytes {
+                Some(b) => put(name.to_string(), b),
+                None => Ok(()),
+            })
+            .and_then(|()| put(format!("{name}.meta"), &serde_json::to_vec(v).unwrap_or_default()));
+        if let Err(e) = r {
+            log::debug!("chain files: could not keep the manifest {manifest} on disk ({e})", manifest = name);
+        }
+    }
+
+    /// Manifest `name` from the disk copy, verified by `parse` as if `base` (the mirror it came
+    /// from) had just served it, with how long ago it was last confirmed. Its validators are
+    /// taken up so the next refresh is conditional.
+    fn disk_manifest<T>(&self, name: &str, parse: impl Fn(&str, &[u8]) -> Result<T, String>) -> Option<(T, std::time::Instant)> {
+        let (bytes, v) = self.meta_load(name)?;
+        if !self.bases.iter().any(|b| *b == v.base) {
+            return None;
+        }
+        match parse(&v.base, &bytes) {
+            Ok(t) => {
+                let age = std::time::Duration::from_secs(unix_now().saturating_sub(v.fetched_unix));
+                let at = std::time::Instant::now().checked_sub(age).unwrap_or_else(|| std::time::Instant::now().checked_sub(MANIFEST_TTL * 2).unwrap_or(self.epoch));
+                self.validators.lock().unwrap().insert(name.to_string(), v);
+                Some((t, at))
+            }
+            Err(e) => {
+                log::warn!("chain files: the kept copy of the manifest {manifest} is not used ({e})", manifest = name);
+                None
+            }
+        }
+    }
+
+    /// One conditional GET of manifest `name` from `base`: "not modified" when the mirror says the
+    /// copy held from that same mirror is current.
+    async fn get_cond(&self, base: &str, name: &str, max: u64) -> Result<Got, String> {
+        if !is_http(base) {
+            let b = self.get_from(base, name, max).await?;
+            return Ok(Got::Body(b, Validators { base: base.to_string(), fetched_unix: unix_now(), ..Default::default() }));
+        }
+        let prev = self.validators.lock().unwrap().get(name).filter(|v| v.base == base).cloned();
+        let c = self.http.as_ref().ok_or("no HTTP client")?;
+        let mut req = c.get(format!("{base}/{name}"));
+        if let Some(v) = &prev {
+            if let Some(e) = &v.etag {
+                req = req.header(reqwest::header::IF_NONE_MATCH, e.as_str());
+            }
+            if let Some(lm) = &v.last_modified {
+                req = req.header(reqwest::header::IF_MODIFIED_SINCE, lm.as_str());
+            }
+        }
+        let r = req.send().await.map_err(|e| e.to_string())?;
+        if r.status() == reqwest::StatusCode::NOT_MODIFIED && prev.is_some() {
+            return Ok(Got::NotModified);
+        }
+        let header = |h: reqwest::header::HeaderName| r.headers().get(h).and_then(|v| v.to_str().ok()).map(str::to_string);
+        let v = Validators {
+            base: base.to_string(),
+            etag: header(reqwest::header::ETAG),
+            last_modified: header(reqwest::header::LAST_MODIFIED),
+            fetched_unix: unix_now(),
+        };
+        let b = read_capped(r, name, max).await?;
+        Ok(Got::Body(b, v))
+    }
+
+    /// Refresh manifest `name` from the mirrors in order: the first usable copy (`parse` checks it
+    /// as from that mirror) or the first "not modified" for the copy held. A new copy fetched over
+    /// HTTP is kept on disk.
+    async fn refresh_manifest<T>(&self, name: &str, max: u64, parse: impl Fn(&str, &[u8]) -> Result<T, String>) -> Refresh<T> {
+        let mut why = Vec::new();
+        for base in &self.bases {
+            match self.get_cond(base, name, max).await {
+                Ok(Got::NotModified) => {
+                    self.manifests_not_modified.fetch_add(1, Ordering::Relaxed);
+                    let v = {
+                        let mut vs = self.validators.lock().unwrap();
+                        let v = vs.get_mut(name);
+                        v.map(|v| {
+                            v.fetched_unix = unix_now();
+                            v.clone()
+                        })
+                    };
+                    if let Some(v) = v {
+                        self.meta_store(name, None, &v);
+                    }
+                    return Refresh::Same;
+                }
+                Ok(Got::Body(bytes, v)) => match parse(base, &bytes) {
+                    Ok(t) => {
+                        if is_http(base) {
+                            self.manifest_bytes.fetch_add(bytes.len() as u64, Ordering::Relaxed);
+                            self.meta_store(name, Some(&bytes), &v);
+                            self.validators.lock().unwrap().insert(name.to_string(), v);
+                        }
+                        return Refresh::Fresh(t);
+                    }
+                    Err(e) => why.push(e),
+                },
+                Err(e) => why.push(e),
+            }
+        }
+        Refresh::Failed(why)
+    }
+
+    /// The segment list `bytes` as served by `base`: well formed, for this network and, over HTTP,
+    /// signed by the publisher.
+    fn parse_manifest(&self, base: &str, bytes: &[u8]) -> Result<Manifest, String> {
+        let man = serde_json::from_slice::<Manifest>(bytes).map_err(|e| e.to_string())?;
+        man.check(&self.genesis)?;
+        if is_http(base) {
+            man.verify_signature(&publisher_keys())?;
+        }
+        Ok(man)
+    }
+
+    fn parse_light_manifest(&self, base: &str, bytes: &[u8]) -> Result<light::LightManifest, String> {
+        let man = serde_json::from_slice::<light::LightManifest>(bytes).map_err(|e| e.to_string())?;
+        verify_light_manifest(&man, &self.genesis, is_http(base))?;
+        Ok(man)
     }
 
     /// The details manifest, from the first mirror that serves a usable one (signed, when it
@@ -1439,32 +1701,41 @@ impl ChainFiles {
     }
 
     /// The light manifest, from the first mirror serving a usable one (signed, over HTTP).
+    /// Kept on disk and refreshed like the segment list ([`Self::manifest`]): one light file per
+    /// published segment, so it cannot have grown either while no newer segment can exist.
     async fn light_manifest(&self) -> Option<Arc<light::LightManifest>> {
         let mut m = self.light_manifest.lock().await;
+        if m.is_none()
+            && let Some((man, at)) = self.disk_manifest(light::LIGHT_MANIFEST_FILE, |b, bytes| self.parse_light_manifest(b, bytes))
+        {
+            *m = Some((at, Arc::new(man)));
+        }
         if let Some((at, man)) = m.as_ref()
-            && at.elapsed() < MANIFEST_TTL
+            && (at.elapsed() < MANIFEST_TTL || !newer_segment_possible(man.segments.iter().map(|s| s.index).max(), self.tip()))
         {
             return Some(man.clone());
         }
         if self.light_failed.lock().unwrap().is_some_and(|at| at.elapsed() < MANIFEST_RETRY) {
             return m.as_ref().map(|(_, man)| man.clone());
         }
-        for base in &self.bases {
-            let got = async {
-                let b = self.get_from(base, light::LIGHT_MANIFEST_FILE, light::MAX_LIGHT_MANIFEST_BYTES).await?;
-                let man = serde_json::from_slice::<light::LightManifest>(&b).map_err(|e| e.to_string())?;
-                verify_light_manifest(&man, &self.genesis, is_http(base))?;
-                Ok::<_, String>(man)
+        match self.refresh_manifest(light::LIGHT_MANIFEST_FILE, light::MAX_LIGHT_MANIFEST_BYTES, |b, bytes| self.parse_light_manifest(b, bytes)).await {
+            Refresh::Fresh(man) => {
+                let man = Arc::new(man);
+                *m = Some((std::time::Instant::now(), man.clone()));
+                *self.light_failed.lock().unwrap() = None;
+                return Some(man);
             }
-            .await;
-            match got {
-                Ok(man) => {
-                    let man = Arc::new(man);
-                    *m = Some((std::time::Instant::now(), man.clone()));
-                    *self.light_failed.lock().unwrap() = None;
-                    return Some(man);
+            Refresh::Same if m.is_some() => {
+                let (at, man) = m.as_mut().unwrap();
+                *at = std::time::Instant::now();
+                *self.light_failed.lock().unwrap() = None;
+                return Some(man.clone());
+            }
+            Refresh::Same => {}
+            Refresh::Failed(why) => {
+                for e in why {
+                    log::debug!("light files: manifest not used ({e})");
                 }
-                Err(e) => log::debug!("light files: manifest from {base} not used ({e})"),
             }
         }
         *self.light_failed.lock().unwrap() = Some(std::time::Instant::now());
@@ -1480,35 +1751,64 @@ impl ChainFiles {
             return None;
         }
         let mut held = self.slice_roots.lock().await;
+        // The segment list first (held, or from disk, and refreshed only when it can have grown):
+        // the roots are checked against its newest frontier, and are kept while that is unchanged.
+        let man = self.manifest().await?;
+        let newest_seg = man.segments.iter().max_by_key(|s| s.index)?;
+        let newest = newest_seg.to.clone();
+        let parse = |base: &str, b: &[u8]| {
+            let m = serde_json::from_slice::<SlicesManifest>(b).map_err(|e| e.to_string())?;
+            if m.zkas_slices != SLICES_MANIFEST_VERSION || m.slice_level != SLICE_LEVEL || m.genesis.parse::<RpcHash>().ok() != Some(self.genesis) {
+                return Err("slices manifest for another version, size or network".to_string());
+            }
+            if is_http(base) {
+                verify_payload(&m.signing_payload(), m.signature.as_deref(), &publisher_keys())?;
+            }
+            let roots = m.roots().ok_or("bad root")?;
+            verify_slice_roots(&roots, &newest)?;
+            Ok::<_, String>(roots)
+        };
+        let same_list = self.slices_newest.load(Ordering::Relaxed) == newest_seg.index;
+        if held.is_none()
+            && let Some((r, at)) = self.disk_manifest(SLICES_MANIFEST_FILE, &parse)
+        {
+            *held = Some((at, Arc::new(r)));
+            self.slices_newest.store(newest_seg.index, Ordering::Relaxed);
+        } else if !same_list && held.is_some() {
+            // Checked against an older segment list: ask again (conditionally).
+            if let Some((at, _)) = held.as_mut() {
+                *at = std::time::Instant::now().checked_sub(MANIFEST_TTL).unwrap_or(*at);
+            }
+        }
+        let same_list = self.slices_newest.load(Ordering::Relaxed) == newest_seg.index;
         if let Some((at, r)) = held.as_ref()
-            && at.elapsed() < MANIFEST_TTL
+            && same_list
+            && (at.elapsed() < MANIFEST_TTL || !newer_segment_possible(Some(newest_seg.index), self.tip()))
         {
             return Some(r.clone());
         }
-        let man = self.manifest().await?;
-        let newest = man.segments.iter().max_by_key(|s| s.index)?.to.clone();
-        for base in &self.bases {
-            let got = async {
-                let b = self.get_from(base, SLICES_MANIFEST_FILE, MAX_SLICES_MANIFEST_BYTES).await?;
-                let m = serde_json::from_slice::<SlicesManifest>(&b).map_err(|e| e.to_string())?;
-                if m.zkas_slices != SLICES_MANIFEST_VERSION || m.slice_level != SLICE_LEVEL || m.genesis.parse::<RpcHash>().ok() != Some(self.genesis) {
-                    return Err("slices manifest for another version, size or network".to_string());
-                }
-                if is_http(base) {
-                    verify_payload(&m.signing_payload(), m.signature.as_deref(), PUBLISHER_KEYS)?;
-                }
-                let roots = m.roots().ok_or("bad root")?;
-                verify_slice_roots(&roots, &newest)?;
-                Ok::<_, String>(roots)
+        match self.refresh_manifest(SLICES_MANIFEST_FILE, MAX_SLICES_MANIFEST_BYTES, &parse).await {
+            Refresh::Fresh(r) => {
+                let r = Arc::new(r);
+                *held = Some((std::time::Instant::now(), r.clone()));
+                self.slices_newest.store(newest_seg.index, Ordering::Relaxed);
+                return Some(r);
             }
-            .await;
-            match got {
-                Ok(r) => {
-                    let r = Arc::new(r);
-                    *held = Some((std::time::Instant::now(), r.clone()));
-                    return Some(r);
+            // Not modified: the held roots, re-checked against the newest frontier (the list may
+            // have grown while the slices file did not).
+            Refresh::Same => {
+                if let Some((at, r)) = held.as_mut()
+                    && verify_slice_roots(r.as_slice(), &newest).is_ok()
+                {
+                    *at = std::time::Instant::now();
+                    self.slices_newest.store(newest_seg.index, Ordering::Relaxed);
+                    return Some(r.clone());
                 }
-                Err(e) => log::debug!("slices: manifest from {base} not used ({e})"),
+            }
+            Refresh::Failed(why) => {
+                for e in why {
+                    log::debug!("slices: manifest not used ({e})");
+                }
             }
         }
         held.as_ref().map(|(_, r)| r.clone())
@@ -1765,21 +2065,8 @@ impl ChainFiles {
     async fn get_from(&self, base: &str, name: &str, max: u64) -> Result<Vec<u8>, String> {
         if is_http(base) {
             let c = self.http.as_ref().ok_or("no HTTP client")?;
-            let mut r = c.get(format!("{base}/{name}")).send().await.map_err(|e| e.to_string())?;
-            if !r.status().is_success() {
-                return Err(format!("HTTP {}", r.status()));
-            }
-            if r.content_length().is_some_and(|n| n > max) {
-                return Err(format!("{name} is larger than {max} bytes"));
-            }
-            let mut out = Vec::new();
-            while let Some(chunk) = r.chunk().await.map_err(|e| e.to_string())? {
-                if out.len() as u64 + chunk.len() as u64 > max {
-                    return Err(format!("{name} is larger than {max} bytes"));
-                }
-                out.extend_from_slice(&chunk);
-            }
-            Ok(out)
+            let r = c.get(format!("{base}/{name}")).send().await.map_err(|e| e.to_string())?;
+            read_capped(r, name, max).await
         } else {
             tokio::fs::read(format!("{base}/{name}")).await.map_err(|e| e.to_string())
         }
@@ -1787,41 +2074,52 @@ impl ChainFiles {
 
     /// The manifest one mirror serves, if it is well formed, for this network and — when it
     /// came over HTTP — signed by the publisher.
-    async fn manifest_from(&self, base: &str) -> Result<Manifest, String> {
-        let b = self.get_from(base, MANIFEST_FILE, MAX_MANIFEST_BYTES).await?;
-        let man = serde_json::from_slice::<Manifest>(&b).map_err(|e| e.to_string())?;
-        man.check(&self.genesis)?;
-        if is_http(base) {
-            man.verify_signature(PUBLISHER_KEYS)?;
-        }
-        Ok(man)
-    }
-
+    /// The segment list: held in memory, else the copy kept on disk, refreshed (conditionally)
+    /// only when it is older than `MANIFEST_TTL` AND a newer segment can exist at the node's tip
+    /// ([`newer_segment_possible`]). Published segments never change, so a list that cannot have
+    /// grown is as good as a new one.
     async fn manifest(&self) -> Option<Arc<Manifest>> {
         let mut m = self.manifest.lock().await;
+        if m.is_none()
+            && let Some((man, at)) = self.disk_manifest(MANIFEST_FILE, |b, bytes| self.parse_manifest(b, bytes))
+        {
+            log::info!(
+                "chain files: segment list from the copy kept on disk ({} segments, confirmed {} min ago)",
+                man.segments.len(),
+                at.elapsed().as_secs() / 60
+            );
+            *m = Some((at, Arc::new(man)));
+        }
         if let Some((at, man)) = m.as_ref() {
-            if at.elapsed() < MANIFEST_TTL {
+            if at.elapsed() < MANIFEST_TTL || !newer_segment_possible(man.segments.iter().map(|s| s.index).max(), self.tip()) {
                 return Some(man.clone());
             }
         }
         if self.manifest_failed.lock().unwrap().is_some_and(|at| at.elapsed() < MANIFEST_RETRY) {
             return m.as_ref().map(|(_, man)| man.clone());
         }
-        let mut why = Vec::new();
-        for base in &self.bases {
-            match self.manifest_from(base).await {
-                Ok(man) => {
-                    let man = Arc::new(man);
-                    *m = Some((std::time::Instant::now(), man.clone()));
-                    *self.manifest_failed.lock().unwrap() = None;
-                    return Some(man);
-                }
-                Err(e) => {
-                    log::warn!("chain files: manifest from {base} not used ({e})");
-                    why.push(e);
-                }
+        let _why = match self.refresh_manifest(MANIFEST_FILE, MAX_MANIFEST_BYTES, |b, bytes| self.parse_manifest(b, bytes)).await {
+            Refresh::Fresh(man) => {
+                let man = Arc::new(man);
+                *m = Some((std::time::Instant::now(), man.clone()));
+                *self.manifest_failed.lock().unwrap() = None;
+                return Some(man);
             }
-        }
+            Refresh::Same => {
+                if let Some((at, man)) = m.as_mut() {
+                    *at = std::time::Instant::now();
+                    *self.manifest_failed.lock().unwrap() = None;
+                    return Some(man.clone());
+                }
+                vec!["not modified, but no copy held".to_string()]
+            }
+            Refresh::Failed(why) => {
+                for e in &why {
+                    log::warn!("chain files: manifest not used ({e})");
+                }
+                why
+            }
+        };
         *self.manifest_failed.lock().unwrap() = Some(std::time::Instant::now());
         if m.is_none() {
             log::warn!("chain files: no mirror served a usable manifest; reading from the node (asking again in {} s)", MANIFEST_RETRY.as_secs());
@@ -2114,6 +2412,8 @@ impl ChainFiles {
             refetched_segments: self.fetches.lock().unwrap().values().filter(|&&n| n > 1).count() as u64,
             tail_pieces_loaded: self.tail_pieces_loaded.load(Ordering::Relaxed),
             tail_pages: self.tail_pages.load(Ordering::Relaxed),
+            manifest_kb: self.manifest_bytes.load(Ordering::Relaxed) / 1024,
+            manifests_not_modified: self.manifests_not_modified.load(Ordering::Relaxed),
         }
     }
 
@@ -2751,15 +3051,6 @@ pub async fn export_tail(node: &str, out_dir: &std::path::Path) -> Result<usize,
 }
 
 impl ChainFiles {
-    /// The tail manifest one mirror serves, if well formed, for this network and — over HTTP —
-    /// signed by the publisher.
-    async fn tail_manifest_from(&self, base: &str) -> Result<TailManifest, String> {
-        let b = self.get_from(base, TAIL_MANIFEST_FILE, MAX_TAIL_MANIFEST_BYTES).await?;
-        let m = serde_json::from_slice::<TailManifest>(&b).map_err(|e| e.to_string())?;
-        m.check(&self.genesis, is_http(base), PUBLISHER_KEYS)?;
-        Ok(m)
-    }
-
     /// The usable tail ([`usable_tail`]) against the current signed segment list, cached for
     /// `TAIL_MANIFEST_TTL`. `None` while no mirror publishes a tail.
     async fn tail_chain(&self) -> Option<Arc<Vec<TailPiece>>> {
@@ -2776,10 +3067,31 @@ impl ChainFiles {
             return held.as_ref().map(|(_, c)| c.clone());
         }
         let man = self.manifest().await?;
+        // Conditional: the tail manifest changes every 15 minutes and was asked for every two.
+        let parse = |base: &str, b: &[u8]| {
+            let m = serde_json::from_slice::<TailManifest>(b).map_err(|e| e.to_string())?;
+            m.check(&self.genesis, is_http(base), &publisher_keys())?;
+            Ok::<_, String>(m)
+        };
+        let got = match self.refresh_manifest(TAIL_MANIFEST_FILE, MAX_TAIL_MANIFEST_BYTES, parse).await {
+            Refresh::Fresh(tm) => {
+                let tm = Arc::new(tm);
+                *self.tail_raw.lock().unwrap() = Some(tm.clone());
+                Ok(tm)
+            }
+            Refresh::Same => self.tail_raw.lock().unwrap().clone().ok_or_else(|| vec!["not modified, but no copy held".to_string()]),
+            Refresh::Failed(why) => Err(why),
+        };
         let mut errors = Vec::new();
-        for base in &self.bases {
-            match self.tail_manifest_from(base).await {
-                Ok(tm) => {
+        match got {
+            Err(why) => {
+                for e in why {
+                    log::debug!("chain tail: manifest not used ({e})");
+                    errors.push(e);
+                }
+            }
+            Ok(tm) => {
+                {
                     let chain = usable_tail(&man, &tm);
                     let newest = man.segments.iter().map(|s| s.index).max().unwrap_or(0);
                     if chain.is_empty() && tm.pieces.iter().any(|p| p.segment > newest + 1) {
@@ -2794,10 +3106,6 @@ impl ChainFiles {
                     *held = Some((std::time::Instant::now(), chain.clone()));
                     *self.tail_failed.lock().unwrap() = None;
                     return Some(chain);
-                }
-                Err(e) => {
-                    log::debug!("chain tail: manifest from {base} not used ({e})");
-                    errors.push(e);
                 }
             }
         }
@@ -2933,6 +3241,11 @@ impl ChainFiles {
     /// `TAIL_READ_AHEAD`. A wallet deep in history fetches no tail; one at the tip neither (the
     /// tail ends ten minutes below it).
     async fn prefetch_tail(self: &Arc<Self>, daa: u64) {
+        // At the tip no piece can serve this wallet more than part of one; the tail manifest it
+        // asked for every two minutes was most of an idle engine's traffic.
+        if !tail_could_serve(daa, self.tip()) {
+            return;
+        }
         let Some(chain) = self.tail_chain().await else { return };
         let reach = daa.saturating_add(READ_AHEAD_SEGMENTS as u64 * SEGMENT_DAA);
         let wanted: Vec<TailPiece> = chain.iter().filter(|p| p.to.daa > daa && p.from.daa <= reach).take(TAIL_READ_AHEAD).cloned().collect();
@@ -3653,7 +3966,7 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
-    fn manifest_for_test() -> Manifest {
+    pub(crate) fn manifest_for_test() -> Manifest {
         let b = Boundary { block: RpcHash::from_bytes([1; 32]).to_string(), daa: 10, size: 3, leaf: RpcHash::from_bytes([2; 32]).to_string(), ommers: vec![] };
         Manifest {
             zkas_chain_files: MANIFEST_VERSION,
@@ -3905,5 +4218,135 @@ mod all_local_tests {
         assert!(!ChainFiles::new("https://pub-ae5ed92258b2437e985b69ab9947ef60.r2.dev", g).all_local());
         assert!(!ChainFiles::new("/root/zkas/chainfiles,https://zkas.info/shielded-chain", g).all_local());
         assert!(!ChainFiles::new(PUBLIC_CHAIN_FILES, g).all_local());
+    }
+
+    /// A segment newer than the newest held can only exist once the tip has passed its grid end.
+    #[test]
+    fn a_held_segment_list_is_complete_until_the_tip_passes_the_next_grid_end() {
+        let s = SEGMENT_DAA;
+        // Segment 269 ends at 270 * s - 1; segment 270 can be exported once the tip passes 271 * s.
+        assert!(!newer_segment_possible(Some(269), 270 * s));
+        assert!(!newer_segment_possible(Some(269), 271 * s - 1));
+        assert!(newer_segment_possible(Some(269), 271 * s));
+        assert!(newer_segment_possible(Some(269), 0), "tip unknown: the list may be behind");
+        assert!(newer_segment_possible(None, 270 * s), "nothing held");
+        // At the tip the tail cannot serve; an hour behind it can.
+        assert!(!tail_could_serve(1_000_000, 1_000_000 + 60));
+        assert!(!tail_could_serve(1_000_000, 1_000_000 + TAIL_PIECE_DAA + TAIL_MARGIN_DAA - 1));
+        assert!(tail_could_serve(1_000_000, 1_000_000 + 3600));
+        assert!(tail_could_serve(1_000_000, 0));
+    }
+
+    /// The reopen path (E1): the signed segment list is kept on disk, a restarted engine starts
+    /// from it without a download, a list that cannot have grown is not asked for at all, and a
+    /// list that may have grown is asked for conditionally (304: no body). A kept copy that does not
+    /// verify is not used.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_segment_list_is_kept_on_disk_and_revalidated_not_refetched() {
+        use std::sync::atomic::AtomicUsize;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let kp = secp256k1::Keypair::from_seckey_slice(secp256k1::SECP256K1, &[0x5a; 32]).unwrap();
+        let pk: &'static str = Box::leak(kp.x_only_public_key().0.to_string().into_boxed_str());
+        TEST_PUBLISHER_KEYS.lock().unwrap().push(pk);
+        let mut m = super::tests::manifest_for_test();
+        m.sign(&kp);
+        let body = Arc::new(serde_json::to_vec(&m).unwrap());
+        let (gets, bodies) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        {
+            let (gets, bodies, body) = (gets.clone(), bodies.clone(), body.clone());
+            tokio::spawn(async move {
+                loop {
+                    let Ok((mut sock, _)) = listener.accept().await else { return };
+                    let (gets, bodies, body) = (gets.clone(), bodies.clone(), body.clone());
+                    tokio::spawn(async move {
+                        let mut req = Vec::new();
+                        let mut buf = [0u8; 4096];
+                        while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+                            let n = sock.read(&mut buf).await.unwrap_or(0);
+                            if n == 0 {
+                                return;
+                            }
+                            req.extend_from_slice(&buf[..n]);
+                        }
+                        let req = String::from_utf8_lossy(&req).to_lowercase();
+                        if !req.starts_with("get /manifest-v2.json") {
+                            let _ = sock.write_all(b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n").await;
+                            return;
+                        }
+                        gets.fetch_add(1, Ordering::SeqCst);
+                        if req.contains("if-none-match: \"v1\"") {
+                            let _ = sock.write_all(b"HTTP/1.1 304 Not Modified\r\netag: \"v1\"\r\nconnection: close\r\n\r\n").await;
+                            return;
+                        }
+                        bodies.fetch_add(1, Ordering::SeqCst);
+                        let head = format!("HTTP/1.1 200 OK\r\ncontent-length: {}\r\netag: \"v1\"\r\nlast-modified: Tue, 08 Dec 2026 16:03:35 GMT\r\nconnection: close\r\n\r\n", body.len());
+                        let _ = sock.write_all(head.as_bytes()).await;
+                        let _ = sock.write_all(&body).await;
+                    });
+                }
+            });
+        }
+        let g = RpcHash::from_bytes([9; 32]);
+        let base = format!("http://127.0.0.1:{port}");
+        let dir = std::env::temp_dir().join(format!("cf-meta-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let d = dir.to_string_lossy().into_owned();
+        let quiet_tip = 8 * SEGMENT_DAA + 100; // segment 7 held: segment 8 cannot exist yet
+        let s = SEGMENT_DAA;
+
+        // First run: one download, kept on disk.
+        let a = ChainFiles::new(&base, g);
+        a.set_meta_dir(Some(&d));
+        a.note_tip_daa(quiet_tip);
+        assert_eq!(a.manifest().await.map(|m| m.segments.len()), Some(1));
+        assert_eq!((gets.load(Ordering::SeqCst), bodies.load(Ordering::SeqCst)), (1, 1));
+        assert!(dir.join(MANIFEST_FILE).exists() && dir.join(format!("{MANIFEST_FILE}.meta")).exists());
+
+        // Past the TTL but no newer segment possible: not asked for at all.
+        if let Some((at, _)) = a.manifest.lock().await.as_mut() {
+            *at = std::time::Instant::now().checked_sub(MANIFEST_TTL * 2).unwrap();
+        }
+        assert!(a.manifest().await.is_some());
+        assert_eq!(gets.load(Ordering::SeqCst), 1, "a list that cannot have grown is not refetched");
+
+        // The tip passes the next grid end: asked "changed since?", answered 304, no body.
+        a.note_tip_daa(9 * s);
+        assert!(a.manifest().await.is_some());
+        assert_eq!((gets.load(Ordering::SeqCst), bodies.load(Ordering::SeqCst)), (2, 1), "revalidated, not downloaded");
+        assert_eq!(a.manifests_not_modified.load(Ordering::SeqCst), 1);
+        // ...and confirmed: fresh again for the TTL.
+        assert!(a.manifest().await.is_some());
+        assert_eq!(gets.load(Ordering::SeqCst), 2);
+
+        // A restarted engine (killed app): the kept copy, no request at all, even with the tip unknown
+        // (it was confirmed moments ago).
+        let b = ChainFiles::new(&base, g);
+        b.set_meta_dir(Some(&d));
+        assert_eq!(b.manifest().await.map(|m| m.segments.len()), Some(1));
+        assert_eq!(gets.load(Ordering::SeqCst), 2, "the restart reads the kept copy");
+        // Its validators came with it: a refresh is conditional.
+        if let Some((at, _)) = b.manifest.lock().await.as_mut() {
+            *at = std::time::Instant::now().checked_sub(MANIFEST_TTL * 2).unwrap();
+        }
+        b.note_tip_daa(9 * s);
+        assert!(b.manifest().await.is_some());
+        assert_eq!((gets.load(Ordering::SeqCst), bodies.load(Ordering::SeqCst)), (3, 1));
+
+        // A kept copy that does not verify (altered on disk) is not used: downloaded again.
+        let mut bad = m.clone();
+        bad.segments[0].bytes += 1;
+        std::fs::write(dir.join(MANIFEST_FILE), serde_json::to_vec(&bad).unwrap()).unwrap();
+        let c = ChainFiles::new(&base, g);
+        c.set_meta_dir(Some(&d));
+        c.note_tip_daa(quiet_tip);
+        assert_eq!(c.manifest().await.map(|m| m.segments[0].bytes), Some(5));
+        assert_eq!((gets.load(Ordering::SeqCst), bodies.load(Ordering::SeqCst)), (4, 2), "refused copy, unconditional download");
+        // A copy from a mirror no longer configured is not used either.
+        let other = ChainFiles::new("http://127.0.0.1:1", g);
+        other.set_meta_dir(Some(&d));
+        assert!(other.disk_manifest(MANIFEST_FILE, |b, x| other.parse_manifest(b, x)).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

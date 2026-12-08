@@ -699,6 +699,42 @@ impl Default for ResourceLimits {
     }
 }
 
+/// [`ResourceLimits::idle_evict_secs`] of a device engine: ten years, i.e. never. Not 0, which
+/// would evict at once.
+pub const DEVICE_IDLE_EVICT_SECS: u64 = 10 * 365 * 24 * 3600;
+
+impl ResourceLimits {
+    /// The profile of an engine on the user's own device (the phone app's walletd-mobile, the
+    /// phone bench): one user, one wallet at a time, a slow link. `cores` = the device's cores,
+    /// `budget_mb` = the app's memory ceiling (0 = unknown). The chain files are the caller's.
+    ///
+    /// Idle eviction is off. It exists so a hosted daemon does not hold every wallet anyone ever
+    /// opened; on a phone it evicted the ONLY wallet after 30 minutes in the background (measured on
+    /// a 60-minute reopen: fired 1.1 s before the first status poll), so every reopen after half an
+    /// hour paid a full checkpoint reload while the user watched "Opening". The resident cap still
+    /// applies when the user switches between wallets.
+    pub fn device_engine(cores: usize, budget_mb: u32) -> Self {
+        let mut r = Self::default();
+        r.page_decode_threads = cores.max(1);
+        r.sync_wallets = 1;
+        r.load_wallets = 1;
+        // ~192 MB per resident wallet against half the app's ceiling, at least one.
+        r.max_resident_wallets = if budget_mb > 0 { ((budget_mb / 2) / 192).max(1) as usize } else { 2 };
+        r.warm_wallets = 1;
+        r.prefetch_depth = 8;
+        r.page_cache_ttl_secs = 60;
+        r.page_cache_entries = r.prefetch_depth + 2;
+        r.max_full_scan_blocks = Some(1_500_000);
+        r.idle_evict_secs = DEVICE_IDLE_EVICT_SECS;
+        r
+    }
+}
+
+/// Whether a wallet untouched for `idle_for` is past the idle-eviction bar.
+fn idle_victim(idle_for: std::time::Duration, idle_evict_secs: u64) -> bool {
+    idle_for >= std::time::Duration::from_secs(idle_evict_secs)
+}
+
 /// Default for [`Config::max_concurrent_proves`]: two concurrent preparations —
 /// one proof uses every core, so a second slot only absorbs the overlap between a
 /// finishing proof and a waiting caller — but never more slots than cores.
@@ -5470,6 +5506,9 @@ async fn fetch_shielded_page_opts(
     if let Some(f) = files.as_ref() {
         if !served_by_files {
             f.note_sink(raw.sink_blue_score);
+            if let Some(last) = raw.blocks.last() {
+                f.note_tip_daa(last.daa_score);
+            }
         }
         if let Some(last) = raw.blocks.last() {
             f.prefetch_from(last.daa_score);
@@ -7178,11 +7217,23 @@ impl WalletEntry {
                 let gate = reserve_page(cache, fetch_low, page_limit).await;
                 spawn_page_fetch(state, client, fetch_low, page_limit, gate)
             };
-            let fetched = match tokio::time::timeout(SYNC_RPC_TIMEOUT, fetch_task).await {
-                Ok(Ok(Ok(r))) => Some(r),
-                Ok(Ok(Err(_ceiling))) => None,
-                Ok(Err(join)) => Some(Err(kaspa_rpc_core::RpcError::General(format!("page fetch task failed: {join}")))),
-                Err(_waited) => None,
+            // Waited for in short steps: the app asking for this wallet's checkpoint (it is going to
+            // the background, where it may be frozen or killed within seconds) ends the call at
+            // once, under this lock, instead of after a page that can take 10 s on a phone link.
+            // The page keeps arriving in its own task and the next pass takes it from the cache.
+            let mut fetch_task = fetch_task;
+            let fetched = loop {
+                match tokio::time::timeout(std::time::Duration::from_millis(250), &mut fetch_task).await {
+                    Ok(Ok(Ok(r))) => break Some(r),
+                    Ok(Ok(Err(_ceiling))) => break None,
+                    Ok(Err(join)) => break Some(Err(kaspa_rpc_core::RpcError::General(format!("page fetch task failed: {join}")))),
+                    Err(_) if t_fetch.elapsed() >= SYNC_RPC_TIMEOUT => break None,
+                    Err(_) if state.checkpoint_wanted.lock().unwrap_or_else(|p| p.into_inner()).contains(token) => {
+                        log::debug!("wallet {}: a checkpoint was asked for; the page in flight is left to arrive on its own", log_pseudonym(token));
+                        return;
+                    }
+                    Err(_) => {}
+                }
             };
             // The page was read before this pass took the lock: its wait is what it cost.
             let early = self.prefetched.take().filter(|p| p.low == fetch_low && p.limit == page_limit);
@@ -13562,7 +13613,7 @@ async fn evict_idle_wallets(state: &Arc<AppState>) {
         .filter(|(t, _)| {
             touches
                 .get(t)
-                .map(|at| now.duration_since(*at) >= std::time::Duration::from_secs(state.resources.idle_evict_secs))
+                .map(|at| idle_victim(now.duration_since(*at), state.resources.idle_evict_secs))
                 .unwrap_or(false)
         })
         .map(|(t, _)| t.clone())
@@ -14350,6 +14401,24 @@ async fn status(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Json<
         // read "node disconnected" through a catch-up that was flowing (rc34 audit P2-7).
         (tip > 0 && (at.elapsed() < std::time::Duration::from_secs(30) || node_pages_flowing(std::time::Duration::from_secs(30))), tip)
     };
+    // The first poll after a long silence is the app coming back: check the node now (see `resumed`).
+    {
+        let now_ms = now_unix_ms();
+        let prev = LAST_STATUS_MS.swap(now_ms, std::sync::atomic::Ordering::Relaxed);
+        if prev > 0 && now_ms.saturating_sub(prev) >= STATUS_SILENCE_RESUME.as_millis() as u64 {
+            note_resume(&format!("first status call after {} s without one", now_ms.saturating_sub(prev) / 1000));
+        }
+    }
+    // Synced is judged against a LIVE tip: after a thaw the engine held the tip from before the
+    // freeze and reported "synced" against it until the node answered (E7).
+    let tip_live = {
+        let at = state.node_tip.lock().await.1;
+        synced_allowed(
+            AWAITING_NODE_AFTER_RESUME.load(std::sync::atomic::Ordering::SeqCst),
+            at.elapsed(),
+            node_pages_flowing(TIP_FRESH_FOR),
+        )
+    };
 
     let mut resp = status_base(&state.network, node_connected, daa_score);
     resp.chain_files = state.page_cache.lock().await.files.as_ref().map(|f| f.stats());
@@ -14436,6 +14505,12 @@ async fn status(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Json<
             Some(detail) => format!("cannot reach the ZKas node: {detail}"),
             None => "cannot reach the ZKas node".to_string(),
         });
+    }
+    if !tip_live {
+        resp.synced = false;
+        if resp.engine_syncing.is_some() {
+            resp.engine_syncing = Some(true);
+        }
     }
     Json(resp)
 }
@@ -20144,43 +20219,329 @@ pub fn device_cpus() -> usize {
     conf.max(std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1)).max(1)
 }
 
-/// Drop everything the daemon can rebuild — the decoded page cache and every resident
-/// wallet's witness cache — and report the bytes given back (approximate). Safe to call from
-/// any thread at any time, including none-running.
+/// Give back what a memory warning (Android `onTrimMemory`) may take: the decoded page cache,
+/// and nothing a wallet needs to send. Safe to call from any thread at any time, including
+/// none-running.
 ///
-/// Entirely `try_lock`: a wallet mid-scan is skipped rather than waited on. This is called
-/// while the system is deciding whether to kill the process — blocking on a scan lock is
-/// the one thing that must not happen here, and a partial reclaim beats a stall.
+/// It used to drop every resident wallet's witness (subtree) cache too. That cache is what makes a
+/// send fast; rebuilding it is a pass over the wallet's whole leaf stream ("witnesses warmed"),
+/// paid by the next send or the next warm tick, and the app calls this on every trim level,
+/// including the one it gets merely for going to the background. The page cache is pure read-ahead
+/// and refills from the next pages read.
+///
+/// Entirely `try_lock`: called while the system is deciding whether to kill the process, so
+/// blocking here is the one thing that must not happen.
 pub fn release_memory() -> usize {
     let Some(state) = LIVE_STATE.lock().ok().and_then(|g| g.as_ref().and_then(|w| w.upgrade())) else {
         return 0;
     };
-    let mut freed = 0usize;
-    let mut pages = 0usize;
-    if let Ok(mut pc) = state.page_cache.try_lock() {
-        let (n, bytes) = pc.drop_pages();
-        pages = n;
-        freed += bytes;
+    let mut pc = state.page_cache.try_lock().ok();
+    let (pages, freed) = release_for_memory_warning(pc.as_deref_mut(), std::iter::empty());
+    drop(pc);
+    log::info!(
+        "release_memory: dropped {pages} cached page(s), ~{} MiB; wallets keep their witness caches (a send stays fast)",
+        freed / 1_048_576
+    );
+    freed
+}
+
+/// The reclaim behind [`release_memory`]: the page cache when its lock was free, and from the
+/// wallets — nothing. They are passed so the rule is written down where it is tested: their
+/// witness caches are kept. Returns (pages dropped, bytes given back).
+fn release_for_memory_warning<'a>(pc: Option<&mut PageCache>, wallets: impl Iterator<Item = &'a mut WalletDb>) -> (usize, usize) {
+    let (pages, freed) = pc.map_or((0, 0), |pc| pc.drop_pages());
+    for _db in wallets {
+        // Deliberately untouched (see `release_memory`).
     }
-    let mut caches = 0usize;
-    if let Ok(map) = state.wallets.try_lock() {
-        for w in map.values() {
-            if let Ok(mut e) = w.try_lock() {
-                let b = e.db.release_reclaimable();
-                if b > 0 {
-                    caches += 1;
-                    freed += b;
-                }
+    (pages, freed)
+}
+
+
+// Two node connections: one for the request path, one for the background sync loop,
+// so heavy sync traffic can't stall user wallet loads. Retry until the node is up —
+// but stay interruptible, so an embedder can cancel while the node is unreachable.
+async fn connect_node(rpc_server: &str, label: &str) -> GrpcClient {
+    // `grpc://host` with no port means port 80: the web server on the same host,
+    // which answers HTTP/1 and fails every call with an HTTP/2 FRAME_SIZE_ERROR.
+    // A node address without a port gets the node's gRPC port.
+    let rpc_server = with_default_rpc_port(rpc_server);
+    let rpc_server = rpc_server.as_str();
+    loop {
+        match GrpcClient::connect_with_args(
+            NotificationMode::Direct,
+            format!("grpc://{rpc_server}"),
+            None,
+            true,
+            None,
+            false,
+            Some(500_000),
+            Default::default(),
+        )
+        .await
+        {
+            Ok(c) => break c,
+            Err(e) => {
+                log::warn!("node {rpc_server} ({label}) not reachable yet ({e}); retrying in 3s...");
+                tokio::time::sleep(std::time::Duration::from_secs(3)).await;
             }
         }
     }
-    if freed > 0 {
-        log::info!(
-            "release_memory: dropped {pages} cached page(s) and {caches} witness cache(s), ~{} MiB; they rebuild as needed",
-            freed / 1_048_576
-        );
+}
+
+/// Set by a resume (the app's [`resumed`], a thaw the engine notices itself, or the first status
+/// call after a long silence) until the node answers again: until then the engine's tip is the
+/// one from before the freeze, and `status` must not call a wallet synced against it.
+static AWAITING_NODE_AFTER_RESUME: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// When the current resume began (for the log line that says how long the node took).
+static RESUMED_AT: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+/// Unix milliseconds of the last `/api/status` call (0 = none yet).
+static LAST_STATUS_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// A status call after this long without one is the app coming back to the front.
+const STATUS_SILENCE_RESUME: std::time::Duration = std::time::Duration::from_secs(20);
+/// How much longer than asked a timer may fire before the process is taken to have been frozen.
+const FREEZE_GAP: std::time::Duration = std::time::Duration::from_secs(10);
+/// How long the connection held across a freeze gets to answer before the fresh one (dialled at
+/// the same moment) replaces it.
+const RESUME_PROBE: std::time::Duration = std::time::Duration::from_secs(3);
+/// A node tip older than this (with no node page in as long) is not a tip to call a wallet synced against.
+const TIP_FRESH_FOR: std::time::Duration = std::time::Duration::from_secs(10);
+
+fn now_unix_ms() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
+}
+
+/// Wakes the health probe (a resume, or a new connection to ask at once).
+fn resume_wake() -> &'static tokio::sync::Notify {
+    static N: std::sync::OnceLock<tokio::sync::Notify> = std::sync::OnceLock::new();
+    N.get_or_init(tokio::sync::Notify::new)
+}
+
+/// Wakes the connector (the health probe dropped a dead channel).
+fn connector_wake() -> &'static tokio::sync::Notify {
+    static N: std::sync::OnceLock<tokio::sync::Notify> = std::sync::OnceLock::new();
+    N.get_or_init(tokio::sync::Notify::new)
+}
+
+/// The app came back to the front (Android `onResume`, iOS `sceneDidBecomeActive`). The engine
+/// checks its node connection at once instead of at its next probe — and replaces it if it died
+/// while the app was away, without waiting for three failed probes — and `status` reports no wallet
+/// as synced until the node has answered. Cheap and idempotent; the engine also notices a freeze on
+/// its own, this only makes it immediate.
+pub fn resumed() {
+    note_resume("the app came back to the front");
+}
+
+fn note_resume(why: &str) {
+    let first = !AWAITING_NODE_AFTER_RESUME.swap(true, std::sync::atomic::Ordering::SeqCst);
+    if first {
+        *RESUMED_AT.lock().unwrap_or_else(|p| p.into_inner()) = Some(std::time::Instant::now());
+        log::info!("resume ({why}): checking the node connection now; no wallet reads as synced until the node answers");
     }
-    freed
+    resume_wake().notify_one();
+}
+
+/// Whether more than [`FREEZE_GAP`] passed beyond `expected` since `since`, by the wall clock: a
+/// timer the frozen process could not run.
+fn frozen_across(since: std::time::SystemTime, expected: std::time::Duration) -> bool {
+    since.elapsed().is_ok_and(|d| d >= expected + FREEZE_GAP)
+}
+
+/// Failed health probes before the node channels are replaced (see the tip task).
+fn probe_strikes(error: &str, pages_flowing: bool) -> u32 {
+    if error.contains("Not connected") {
+        1
+    } else if pages_flowing {
+        10
+    } else {
+        3
+    }
+}
+
+/// Whether `status` may report a wallet synced: the node has answered since the last resume, and
+/// its tip is recent (or pages are arriving, which a full slow link delays probe answers behind).
+fn synced_allowed(awaiting_node: bool, tip_age: std::time::Duration, pages_recent: bool) -> bool {
+    !awaiting_node && (tip_age < TIP_FRESH_FOR || pages_recent)
+}
+
+/// The node answered the health probe with tip `daa`.
+async fn node_answered(state: &AppState, daa: u64) {
+    *state.node_error.lock().unwrap_or_else(|p| p.into_inner()) = None;
+    *state.node_tip.lock().await = (daa, std::time::Instant::now());
+    note_node_tip(daa);
+    if let Some(f) = state.page_cache.lock().await.files.clone() {
+        f.note_tip_daa(daa);
+    }
+    if AWAITING_NODE_AFTER_RESUME.swap(false, std::sync::atomic::Ordering::SeqCst) {
+        let took = RESUMED_AT.lock().unwrap_or_else(|p| p.into_inner()).take().map_or(0, |t| t.elapsed().as_millis());
+        log::info!("resume: the node answered {took} ms after the resume (tip DAA {daa})");
+    }
+}
+
+/// Drop the node channels (the connector dials new ones at once). The clients run with
+/// auto-reconnect, so each owns a monitor task that keeps redialling until it is told to stop:
+/// dropping them without `disconnect` left every monitor running, two more immortal connections
+/// per reconnect, which filled a public node's 256 slots with tens of thousands from one address.
+async fn drop_node_clients(state: &AppState) {
+    let old = state.clients.write().await.take();
+    // Fetches still waiting on the old channel keep their page's in-flight gate until
+    // `PAGE_FETCH_CEILING`; forget the gates so the same pages are asked for on the new channel.
+    state.page_cache.lock().await.in_flight.clear();
+    connector_wake().notify_one();
+    if let Some(old) = old {
+        retire_node_clients(old);
+    }
+}
+
+/// Disconnect channels no longer used, in the background and bounded: a shutdown that hangs must
+/// not hold up the reconnect it is part of.
+fn retire_node_clients(old: NodeClients) {
+    tokio::spawn(async move {
+        let stop = async {
+            let _ = old.request.disconnect().await;
+            let _ = old.sync.disconnect().await;
+        };
+        if tokio::time::timeout(std::time::Duration::from_secs(5), stop).await.is_err() {
+            log::warn!("old node connections did not shut down within 5s; replaced anyway");
+        }
+    });
+}
+
+/// After a resume: ask the held connection and dial a fresh pair at the same moment, and go with
+/// whichever is first. The held one is kept if it answers before the fresh pair is up (the pair is
+/// closed); the fresh pair replaces it the moment it is up otherwise. Before, a connection that died
+/// while the app was frozen was only replaced after three failed probes, and the redial was serial
+/// behind a 3 s nap: 3-6 s of a stale wallet on every reopen over a phone link.
+async fn resume_reconnect(state: &AppState, rpc_server: &str) {
+    let t0 = std::time::Instant::now();
+    let rs = rpc_server.to_string();
+    let mut dial = tokio::spawn(async move {
+        tokio::time::timeout(std::time::Duration::from_secs(20), async {
+            tokio::join!(connect_node(&rs, "request"), connect_node(&rs, "sync"))
+        })
+        .await
+        .ok()
+    });
+    let held_client = state.request_client().await;
+    let probe = async {
+        match held_client {
+            Some(c) => {
+                rpc_count(&NODE_RPC.dag_info);
+                match tokio::time::timeout(RESUME_PROBE, c.get_block_dag_info()).await {
+                    Ok(Ok(d)) => Some(d.virtual_daa_score),
+                    _ => None,
+                }
+            }
+            None => None,
+        }
+    };
+    tokio::pin!(probe);
+    let mut fresh: Option<Option<(GrpcClient, GrpcClient)>> = None;
+    let held = tokio::select! {
+        h = &mut probe => h,
+        d = &mut dial => {
+            // The fresh pair is up before the held one answered: a connection that survived the
+            // pause answers within a round trip, well before a new one finishes its handshakes.
+            fresh = Some(d.ok().flatten());
+            None
+        }
+    };
+    if let Some(daa) = held {
+        node_answered(state, daa).await;
+        log::info!("resume: the connection held across the pause answered in {} ms; kept", t0.elapsed().as_millis());
+        tokio::spawn(async move {
+            if let Ok(Some((request, sync))) = dial.await {
+                retire_node_clients(NodeClients { request, sync });
+            }
+        });
+        return;
+    }
+    let fresh = match fresh {
+        Some(f) => f,
+        None => (&mut dial).await.ok().flatten(),
+    };
+    match fresh {
+        Some((request, sync)) => {
+            let old = state.clients.write().await.replace(NodeClients { request: request.clone(), sync });
+            state.page_cache.lock().await.in_flight.clear();
+            if let Some(old) = old {
+                retire_node_clients(old);
+            }
+            log::info!("resume: reconnected in {} ms (the held connection had not answered)", t0.elapsed().as_millis());
+            rpc_count(&NODE_RPC.dag_info);
+            if let Ok(Ok(d)) = tokio::time::timeout(std::time::Duration::from_secs(10), request.get_block_dag_info()).await {
+                node_answered(state, d.virtual_daa_score).await;
+            }
+        }
+        None => {
+            log::warn!("resume: neither the held connection nor a new one reached the node within 20 s; the connector keeps trying");
+            drop_node_clients(state).await;
+        }
+    }
+}
+
+/// The configured browser origins as header values (an invalid one is logged and skipped).
+fn parse_origins(allow_origin: &[String]) -> Vec<HeaderValue> {
+    allow_origin
+        .iter()
+        .filter_map(|o| match o.parse::<HeaderValue>() {
+            Ok(hv) => Some(hv),
+            Err(_) => {
+                log::error!("ignoring invalid allow_origin {o:?}");
+                None
+            }
+        })
+        .collect()
+}
+
+/// The CORS policy (see where `serve` builds the router); also the start-up listener's.
+fn cors_layer(origins: Vec<HeaderValue>, private_network: bool) -> tower_http::cors::CorsLayer {
+    tower_http::cors::CorsLayer::new()
+        .allow_methods([Method::GET, Method::POST])
+        // `authorization` belongs here or an exposed daemon is unreachable by
+        // construction: it REQUIRES a bearer token, while a browser refuses to send
+        // a header the preflight did not permit. Omitting it made every LAN/WAN
+        // deployment fail as an unexplained network error, no matter how correct the
+        // address and token were.
+        .allow_headers([header::CONTENT_TYPE, header::AUTHORIZATION, HeaderName::from_static("x-wallet-token")])
+        // A deliberately exposed daemon (bearer configured, bound off loopback) is
+        // reached from installed apps whose page origin is a synthetic scheme —
+        // Capacitor serves the Android bundle from `https://localhost`. Chromium
+        // cannot resolve such an origin to an IP address space, treats it as public,
+        // and therefore sends a Private Network Access preflight before any request
+        // to a LAN address. An unanswered PNA preflight fails with no status at all.
+        // The loopback default stays off, so a public web page still cannot reach a
+        // wallet daemon on the user's own machine.
+        .allow_private_network(private_network)
+        // Let the browser cache the preflight. tower-http sets no Access-Control-Max-Age
+        // by default, and the WebView then falls back to its own ~5 s cache — so the
+        // Android app (origin `https://localhost`, `X-Wallet-Token` on every call, hence
+        // never a "simple" request) re-ran an OPTIONS round trip through nginx and the
+        // tunnel every few seconds of its 1 s status poll, and paid one on the first
+        // call after any pause. The policy never changes at runtime, so a day is safe.
+        .max_age(std::time::Duration::from_secs(86_400))
+        .allow_origin(origins)
+}
+
+/// `/api/status` while the engine is still starting (see `serve`): the wallet as last saved, marked
+/// loading and not synced. No node, no wallet in memory yet; nothing that is not on disk.
+fn early_status(network: &str, allow_default: bool, dir: &str, snaps: &HashMap<String, StatusSnap>, headers: &HeaderMap) -> Json<StatusResp> {
+    let mut resp = status_base(network, false, 0);
+    if let Ok(token) = token_from(headers, allow_default)
+        && wallet_exists(dir, &token)
+    {
+        if let Some(s) = snaps.get(&token) {
+            fill_status_from_snap(&mut resp, s);
+            // Errors were the last run's; this one has not had any yet.
+            resp.error = None;
+        }
+        resp.has_wallet = true;
+        resp.loading = true;
+        resp.loading_reason = Some("starting");
+        resp.synced = false;
+        resp.spend_ready = false;
+        resp.birthday = wallet_birthday_on_disk(dir, &token);
+    }
+    Json(resp)
 }
 
 pub async fn serve(cfg: Config, mut shutdown: tokio::sync::oneshot::Receiver<()>) -> Result<(), String> {
@@ -20193,6 +20554,7 @@ pub async fn serve(cfg: Config, mut shutdown: tokio::sync::oneshot::Receiver<()>
     // Must happen before the first connect below.
     kaspa_grpc_client::set_node_socks_proxy(cfg.node_socks_proxy.clone());
     let wallet_dir = cfg.wallet_dir;
+    let cfg_rpc_server = cfg.rpc_server.clone();
     let chain_files_cache = format!("{wallet_dir}/chainfiles-cache");
     // Read before `wallet_dir` is moved into the state below.
     // Only tokens that still name a wallet: ledgers written before `touch` checked that may
@@ -20206,36 +20568,46 @@ pub async fn serve(cfg: Config, mut shutdown: tokio::sync::oneshot::Receiver<()>
     }
     let _ = std::fs::create_dir_all(&wallet_dir);
 
-    // Two node connections: one for the request path, one for the background sync loop,
-    // so heavy sync traffic can't stall user wallet loads. Retry until the node is up —
-    // but stay interruptible, so an embedder can cancel while the node is unreachable.
-    async fn connect_node(rpc_server: &str, label: &str) -> GrpcClient {
-        // `grpc://host` with no port means port 80: the web server on the same host,
-        // which answers HTTP/1 and fails every call with an HTTP/2 FRAME_SIZE_ERROR.
-        // A node address without a port gets the node's gRPC port.
-        let rpc_server = with_default_rpc_port(rpc_server);
-        let rpc_server = rpc_server.as_str();
-        loop {
-            match GrpcClient::connect_with_args(
-                NotificationMode::Direct,
-                format!("grpc://{rpc_server}"),
-                None,
-                true,
-                None,
-                false,
-                Some(500_000),
-                Default::default(),
-            )
-            .await
-            {
-                Ok(c) => break c,
-                Err(e) => {
-                    log::warn!("node {rpc_server} ({label}) not reachable yet ({e}); retrying in 3s...");
-                    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
-                }
-            }
+    // Listen FIRST (plain HTTP, no bearer: the phone and desktop engines). Everything below — the
+    // network constants, the page cache and chain files, the chain tree — took 1-4 s on a phone
+    // before the port was bound, and the app's status polls were refused meanwhile ("engine not
+    // running"). Until the full router is ready a start-up router answers `/health` and
+    // `/api/status` from the wallet's saved status (loading, never synced) and 503 elsewhere;
+    // then it stops accepting and the full router takes over the same socket.
+    let early_listener = if cfg.tls.is_none() && cfg.require_bearer.is_none() {
+        let l = std::net::TcpListener::bind(listen).map_err(|e| format!("failed to bind {listen}: {e}"))?;
+        l.set_nonblocking(true).map_err(|e| format!("listener {listen}: {e}"))?;
+        Some(l)
+    } else {
+        None
+    };
+    let (early_stop, early_stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let early_task = match early_listener.as_ref().map(|l| l.try_clone().and_then(tokio::net::TcpListener::from_std)) {
+        Some(Ok(tl)) => {
+            let snaps = std::sync::Arc::new(snap_seed.clone());
+            let (network, dir, allow_default) = (cfg.network.clone(), wallet_dir.clone(), cfg.allow_default_token);
+            let router = Router::new()
+                .route("/health", get(|| async { Json(serde_json::json!({ "ok": true, "service": "zkas-walletd", "starting": true })) }))
+                .route(
+                    "/api/status",
+                    get(move |headers: HeaderMap| {
+                        let (snaps, network, dir) = (snaps.clone(), network.clone(), dir.clone());
+                        async move { early_status(&network, allow_default, &dir, &snaps, &headers) }
+                    }),
+                )
+                .fallback(|| async {
+                    (StatusCode::SERVICE_UNAVAILABLE, [(header::RETRY_AFTER, "1")], Json(serde_json::json!({ "error": "the wallet engine is starting; retry in a moment" })))
+                })
+                .layer(cors_layer(parse_origins(&cfg.allow_origin), false));
+            log::info!("zkas-walletd answering status on http://{listen} while it starts");
+            Some(tokio::spawn(async move {
+                let _ = axum::serve(tl, router).with_graceful_shutdown(async move { let _ = early_stop_rx.await; }).await;
+            }))
         }
-    }
+        Some(Err(e)) => return Err(format!("listener {listen}: {e}")),
+        None => None,
+    };
+
     // NOT awaited here. Blocking startup on the node is what turned an unreachable
     // node into "the wallet engine didn't start": the HTTP listener was never bound,
     // so the app could not even show the cached wallet state it already had, and a
@@ -20251,7 +20623,9 @@ pub async fn serve(cfg: Config, mut shutdown: tokio::sync::oneshot::Receiver<()>
         tokio::spawn(async move {
             loop {
                 if slot.read().await.is_some() {
-                    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+                    // Woken at once when the health probe drops a dead channel (`connector_wake`):
+                    // the 3 s nap was up to 3 s more of "Opening" on every reconnect.
+                    let _ = tokio::time::timeout(std::time::Duration::from_secs(3), connector_wake().notified()).await;
                     continue;
                 }
                 // Both at once: on a phone link each connect is a TLS-less h2 handshake of ~2 s, and
@@ -20260,6 +20634,9 @@ pub async fn serve(cfg: Config, mut shutdown: tokio::sync::oneshot::Receiver<()>
                 log::info!("connected to node at {rpc_server} (2 connections: request + sync)");
                 *err_slot.lock().unwrap_or_else(|p| p.into_inner()) = None;
                 *slot.write().await = Some(NodeClients { request, sync });
+                // The tip probe asks at once rather than at its next 3 s tick: the first status
+                // after a start or a reconnect then has a tip to judge against.
+                resume_wake().notify_one();
             }
         })
     };
@@ -20449,6 +20826,11 @@ pub async fn serve(cfg: Config, mut shutdown: tokio::sync::oneshot::Receiver<()>
                         chain_files::ChainFiles::new(base, genesis)
                     });
                     if let Some(f) = pc.files.as_ref() {
+                        // The signed manifests are kept beside the wallets: a restarted engine starts
+                        // from them instead of downloading ~920 KB before its first page (E1).
+                        if !f.all_local() {
+                            f.set_meta_dir(Some(&chain_files_cache));
+                        }
                         f.set_light(light && !f.all_local());
                         // A device engine never asks the node for what concerns its wallet: a light
                         // window that may, and a file page that changed it, are taken from the signed
@@ -20623,9 +21005,16 @@ pub async fn serve(cfg: Config, mut shutdown: tokio::sync::oneshot::Receiver<()>
     // request path (which was contended by the sync loop and made status take ~4s).
     let tip_task = {
         let state = state.clone();
+        let rpc_server = cfg_rpc_server.clone();
         tokio::spawn(async move {
             let mut failures = 0u32;
+            let mut resuming = false;
             loop {
+                if resuming {
+                    resuming = false;
+                    resume_reconnect(&state, &rpc_server).await;
+                }
+                let probe_wall = std::time::SystemTime::now();
                 match state.request_client().await {
                     None => {
                         // No channel yet; the connector is working on it.
@@ -20641,9 +21030,14 @@ pub async fn serve(cfg: Config, mut shutdown: tokio::sync::oneshot::Receiver<()>
                     {
                         Ok(d) => {
                             failures = 0;
-                            *state.node_error.lock().unwrap_or_else(|p| p.into_inner()) = None;
-                            *state.node_tip.lock().await = (d.virtual_daa_score, std::time::Instant::now());
-                            note_node_tip(d.virtual_daa_score);
+                            node_answered(&state, d.virtual_daa_score).await;
+                        }
+                        // The process was frozen while the probe was out (Android freezes a cached
+                        // app): the timeout fired on the thaw, which says nothing about the node.
+                        Err(_) if frozen_across(probe_wall, std::time::Duration::from_secs(10)) => {
+                            note_resume("the engine was frozen; noticed by the health probe");
+                            resuming = true;
+                            continue;
                         }
                         Err(e) => {
                             failures += 1;
@@ -20659,37 +21053,33 @@ pub async fn serve(cfg: Config, mut shutdown: tokio::sync::oneshot::Receiver<()>
                             // new channel asks for them again from scratch on the same full link.
                             // A channel that is really dead brings no pages either, so it is still
                             // replaced, at most ~20 s later.
+                            //
+                            // A client that says it is not connected at all is not a blip: its own
+                            // redials gave up. Replaced at the first answer like that.
                             let pages_flowing = node_pages_flowing(std::time::Duration::from_secs(20));
-                            let strikes = if pages_flowing { 10 } else { 3 };
+                            let strikes = probe_strikes(&e.to_string(), pages_flowing);
                             if failures >= strikes {
-                                log::warn!("node connection failed {failures} health probes ({e}); reconnecting");
-                                // The clients run with auto-reconnect, so each owns a monitor
-                                // task that keeps redialling until it is told to stop. Dropping
-                                // them without `disconnect` left every monitor running: two more
-                                // immortal connections per reconnect, which filled a public
-                                // node's 256 slots with tens of thousands from one address.
-                                let old = state.clients.write().await.take();
-                                // Fetches still waiting on the old channel keep their page's
-                                // in-flight gate until `PAGE_FETCH_CEILING`; forget the gates so the
-                                // same pages are asked for on the new channel at once.
-                                state.page_cache.lock().await.in_flight.clear();
-                                if let Some(old) = old {
-                                    // Bounded: a shutdown that hangs must not freeze this loop,
-                                    // which is what drives the reconnect in the first place.
-                                    let stop = async {
-                                        let _ = old.request.disconnect().await;
-                                        let _ = old.sync.disconnect().await;
-                                    };
-                                    if tokio::time::timeout(std::time::Duration::from_secs(5), stop).await.is_err() {
-                                        log::warn!("old node connections did not shut down within 5s; replacing them anyway");
-                                    }
-                                }
+                                log::warn!("node connection failed {failures} health probe(s) ({e}); reconnecting");
+                                drop_node_clients(&state).await;
                                 failures = 0;
                             }
                         }
                     },
                 }
-                tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+                let nap_wall = std::time::SystemTime::now();
+                tokio::select! {
+                    _ = tokio::time::sleep(std::time::Duration::from_secs(3)) => {
+                        // A 3 s nap that took much longer by the wall clock: the process was frozen
+                        // (or the device slept). Whatever connection it holds may be dead.
+                        if frozen_across(nap_wall, std::time::Duration::from_secs(3)) {
+                            note_resume("the engine was frozen; noticed on waking");
+                            resuming = true;
+                        }
+                    }
+                    _ = resume_wake().notified() => {
+                        resuming = AWAITING_NODE_AFTER_RESUME.load(std::sync::atomic::Ordering::SeqCst);
+                    }
+                }
             }
         })
     };
@@ -20705,43 +21095,9 @@ pub async fn serve(cfg: Config, mut shutdown: tokio::sync::oneshot::Receiver<()>
     // Lock CORS to an explicit browser-origin allowlist. With no allowed origin given
     // the list is empty, so cross-origin browser reads are refused (same-origin only):
     // a random page a user visits can no longer read /reveal or call /send.
-    let origins: Vec<HeaderValue> = cfg
-        .allow_origin
-        .iter()
-        .filter_map(|o| match o.parse::<HeaderValue>() {
-            Ok(hv) => Some(hv),
-            Err(_) => {
-                log::error!("ignoring invalid allow_origin {o:?}");
-                None
-            }
-        })
-        .collect();
+    let origins = parse_origins(&cfg.allow_origin);
     log::info!("CORS allowed origins: {:?}", cfg.allow_origin);
-    let cors = tower_http::cors::CorsLayer::new()
-        .allow_methods([Method::GET, Method::POST])
-        // `authorization` belongs here or an exposed daemon is unreachable by
-        // construction: it REQUIRES a bearer token, while a browser refuses to send
-        // a header the preflight did not permit. Omitting it made every LAN/WAN
-        // deployment fail as an unexplained network error, no matter how correct the
-        // address and token were.
-        .allow_headers([header::CONTENT_TYPE, header::AUTHORIZATION, HeaderName::from_static("x-wallet-token")])
-        // A deliberately exposed daemon (bearer configured, bound off loopback) is
-        // reached from installed apps whose page origin is a synthetic scheme —
-        // Capacitor serves the Android bundle from `https://localhost`. Chromium
-        // cannot resolve such an origin to an IP address space, treats it as public,
-        // and therefore sends a Private Network Access preflight before any request
-        // to a LAN address. An unanswered PNA preflight fails with no status at all.
-        // The loopback default stays off, so a public web page still cannot reach a
-        // wallet daemon on the user's own machine.
-        .allow_private_network(require_bearer.is_some())
-        // Let the browser cache the preflight. tower-http sets no Access-Control-Max-Age
-        // by default, and the WebView then falls back to its own ~5 s cache — so the
-        // Android app (origin `https://localhost`, `X-Wallet-Token` on every call, hence
-        // never a "simple" request) re-ran an OPTIONS round trip through nginx and the
-        // tunnel every few seconds of its 1 s status poll, and paid one on the first
-        // call after any pause. The policy never changes at runtime, so a day is safe.
-        .max_age(std::time::Duration::from_secs(86_400))
-        .allow_origin(origins);
+    let cors = cors_layer(origins, require_bearer.is_some());
 
     let app = Router::new()
         .route("/health", get(health))
@@ -20901,7 +21257,21 @@ pub async fn serve(cfg: Config, mut shutdown: tokio::sync::oneshot::Receiver<()>
         }
         None => {
             log::info!("zkas-walletd listening on http://{listen}");
-            let listener = tokio::net::TcpListener::bind(listen).await.map_err(|e| format!("failed to bind {listen}: {e}"))?;
+            let listener = match early_listener {
+                // The socket bound at the start: the start-up router stops accepting, this one takes over.
+                Some(l) => {
+                    let l = tokio::net::TcpListener::from_std(l).map_err(|e| format!("listener {listen}: {e}"))?;
+                    let _ = early_stop.send(());
+                    if let Some(t) = early_task {
+                        // Its connections end with their current request (bounded, as for a shutdown).
+                        tokio::spawn(async move {
+                            let _ = tokio::time::timeout(std::time::Duration::from_secs(5), t).await;
+                        });
+                    }
+                    l
+                }
+                None => tokio::net::TcpListener::bind(listen).await.map_err(|e| format!("failed to bind {listen}: {e}"))?,
+            };
             // Bound the drain. `with_graceful_shutdown` waits for every in-flight
             // connection to close, and a browser/proxy keep-alive connection may simply
             // never close — so this waited forever. Observed 2026-08-07 on the first
@@ -20977,6 +21347,15 @@ fn request_flush_due(dirty: bool, since_last_write: std::time::Duration) -> bool
     dirty && since_last_write >= REQUEST_FLUSH_MIN_INTERVAL
 }
 
+/// How long since the previous checkpoint request for `token` (`Duration::MAX` for the first),
+/// recording this one.
+fn since_last_checkpoint_request(token: &str) -> std::time::Duration {
+    static LAST: std::sync::OnceLock<std::sync::Mutex<HashMap<String, std::time::Instant>>> = std::sync::OnceLock::new();
+    let mut m = LAST.get_or_init(Default::default).lock().unwrap_or_else(|p| p.into_inner());
+    let now = std::time::Instant::now();
+    m.insert(token.to_string(), now).map_or(std::time::Duration::MAX, |prev| now.duration_since(prev))
+}
+
 /// `throttle`: a request is asking (see [`request_flush_due`]); shutdown saves everything.
 async fn flush_checkpoints(state: &Arc<AppState>, only: Option<&str>, throttle: bool) -> (usize, usize, usize) {
     let resident: Vec<(String, Wallet)> = {
@@ -21038,7 +21417,11 @@ async fn flush_checkpoints(state: &Arc<AppState>, only: Option<&str>, throttle: 
         if !e.checkpoint_allowed() || e.saved_scanned == e.scanned {
             continue;
         }
-        if throttle && !request_flush_due(true, e.last_checkpoint_at.elapsed()) {
+        // Throttled per REQUEST, not per write: the periodic save a few seconds earlier used to
+        // make the app's save-on-leaving a no-op that then waited ~10 s for a pass to save instead,
+        // long enough for Android to freeze the app first. A caller looping on the endpoint still
+        // gets at most one write per `REQUEST_FLUSH_MIN_INTERVAL`.
+        if throttle && !request_flush_due(true, since_last_checkpoint_request(&token)) {
             continue;
         }
         let advanced = e.scanned.saturating_sub(e.saved_scanned);
@@ -26185,5 +26568,103 @@ mod tip_fast_tests {
         assert_eq!(v["anchor_depth"], DEFAULT_ANCHOR_DEPTH);
         assert_eq!(v["anchor_slack"], ANCHOR_SLACK);
         assert!(v.get("next_spendable_eta_secs").is_none());
+    }
+}
+
+#[cfg(test)]
+mod reopen_fast_tests {
+    use super::*;
+    use std::time::Duration;
+
+    /// E2: a device engine never idle-evicts its wallet (an hour, a day, a month in the
+    /// background), while a hosted daemon still evicts after its 30 minutes.
+    #[test]
+    fn a_device_engine_never_idle_evicts_its_wallet() {
+        let phone = ResourceLimits::device_engine(8, 576);
+        for idle in [Duration::from_secs(1801), Duration::from_secs(3600), Duration::from_secs(86_400), Duration::from_secs(30 * 86_400)] {
+            assert!(!idle_victim(idle, phone.idle_evict_secs), "{idle:?}");
+        }
+        assert_ne!(phone.idle_evict_secs, 0, "0 would evict at once");
+        let hosted = ResourceLimits::default();
+        assert!(idle_victim(Duration::from_secs(1800), hosted.idle_evict_secs));
+        assert!(!idle_victim(Duration::from_secs(1799), hosted.idle_evict_secs));
+        // The rest of the device profile, as walletd-mobile used to set it by hand.
+        assert_eq!((phone.sync_wallets, phone.load_wallets, phone.warm_wallets), (1, 1, 1));
+        assert_eq!(phone.max_resident_wallets, 1, "576 MB budget: (576 / 2) / 192");
+        assert_eq!(ResourceLimits::device_engine(8, 0).max_resident_wallets, 2, "unknown budget");
+        assert_eq!((phone.prefetch_depth, phone.page_cache_entries, phone.page_cache_ttl_secs), (8, 10, 60));
+        assert_eq!(phone.page_decode_threads, 8);
+        assert_eq!(phone.max_full_scan_blocks, Some(1_500_000));
+        assert!(phone.chain_files.is_none(), "the caller's choice");
+    }
+
+    /// E7: never "synced" before the node has answered since a resume, nor on a stale tip.
+    #[test]
+    fn synced_needs_a_live_tip_and_a_node_answer_after_a_resume() {
+        assert!(synced_allowed(false, Duration::from_secs(2), false));
+        assert!(!synced_allowed(true, Duration::from_secs(1), true), "resumed, the node has not answered yet");
+        assert!(!synced_allowed(false, Duration::from_secs(45), false), "a tip from before a freeze");
+        assert!(synced_allowed(false, Duration::from_secs(45), true), "pages arriving: the node is answering");
+        assert!(!synced_allowed(false, TIP_FRESH_FOR, false));
+    }
+
+    /// E5: a freeze is told apart from a slow timer by the wall clock, and a client that says it
+    /// is not connected is replaced at once.
+    #[test]
+    fn a_freeze_and_a_dead_client_are_recognised() {
+        let now = std::time::SystemTime::now();
+        assert!(!frozen_across(now, Duration::from_secs(3)));
+        assert!(!frozen_across(now - Duration::from_secs(12), Duration::from_secs(3)), "a slow wake-up is not a freeze");
+        assert!(frozen_across(now - Duration::from_secs(14), Duration::from_secs(3)));
+        assert!(frozen_across(now - Duration::from_secs(3600), Duration::from_secs(10)));
+        assert_eq!(probe_strikes("Not connected to server", false), 1);
+        assert_eq!(probe_strikes("Not connected to server", true), 1);
+        assert_eq!(probe_strikes("the node did not answer the health probe within 10 s", false), 3);
+        assert_eq!(probe_strikes("the node did not answer the health probe within 10 s", true), 10);
+    }
+
+    /// E5: `resumed()` marks the engine as waiting for the node and wakes the probe; the answer
+    /// clears it. (Process-wide flag: this is the only test that sets it.)
+    #[tokio::test]
+    async fn resumed_waits_for_the_node_and_wakes_the_probe() {
+        resumed();
+        assert!(AWAITING_NODE_AFTER_RESUME.load(std::sync::atomic::Ordering::SeqCst));
+        tokio::time::timeout(Duration::from_secs(1), resume_wake().notified()).await.expect("the probe is woken at once");
+        resumed(); // idempotent
+        AWAITING_NODE_AFTER_RESUME.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// E10: the app's save-on-leaving is throttled per request, so the periodic save a moment
+    /// earlier no longer turns it into a 10 s wait; a loop of requests still writes once per interval.
+    #[test]
+    fn a_checkpoint_request_is_throttled_per_request_not_per_write() {
+        let tok = format!("reqthrottle{}", std::process::id());
+        assert_eq!(since_last_checkpoint_request(&tok), Duration::MAX, "first request");
+        assert!(request_flush_due(true, Duration::MAX));
+        let again = since_last_checkpoint_request(&tok);
+        assert!(!request_flush_due(true, again), "an immediate repeat does not write again");
+        assert_eq!(since_last_checkpoint_request(&format!("{tok}-other")), Duration::MAX, "per wallet");
+    }
+
+    /// E9: a memory warning takes the page cache and leaves every wallet's witness cache, so the
+    /// next send is not an O(leaves) rebuild.
+    #[test]
+    fn a_memory_warning_keeps_the_witness_cache() {
+        use kaspa_shielded_core::wallet::CompactActionRecord;
+        let mut db = WalletDb::from_seed([5u8; 32]).unwrap();
+        let recs: Vec<CompactActionRecord> = (0u64..64)
+            .map(|i| {
+                let mut cmx = [0u8; 32];
+                cmx[..8].copy_from_slice(&(i + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15).to_le_bytes());
+                CompactActionRecord { nullifier: [i as u8; 32], cmx, ephemeral_key: [0u8; 32], enc_ciphertext: [0u8; 52] }
+            })
+            .collect();
+        db.ingest_block_compact_with_meta(&[], &[recs], None);
+        db.build_subtree_cache();
+        let size = db.size();
+        assert!(db.subtree_cache_ready(size), "the witness cache is built");
+        let (pages, _) = release_for_memory_warning(None, std::iter::once(&mut db));
+        assert_eq!(pages, 0);
+        assert!(db.subtree_cache_ready(size), "and still there after the memory warning");
     }
 }
