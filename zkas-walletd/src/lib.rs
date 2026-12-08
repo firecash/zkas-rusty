@@ -14506,7 +14506,11 @@ async fn status(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Json<
             None => "cannot reach the ZKas node".to_string(),
         });
     }
-    if !tip_live {
+    // After a resume the wallet's last pass said "caught up" about the chain before the pause: it
+    // is synced again once it has scanned up to the tip the node gave on the way back (a 5-minute
+    // pause is ~300 blocks to read first, 30-40 s on a phone link).
+    let caught_up_on_resume = !resp.has_wallet || resume_caught_up(resp.scanned_blocks as u64, RESUME_TIP_DAA.load(std::sync::atomic::Ordering::SeqCst));
+    if !tip_live || !caught_up_on_resume {
         resp.synced = false;
         if resp.engine_syncing.is_some() {
             resp.engine_syncing = Some(true);
@@ -20294,6 +20298,9 @@ async fn connect_node(rpc_server: &str, label: &str) -> GrpcClient {
 static AWAITING_NODE_AFTER_RESUME: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// When the current resume began (for the log line that says how long the node took).
 static RESUMED_AT: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+/// The node's tip in its first answer after the last resume (0 = no resume yet): until a wallet has
+/// scanned up to it, the wallet is catching up on the time it was away, whatever its last pass said.
+static RESUME_TIP_DAA: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// Unix milliseconds of the last `/api/status` call (0 = none yet).
 static LAST_STATUS_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// A status call after this long without one is the app coming back to the front.
@@ -20363,6 +20370,12 @@ fn synced_allowed(awaiting_node: bool, tip_age: std::time::Duration, pages_recen
     !awaiting_node && (tip_age < TIP_FRESH_FOR || pages_recent)
 }
 
+/// Whether a wallet scanned to DAA `scanned` has caught up on a resume whose first node answer
+/// was `resume_tip` (0 = none). A wallet at the tip holds its cursor `SYNC_TIP_MARGIN` below it.
+fn resume_caught_up(scanned: u64, resume_tip: u64) -> bool {
+    scanned.saturating_add(SYNC_TIP_MARGIN + 100) >= resume_tip
+}
+
 /// The node answered the health probe with tip `daa`.
 async fn node_answered(state: &AppState, daa: u64) {
     *state.node_error.lock().unwrap_or_else(|p| p.into_inner()) = None;
@@ -20372,6 +20385,7 @@ async fn node_answered(state: &AppState, daa: u64) {
         f.note_tip_daa(daa);
     }
     if AWAITING_NODE_AFTER_RESUME.swap(false, std::sync::atomic::Ordering::SeqCst) {
+        RESUME_TIP_DAA.store(daa, std::sync::atomic::Ordering::SeqCst);
         let took = RESUMED_AT.lock().unwrap_or_else(|p| p.into_inner()).take().map_or(0, |t| t.elapsed().as_millis());
         log::info!("resume: the node answered {took} ms after the resume (tip DAA {daa})");
     }
@@ -26606,6 +26620,12 @@ mod reopen_fast_tests {
         assert!(!synced_allowed(false, Duration::from_secs(45), false), "a tip from before a freeze");
         assert!(synced_allowed(false, Duration::from_secs(45), true), "pages arriving: the node is answering");
         assert!(!synced_allowed(false, TIP_FRESH_FOR, false));
+        // After the node answers, a wallet still reading the blocks of its time away is not synced.
+        let tip = 11_689_507;
+        assert!(resume_caught_up(11_688_867, 0), "no resume");
+        assert!(!resume_caught_up(11_688_867, tip), "640 blocks behind the tip of the way back");
+        assert!(resume_caught_up(tip - SYNC_TIP_MARGIN - 20, tip), "at its usual distance below the tip");
+        assert!(resume_caught_up(tip + 50, tip));
     }
 
     /// E5: a freeze is told apart from a slow timer by the wall clock, and a client that says it
