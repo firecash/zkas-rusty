@@ -4880,6 +4880,9 @@ async fn chain_ahead(state: std::sync::Arc<AppState>, client: GrpcClient, mut an
 /// the page at `start` itself.
 /// The running read-ahead of each wallet: `(id, when it last brought a page)`.
 static DEEP_PREFETCH_RUNNING: std::sync::Mutex<Option<HashMap<String, (u64, std::time::Instant)>>> = std::sync::Mutex::new(None);
+/// Read-aheads alive at once in the process: one on a daemon sharing a scan across its
+/// wallets (hosted, as before), two elsewhere (a multi-wallet desktop no longer gets one in all).
+static DEEP_PREFETCH_MAX: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(2);
 /// A read-ahead that brought no page for this long is taken as stuck on a dead channel.
 const DEEP_PREFETCH_STUCK: std::time::Duration = std::time::Duration::from_secs(60);
 
@@ -4899,6 +4902,13 @@ fn deep_prefetch_claim(token: &str) -> Option<u64> {
     let mut r = DEEP_PREFETCH_RUNNING.lock().unwrap_or_else(|e| e.into_inner());
     let m = r.get_or_insert_with(HashMap::new);
     if m.get(token).is_some_and(|(_, at)| at.elapsed() < DEEP_PREFETCH_STUCK) {
+        return None;
+    }
+    // And at most `DEEP_PREFETCH_MAX` alive in the process: a hosted cohort of catching-up
+    // wallets each reading 8 pages ahead from its own height read pages nobody reached before
+    // they left the cache (+74% node bytes in the 100-wallet load test with no cap).
+    let alive = m.iter().filter(|(t, (_, at))| t.as_str() != token && at.elapsed() < DEEP_PREFETCH_STUCK).count();
+    if alive >= DEEP_PREFETCH_MAX.load(std::sync::atomic::Ordering::Relaxed) {
         return None;
     }
     let id = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -19471,6 +19481,10 @@ pub async fn serve(cfg: Config, mut shutdown: tokio::sync::oneshot::Receiver<()>
     }
 
     NODE_PAGE_PACING.store(state.resources.sync_wallets <= 1, std::sync::atomic::Ordering::Relaxed);
+    DEEP_PREFETCH_MAX.store(
+        if state.resources.shared_scan_engine || state.resources.shared_leaf_store { 1 } else { 2 },
+        std::sync::atomic::Ordering::Relaxed,
+    );
     let sync_task = tokio::spawn(sync_loop(state.clone()));
     let shared_tree_audit_task = tokio::spawn(shared_tree_audit_loop(state.clone()));
     let eviction_task = tokio::spawn(eviction_loop(state.clone()));
@@ -24711,8 +24725,16 @@ mod rc34_fix_tests {
         assert!(deep_prefetch_claim("rc34-a").is_none());
         deep_prefetch_release("rc34-a", a2);
         deep_prefetch_release("rc34-b", b);
-        assert!(deep_prefetch_claim("rc34-a").is_some());
-        deep_prefetch_release("rc34-a", a2 + 1);
+        let a3 = deep_prefetch_claim("rc34-a").expect("released: free again");
+        deep_prefetch_release("rc34-a", a3);
+        // The process-wide cap: with one allowed (a hosted daemon), a second wallet waits.
+        DEEP_PREFETCH_MAX.store(1, std::sync::atomic::Ordering::Relaxed);
+        let c = deep_prefetch_claim("rc34-c").expect("free");
+        assert!(deep_prefetch_claim("rc34-d").is_none(), "one read-ahead alive in all");
+        deep_prefetch_release("rc34-c", c);
+        let d = deep_prefetch_claim("rc34-d").expect("free again");
+        deep_prefetch_release("rc34-d", d);
+        DEEP_PREFETCH_MAX.store(2, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// P2-4: the settled clamp holds whenever the tip is known; `frontier_below_daa` now asks the
