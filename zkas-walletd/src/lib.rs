@@ -5730,6 +5730,10 @@ fn lookahead_held(state: &AppState, from_daa: u64) -> (Option<SharedLook>, bool)
 fn spawn_lookahead_refresh(client: GrpcClient, state: Arc<AppState>, from_daa: u64, tip_daa: u64, floor: u64) {
     tokio::spawn(async move {
         let Ok(_one) = state.lookahead_refresh.try_lock() else { return };
+        // On the request connection, not the sync one: the node answers one call at a time per
+        // connection, so a locator queued behind a 20-40 s catch-up page on a slow link missed
+        // its timeout every time and the look never started (rc34 audit P1-1).
+        let client = state.request_client().await.unwrap_or(client);
         refresh_shared_lookahead(&client, &state, from_daa, tip_daa, floor).await;
     });
 }
