@@ -152,6 +152,56 @@ pub(crate) struct WeightResp {
     /// The DAA score of the tree the groups are taken at: the snapshot, or for a poll that takes
     /// ballots anchored after it, the newest checkpoint block the wallet has synced past.
     at_daa: u64,
+    /// Settled coins that are not in the tree the groups are taken at (they arrived after it), so
+    /// they vote nothing here and can pay the fee of a vote transaction this wallet posts itself
+    /// (`/api/vote/carrier`) without costing a vote. Smallest first, at most
+    /// [`MAX_PAYERS_LISTED`]. Coins a payment session holds are left out.
+    payers: Vec<VoteCoin>,
+    /// The smallest coin of `groups` that covers `carrier_fee_sompi`: the one to keep out of a
+    /// vote to pay with, in a poll that holds voted coins when `payers` is empty. Absent when
+    /// no coin of the groups covers the fee.
+    fee_coin: Option<VoteCoin>,
+    /// The most a vote transaction's fee can be (a carrier of the largest ballot), in sompi.
+    carrier_fee_sompi: String,
+    /// Coins this wallet holds that are newer than the tree the groups are taken at (change of a
+    /// recent payment, a recent arrival), in sompi, and how many.
+    later_sompi: String,
+    later_notes: usize,
+    /// Polls that take ballots anchored after the snapshot: about how many seconds until the
+    /// newest of those coins is in a checkpoint this wallet can vote at. Absent for a poll voted
+    /// at its snapshot (later coins never vote there) and when there are none.
+    later_ready_secs: Option<u64>,
+}
+
+/// Most settled fee-paying coins `/api/vote/weight` lists.
+const MAX_PAYERS_LISTED: usize = 16;
+
+#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct VoteCoin {
+    position: u64,
+    value_sompi: String,
+}
+
+/// The DAA score from which a coin that arrived at `arrival_daa` can vote in a poll that takes
+/// ballots anchored after its snapshot: it is in the tree of the first checkpoint at or after
+/// its arrival, and [`ballot_tree`] takes only checkpoints at least one interval below the tip.
+fn later_ready_daa(arrival_daa: u64) -> u64 {
+    let step = SNAPSHOT_CHECKPOINT_INTERVAL;
+    arrival_daa.div_ceil(step).saturating_mul(step).saturating_add(step)
+}
+
+/// The settled coins that may pay a vote transaction's fee without costing a vote: newer than the
+/// ballot tree (`leaves`), below the settled point (`matured`), not held by a session, smallest
+/// first.
+fn fee_payers(notes: &[(u64, u64)], leaves: u64, matured: u64, held: &dyn Fn(u64) -> bool) -> Vec<VoteCoin> {
+    let mut out: Vec<(u64, u64)> = notes.iter().copied().filter(|&(p, v)| v > 0 && p >= leaves && p < matured && !held(p)).collect();
+    out.sort_by(|a, b| a.1.cmp(&b.1).then(a.0.cmp(&b.0)));
+    out.into_iter().take(MAX_PAYERS_LISTED).map(|(position, v)| VoteCoin { position, value_sompi: v.to_string() }).collect()
+}
+
+/// The smallest of `free` (voting candidates, as (position, value)) that covers `fee`.
+fn smallest_covering(free: &[(u64, u64)], fee: u64) -> Option<VoteCoin> {
+    free.iter().filter(|n| n.1 >= fee).min_by(|a, b| a.1.cmp(&b.1).then(a.0.cmp(&b.0))).map(|&(position, v)| VoteCoin { position, value_sompi: v.to_string() })
 }
 
 #[derive(Serialize)]
@@ -307,7 +357,11 @@ async fn select(state: &Arc<AppState>, w: &Wallet, at: &At, positions: &[u64]) -
     notes.sort_by(|a, b| b.value().cmp(&a.value()).then(a.position.cmp(&b.position)));
     let all: Vec<(u64, u64)> = notes.iter().map(|n| (n.position, n.value())).collect();
     let all_weight = sum_note_values(all.iter().map(|n| n.1))?;
-    let spent_since_snapshot = e.db.history().iter().any(|h| matches!(h.kind, HistoryKind::Sent) && h.daa_score > at.daa);
+    // A vote transaction of this wallet (its memos are ballot-box chunks) moves only its fee: it
+    // is not a coin spent away from the vote. Counting it told every wallet that had just posted
+    // its own ballot that it had "spent coins since the poll began".
+    let spent_since_snapshot =
+        e.db.history().iter().any(|h| matches!(h.kind, HistoryKind::Sent) && h.daa_score > at.daa && kaspa_shielded_core::vote::chunk_label(&h.memo).is_none());
     let mut chosen: Vec<&OwnedNote> = Vec::with_capacity(positions.len());
     for p in positions {
         chosen.push(notes.iter().copied().find(|n| n.position == *p).ok_or_else(|| {
@@ -418,6 +472,35 @@ pub(crate) async fn weight(
         .take(MAX_GROUPS_LISTED)
         .map(|g| VoteGroup { positions: g.iter().map(|n| n.0).collect(), weight_sompi: g.iter().map(|n| n.1).sum::<u64>().to_string() })
         .collect();
+    let carrier_fee = min_relay_fee_for_actions(kaspa_shielded_core::vote::MAX_CHUNKS + 1);
+    let free_coins: Vec<(u64, u64)> = free.iter().map(|n| **n).collect();
+    let fee_coin = smallest_covering(&free_coins, carrier_fee);
+    // What else the wallet holds: coins that can pay a vote transaction's fee without costing a
+    // vote, and coins too new to vote yet (with, for a poll that takes later anchors, when).
+    let (payers, later_sompi, later_notes, later_ready_secs) = {
+        let e = w.lock().await;
+        let cutoff_blue = e.sink_blue.saturating_sub(DEFAULT_ANCHOR_DEPTH + ANCHOR_SLACK);
+        let matured = e.boundaries.iter().rev().find(|(bs, _)| *bs <= cutoff_blue).map(|&(_, lc)| lc).unwrap_or(0);
+        let now = std::time::Instant::now();
+        let held = |p: u64| e.reserved.get(&p).is_some_and(|until| *until > now) || e.soft_held.get(&p).is_some_and(|until| *until > now);
+        let pending: std::collections::HashSet<u64> = e.db.pending_spends().iter().map(|p| p.note.position).collect();
+        let notes: Vec<(u64, u64)> = e.db.notes().iter().filter(|n| !pending.contains(&n.position)).map(|n| (n.position, n.value())).collect();
+        let payers = fee_payers(&notes, at.leaves, matured, &held);
+        let later: Vec<(u64, u64)> = notes.iter().copied().filter(|&(p, v)| v > 0 && p >= at.leaves).collect();
+        let later_sompi: u128 = later.iter().map(|n| n.1 as u128).sum::<u128>() + e.db.pending_change() as u128;
+        let later_notes = later.len() + usize::from(e.db.pending_change() > 0);
+        let ready = (poll.setup.any_anchor && later_sompi > 0).then(|| {
+            // The newest later coin's arrival, from the wallet's (blue score, leaf count) ring; a
+            // coin past the ring's newest entry (or change not mined yet) arrives about now.
+            let newest = later.iter().map(|n| n.0).max();
+            let arrival_blue = newest.and_then(|p| e.boundaries.iter().find(|(_, lc)| *lc > p).map(|&(b, _)| b)).filter(|_| e.db.pending_change() == 0).unwrap_or(e.sink_blue);
+            let tip = e.chain_len;
+            let arrival_daa = tip.saturating_sub(e.sink_blue.saturating_sub(arrival_blue));
+            // DAA and blue score advance together, one per block: the blue-score clock times it.
+            blue_eta_secs(later_ready_daa(arrival_daa), tip)
+        });
+        (payers, later_sompi, later_notes, ready)
+    };
     Ok(Json(WeightResp {
         poll_id: hex(&poll.id()),
         weight_sompi: sel.all_weight.to_string(),
@@ -426,6 +509,12 @@ pub(crate) async fn weight(
         groups,
         spent_since_snapshot: sel.spent_since_snapshot,
         at_daa: at.daa,
+        payers,
+        fee_coin,
+        carrier_fee_sompi: carrier_fee.to_string(),
+        later_sompi: later_sompi.to_string(),
+        later_notes,
+        later_ready_secs,
     }))
 }
 
@@ -841,4 +930,39 @@ pub(crate) async fn roll_finish(Json(req): Json<SubmitReq>) -> Result<Json<serde
     .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, format!("registration task failed: {e}")))?
     .map_err(|e| err(StatusCode::BAD_REQUEST, format!("the registration could not be completed with these signatures: {e}")))?;
     Ok(Json(serde_json::json!({ "roll_id": hex(&body.1), "weight_sompi": weight.to_string(), "registration_hex": hex(&body.0) })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_later_coin_votes_one_interval_after_the_checkpoint_that_takes_it() {
+        let step = SNAPSHOT_CHECKPOINT_INTERVAL;
+        assert_eq!(later_ready_daa(5 * step), 6 * step);
+        assert_eq!(later_ready_daa(5 * step + 1), 7 * step);
+        assert_eq!(later_ready_daa(6 * step - 1), 7 * step);
+    }
+
+    #[test]
+    fn fee_payers_are_settled_coins_newer_than_the_ballot_tree_smallest_first() {
+        // (position, value): 10 and 20 are in the ballot tree (vote there), 30..60 are newer.
+        let notes = [(10, 900), (20, 5), (30, 700), (40, 300), (50, 0), (60, 100)];
+        let none = |_: u64| false;
+        // Settled up to leaf 55: 60 is too new to pay; 50 is worth nothing.
+        let p = fee_payers(&notes, 25, 55, &none);
+        assert_eq!(p.iter().map(|c| c.position).collect::<Vec<_>>(), vec![40, 30]);
+        // A coin a session holds is not offered.
+        let p = fee_payers(&notes, 25, 55, &|pos| pos == 40);
+        assert_eq!(p.iter().map(|c| c.position).collect::<Vec<_>>(), vec![30]);
+        // Nothing settled after the tree: nothing pays without costing a vote.
+        assert!(fee_payers(&notes, 25, 25, &none).is_empty());
+    }
+
+    #[test]
+    fn the_fee_coin_is_the_smallest_voting_coin_that_covers_the_fee() {
+        let free = [(1, 500), (2, 30), (3, 80), (4, 80)];
+        assert_eq!(smallest_covering(&free, 50), Some(VoteCoin { position: 3, value_sompi: "80".into() }));
+        assert_eq!(smallest_covering(&free, 600), None);
+    }
 }

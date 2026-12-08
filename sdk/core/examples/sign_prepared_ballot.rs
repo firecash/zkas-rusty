@@ -11,13 +11,18 @@ use zkas_sdk::{BallotIntent, NetworkConfig, PreparedBallotEnvelope, SoftwareSign
 /// domain, which no chain accepts as a payment.
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = env::args().collect();
-    if args.len() != 4 && args.len() != 5 {
-        return Err("usage: sign_prepared_ballot <prepared_ballot.json> <poll-hex> <choice-index> [network-genesis-hex] < seed-hex".into());
+    if !(4..=6).contains(&args.len()) {
+        return Err("usage: sign_prepared_ballot <prepared_ballot.json> <poll-hex> <choice-index> [network-genesis-hex] [salt-hex] < seed-hex".into());
     }
     let wire: PreparedBallotEnvelope = serde_json::from_slice(&fs::read(&args[1])?)?;
     let prepared = wire.to_typed()?;
     let poll = Poll::from_bytes(&hex::decode(args[2].trim())?)?;
-    let intent = BallotIntent { poll_id: poll.id(), choice: args[3].parse()?, salt: None };
+    // A sealed poll: the salt that seals the choice, as the device made it for `/api/vote/prepare`.
+    let salt: Option<[u8; 32]> = match args.get(5) {
+        Some(s) => Some(hex::decode(s.trim())?.try_into().map_err(|_| "the salt must be exactly 32 bytes")?),
+        None => None,
+    };
+    let intent = BallotIntent { poll_id: poll.id(), choice: args[3].parse()?, salt };
     // Trusted configuration, never taken from the envelope: mainnet unless stated.
     let network: [u8; 32] = match args.get(4) {
         Some(g) => hex::decode(g.trim())?.try_into().map_err(|_| "the genesis must be exactly 32 bytes")?,

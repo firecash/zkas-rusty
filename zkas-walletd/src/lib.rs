@@ -18471,6 +18471,9 @@ async fn vote_carrier(
                         format!("posting this costs a {} ZKAS fee and no settled coin of this wallet covers it (coins must be about ten minutes old to pay)", fee as f64 / SOMPI_PER_ZKAS as f64)
                     },
                     "reserved": covers,
+                    // For the device to say why in its own words: every settled coin that covers
+                    // the fee still has to vote (or is kept for a vote), or none has settled.
+                    "code": if covers { "fee_coin_voting" } else { "fee_coin_unsettled" },
                 })),
             ));
         };
@@ -18525,6 +18528,32 @@ async fn vote_carrier(
         .map(|d| ActionDisclosureJson { spend_value: d.spend_value, out_value: d.out_value, out_recipient: hex(&d.out_recipient), out_rseed: hex(&d.out_rseed), rcv: hex(&d.rcv) })
         .collect();
     let bundle_hex = hex(&payment.effects.to_bytes());
+    // The same envelope `/api/wallet/prepare` gives, for a detached signer (the SDK one): a
+    // payment of 0 to the ballot box's first chunk address with this fee.
+    let sdk_network = match state.network.as_str() {
+        "testnet" => SdkNetwork::Testnet,
+        "devnet" => SdkNetwork::Devnet,
+        "simnet" => SdkNetwork::Simnet,
+        _ => SdkNetwork::Mainnet,
+    };
+    let prepared_payment = match PreparedPaymentEnvelope::from_typed(
+        &SdkPreparedPayment {
+            version: SdkPreparedPayment::VERSION,
+            network_domain: net,
+            tx_context: payment_tx_context(),
+            bundle: payment.effects.clone(),
+            disclosure: payment.disclosure.clone(),
+            spend_auth: payment.spend_auth_requests.iter().map(|(action_index, alpha)| SdkSpendAuthRequest { action_index: *action_index, alpha: *alpha }).collect(),
+            claimed: SdkClaimedIntent { recipient: to, amount: 0, fee },
+        },
+        &sdk_network,
+    ) {
+        Ok(p) => p,
+        Err(e) => {
+            release(state.clone(), w.clone()).await;
+            return Err(err(StatusCode::INTERNAL_SERVER_ERROR, format!("failed to build prepared envelope: {e}")));
+        }
+    };
     let mut sid = [0u8; 24];
     rand::rngs::OsRng.fill_bytes(&mut sid);
     let session = hex(&sid);
@@ -18545,6 +18574,7 @@ async fn vote_carrier(
         // The coin that pays. (The transaction's id is known only once it is signed: it covers
         // the signatures. `/api/wallet/submit` answers with it.)
         "positions": [position],
+        "prepared_payment": prepared_payment,
     })))
 }
 
