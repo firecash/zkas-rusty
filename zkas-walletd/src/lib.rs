@@ -7222,6 +7222,7 @@ impl WalletEntry {
             // once, under this lock, instead of after a page that can take 10 s on a phone link.
             // The page keeps arriving in its own task and the next pass takes it from the cache.
             let mut fetch_task = fetch_task;
+            let epoch0 = channel_epoch();
             let fetched = loop {
                 match tokio::time::timeout(std::time::Duration::from_millis(250), &mut fetch_task).await {
                     Ok(Ok(Ok(r))) => break Some(r),
@@ -7230,6 +7231,12 @@ impl WalletEntry {
                     Err(_) if t_fetch.elapsed() >= SYNC_RPC_TIMEOUT => break None,
                     Err(_) if state.checkpoint_wanted.lock().unwrap_or_else(|p| p.into_inner()).contains(token) => {
                         log::debug!("wallet {}: a checkpoint was asked for; the page in flight is left to arrive on its own", log_pseudonym(token));
+                        return;
+                    }
+                    // The node channels were replaced (a resume, a dead connection): the page asked
+                    // over the old one may never come. The next pass asks again on the new one.
+                    Err(_) if channel_epoch() != epoch0 => {
+                        log::debug!("wallet {}: node connection replaced while a page was out; asked again on the new one", log_pseudonym(token));
                         return;
                     }
                     Err(_) => {}
@@ -12652,6 +12659,7 @@ async fn read_ahead_unlocked<'a>(
     }
     drop(e);
     let t0 = std::time::Instant::now();
+    let epoch0 = channel_epoch();
     // The page goes first on the sync connection; the two small questions ride the request one.
     let task = match page {
         Some(r) => {
@@ -12683,7 +12691,11 @@ async fn read_ahead_unlocked<'a>(
                 _ => None,
             }
         };
-        let (sink, tree) = tokio::join!(sink, tree);
+        // Not past a replacement of the channel they were asked on (see `CHANNEL_EPOCH`).
+        let (sink, tree) = tokio::select! {
+            r = async { tokio::join!(sink, tree) } => r,
+            _ = channel_replaced(epoch0) => (None, None),
+        };
         let mut g = w.lock().await;
         if let Some(s) = sink.filter(|s| *s > 0)
             && !g.sink_live
@@ -12723,6 +12735,9 @@ async fn read_ahead_unlocked<'a>(
                     if state.checkpoint_wanted.lock().unwrap_or_else(|p| p.into_inner()).contains(token) {
                         return (w.lock().await, Ahead::Checkpoint);
                     }
+                    if channel_epoch() != epoch0 {
+                        return (w.lock().await, Ahead::Reconnected);
+                    }
                 }
             }
         }
@@ -12752,6 +12767,8 @@ enum Ahead {
     Late,
     /// A checkpoint was asked for meanwhile: the pass ends now and saves.
     Checkpoint,
+    /// The node channels were replaced meanwhile: the pass ends, the next asks on the new channel.
+    Reconnected,
 }
 
 async fn sync_one_wallet(state: Arc<AppState>, token: String, w: Wallet, chain_len: u64) -> SyncOutcome {
@@ -12810,8 +12827,8 @@ async fn sync_one_wallet(state: Arc<AppState>, token: String, w: Wallet, chain_l
             let (g, ahead) = read_ahead_unlocked(&state, &sync_client, &token, &w, e).await;
             e = g;
             e.chain_len = chain_len;
-            if ahead == Ahead::Checkpoint {
-                // Saved below as the pass ends; the wallet is still where it was.
+            if ahead == Ahead::Checkpoint || ahead == Ahead::Reconnected {
+                // Saved below as the pass ends (when asked); the wallet is still where it was.
                 break;
             }
             e.caught_up = false;
@@ -20301,6 +20318,23 @@ static RESUMED_AT: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mut
 /// The node's tip in its first answer after the last resume (0 = no resume yet): until a wallet has
 /// scanned up to it, the wallet is catching up on the time it was away, whatever its last pass said.
 static RESUME_TIP_DAA: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Bumped whenever the node channels are dropped or replaced: a wait on a request sent over the old
+/// channel ends then instead of at its 30 s deadline (a page in flight when the app was frozen sat
+/// on the dead connection for the whole `SYNC_RPC_TIMEOUT` after the reconnect, ~30 s of a
+/// reopened wallet not moving).
+static CHANNEL_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn channel_epoch() -> u64 {
+    CHANNEL_EPOCH.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// Resolves once the node channels have been replaced since `epoch` (checked every 250 ms).
+async fn channel_replaced(epoch: u64) {
+    while channel_epoch() == epoch {
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    }
+}
+
 /// Unix milliseconds of the last `/api/status` call (0 = none yet).
 static LAST_STATUS_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// A status call after this long without one is the app coming back to the front.
@@ -20397,6 +20431,7 @@ async fn node_answered(state: &AppState, daa: u64) {
 /// per reconnect, which filled a public node's 256 slots with tens of thousands from one address.
 async fn drop_node_clients(state: &AppState) {
     let old = state.clients.write().await.take();
+    CHANNEL_EPOCH.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     // Fetches still waiting on the old channel keep their page's in-flight gate until
     // `PAGE_FETCH_CEILING`; forget the gates so the same pages are asked for on the new channel.
     state.page_cache.lock().await.in_flight.clear();
@@ -20476,6 +20511,7 @@ async fn resume_reconnect(state: &AppState, rpc_server: &str) {
     match fresh {
         Some((request, sync)) => {
             let old = state.clients.write().await.replace(NodeClients { request: request.clone(), sync });
+            CHANNEL_EPOCH.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             state.page_cache.lock().await.in_flight.clear();
             if let Some(old) = old {
                 retire_node_clients(old);
@@ -26666,6 +26702,17 @@ mod reopen_fast_tests {
         tokio::time::timeout(Duration::from_secs(1), resume_wake().notified()).await.expect("the probe is woken at once");
         resumed(); // idempotent
         AWAITING_NODE_AFTER_RESUME.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// E5: a wait on the old channel ends when the channels are replaced, not at its 30 s deadline.
+    #[tokio::test]
+    async fn a_wait_on_a_replaced_channel_ends_with_the_replacement() {
+        let e0 = channel_epoch();
+        let w = tokio::spawn(channel_replaced(e0));
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!w.is_finished(), "still waiting while the channel stands");
+        CHANNEL_EPOCH.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        tokio::time::timeout(Duration::from_secs(1), w).await.expect("ends within one check").unwrap();
     }
 
     /// E10: the app's save-on-leaving is throttled per request, so the periodic save a moment
