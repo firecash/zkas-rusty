@@ -1433,12 +1433,35 @@ impl Engine {
                 })
             })
             .collect();
+        // Who can pay for posting without costing a vote (as walletd's `/api/vote/weight`): a
+        // settled coin received after the snapshot that no vote depends on, else, in a poll that
+        // keeps voted coins, the smallest coin still to vote that covers the fee (the caller keeps
+        // it out of the vote and names it to `prepare_carrier`).
+        let carrier_fee = zkas_wallet_engine::payment::min_relay_fee_for_actions(kaspa_shielded_core::vote::MAX_CHUNKS + 1);
+        let settled = self.anchor.map(|a| a.0).unwrap_or(0);
+        let mut payers: Vec<_> = self
+            .db
+            .notes()
+            .iter()
+            .filter(|n| n.value() > 0 && n.position >= poll.snapshot_leaves && n.position < settled && !self.is_reserved(n.position))
+            .map(|n| (n.position, n.value()))
+            .collect();
+        payers.sort_by(|a, b| a.1.cmp(&b.1).then(a.0.cmp(&b.0)));
+        payers.truncate(16);
+        let fee_coin = free
+            .iter()
+            .filter(|n| n.value() >= carrier_fee && n.position < settled && !self.is_reserved(n.position))
+            .min_by(|a, b| a.value().cmp(&b.value()).then(a.position.cmp(&b.position)))
+            .map(|n| serde_json::json!({ "position": n.position, "value_sompi": n.value().to_string() }));
         Ok(serde_json::json!({
             "poll_id": hex::encode(poll.id()),
             "weight_sompi": weight.to_string(),
             "notes": notes.len(),
             "groups": groups,
             "spent_since_snapshot": self.spent_since_snapshot(&poll, &exclude, &carriers),
+            "payers": payers.iter().map(|(p, v)| serde_json::json!({ "position": p, "value_sompi": v.to_string() })).collect::<Vec<_>>(),
+            "fee_coin": fee_coin,
+            "carrier_fee_sompi": carrier_fee.to_string(),
         })
         .to_string())
     }
@@ -1647,7 +1670,16 @@ impl Engine {
         if poll.network != genesis() {
             return Err("this poll belongs to another network".into());
         }
-        let voted: Vec<u64> = serde_json::from_str(voted_json).map_err(|e| format!("bad positions: {e}"))?;
+        // A list of positions, or `{voted, fee_coin}`: the coin the user's confirmed plan kept out
+        // of the vote to pay (from `vote_weight`'s `fee_coin`), which may pay although it has yet
+        // to vote.
+        let (voted, fee_coin): (Vec<u64>, Option<u64>) = match serde_json::from_str::<serde_json::Value>(voted_json).map_err(|e| format!("bad positions: {e}"))? {
+            serde_json::Value::Object(o) => (
+                serde_json::from_value(o.get("voted").cloned().unwrap_or_default()).map_err(|e| format!("bad positions: {e}"))?,
+                o.get("fee_coin").and_then(|v| v.as_u64()),
+            ),
+            v => (serde_json::from_value(v).map_err(|e| format!("bad positions: {e}"))?, None),
+        };
         let body = hex::decode(ballot_hex.trim()).map_err(|_| "the ballot is not hex".to_string())?;
         // Never pay for a ballot that cannot count (a sealed one is checked against its commitment).
         check_ballot(&poll, &body).map_err(|e| e.to_string())?;
@@ -1657,7 +1689,12 @@ impl Engine {
         // out. A roll poll is voted from the pool, so no coin of the wallet carries a vote.
         let roll = poll.setup.roll.is_some();
         let hold = poll.hold_end().is_some();
-        self.carrier(sk_hex, &msg, |n| roll || n.position >= poll.snapshot_leaves || (!hold && voted.contains(&n.position)), "posting a ballot")
+        self.carrier(
+            sk_hex,
+            &msg,
+            |n| roll || n.position >= poll.snapshot_leaves || (!hold && voted.contains(&n.position)) || (fee_coin == Some(n.position) && !voted.contains(&n.position)),
+            "posting a ballot",
+        )
     }
 
     /// Are all of these leaf positions still unspent notes of this wallet (none spent or parked
@@ -2534,6 +2571,19 @@ mod send_tests {
         // Every coin of this wallet is a snapshot coin: in a hold poll none may pay, voted or not.
         let err = e.prepare_carrier(&hex::encode(sk), &poll_hex, ballot, "[0,1]").unwrap_err();
         assert!(err.contains("receive a coin to pay from"), "{err}");
+        // The weight says so before anything is proven: no coin received after the snapshot can
+        // pay, and it names the smallest coin still to vote as the one to keep out of the vote.
+        let w: serde_json::Value = serde_json::from_str(&e.vote_weight(&poll_hex, "[0,1]", "[]").unwrap()).unwrap();
+        assert_eq!(w["payers"].as_array().unwrap().len(), 0);
+        let fee_coin = w["fee_coin"]["position"].as_u64().expect("a coin to keep out and pay with");
+        assert!(![0u64, 1].contains(&fee_coin));
+        assert!(w["carrier_fee_sompi"].as_str().unwrap().parse::<u64>().unwrap() > 0);
+        // Named as the fee coin, that coin pays; the coins that voted still never do.
+        let named = serde_json::json!({ "voted": [0, 1], "fee_coin": fee_coin }).to_string();
+        let r: serde_json::Value = serde_json::from_str(&e.prepare_carrier(&hex::encode(sk), &poll_hex, ballot, &named).unwrap()).unwrap();
+        assert_eq!(r["positions"][0].as_u64(), Some(fee_coin));
+        let voted_named = serde_json::json!({ "voted": [0, 1], "fee_coin": 0 }).to_string();
+        assert!(e.prepare_carrier(&hex::encode(sk), &poll_hex, ballot, &voted_named).is_err());
         // The same ballot in a poll without a hold may be paid by a coin that voted.
         let mut free = poll.clone();
         free.setup = Setup::default();

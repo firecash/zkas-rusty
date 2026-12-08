@@ -86,6 +86,11 @@ pub(crate) struct VoteReq {
     /// ballots over time names what it has used instead of remembering old groups.
     #[serde(default)]
     exclude: Vec<u64>,
+    /// `/weight` only: positions that vote but may never pay a fee (coins the caller keeps for a
+    /// vote: in a poll that takes a new vote, the coins of the earlier one). `fee_coin` is never
+    /// one of them.
+    #[serde(default)]
+    keep: Vec<u64>,
     /// Sealed polls: the 32-byte salt that seals the choice (hex), made on the device. Required
     /// by `/prepare`; `/ballot` makes one when it is missing and returns it in the reveal.
     #[serde(default)]
@@ -107,6 +112,11 @@ struct At {
 impl At {
     fn snapshot(poll: &Poll) -> Self {
         At { block: poll.snapshot_block, daa: poll.snapshot_daa, leaves: poll.snapshot_leaves, root: poll.snapshot_root, later: false }
+    }
+    /// The snapshot as the anchor a ballot names: a poll that takes later anchors wants every
+    /// ballot to name its anchor block, the snapshot's included.
+    fn snapshot_named(poll: &Poll) -> Self {
+        At { later: poll.setup.any_anchor, ..At::snapshot(poll) }
     }
     fn anchor(&self) -> Option<([u8; 32], [u8; 32])> {
         self.later.then_some((self.block, self.root))
@@ -286,8 +296,11 @@ async fn ballot_tree(state: &AppState, poll: &Poll, synced_leaves: u64) -> Resul
         }
         k = if ts.daa_score == k * STEP { k - 1 } else { ts.daa_score / STEP };
     }
-    // No checkpoint since the snapshot that this wallet has passed: vote at the snapshot itself.
-    Ok(At::snapshot(poll))
+    // No checkpoint since the snapshot that this wallet has passed (the first 17-33 minutes of a
+    // new poll): vote at the snapshot itself, naming it as the anchor, as every ballot of such a
+    // poll must. Without the name the builder refused every ballot ("not anchored at the poll's
+    // snapshot") until a checkpoint passed.
+    Ok(At::snapshot_named(poll))
 }
 
 /// Check the poll's snapshot against the node when the node still keeps that block's frontier.
@@ -459,7 +472,7 @@ pub(crate) async fn weight(
     headers: HeaderMap,
     Json(req): Json<VoteReq>,
 ) -> Result<Json<WeightResp>, ApiError> {
-    if req.exclude.len() > MAX_EXCLUDED {
+    if req.exclude.len() > MAX_EXCLUDED || req.keep.len() > MAX_EXCLUDED {
         return Err(err(StatusCode::BAD_REQUEST, "too many excluded positions"));
     }
     let poll = parse_poll(&state, &req.poll_hex)?;
@@ -473,7 +486,7 @@ pub(crate) async fn weight(
         .map(|g| VoteGroup { positions: g.iter().map(|n| n.0).collect(), weight_sompi: g.iter().map(|n| n.1).sum::<u64>().to_string() })
         .collect();
     let carrier_fee = min_relay_fee_for_actions(kaspa_shielded_core::vote::MAX_CHUNKS + 1);
-    let free_coins: Vec<(u64, u64)> = free.iter().map(|n| **n).collect();
+    let free_coins: Vec<(u64, u64)> = free.iter().map(|n| **n).filter(|n| !req.keep.contains(&n.0)).collect();
     let fee_coin = smallest_covering(&free_coins, carrier_fee);
     // What else the wallet holds: coins that can pay a vote transaction's fee without costing a
     // vote, and coins too new to vote yet (with, for a poll that takes later anchors, when).
@@ -935,6 +948,16 @@ pub(crate) async fn roll_finish(Json(req): Json<SubmitReq>) -> Result<Json<serde
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_later_anchor_poll_voted_at_its_snapshot_names_the_snapshot_as_anchor() {
+        // The poll the devnet run made (any anchor, hold unspent), read back from its bytes.
+        let mut poll = Poll::from_bytes(&hex::decode(include_str!("../tests/data/any_anchor.poll").trim()).unwrap()).unwrap();
+        assert!(poll.setup.any_anchor);
+        assert_eq!(At::snapshot_named(&poll).anchor(), Some((poll.snapshot_block, poll.snapshot_root)));
+        poll.setup.any_anchor = false;
+        assert_eq!(At::snapshot_named(&poll).anchor(), None);
+    }
 
     #[test]
     fn a_later_coin_votes_one_interval_after_the_checkpoint_that_takes_it() {
