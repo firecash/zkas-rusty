@@ -21361,13 +21361,22 @@ fn request_flush_due(dirty: bool, since_last_write: std::time::Duration) -> bool
     dirty && since_last_write >= REQUEST_FLUSH_MIN_INTERVAL
 }
 
-/// How long since the previous checkpoint request for `token` (`Duration::MAX` for the first),
-/// recording this one.
-fn since_last_checkpoint_request(token: &str) -> std::time::Duration {
+fn checkpoint_requests() -> &'static std::sync::Mutex<HashMap<String, std::time::Instant>> {
     static LAST: std::sync::OnceLock<std::sync::Mutex<HashMap<String, std::time::Instant>>> = std::sync::OnceLock::new();
-    let mut m = LAST.get_or_init(Default::default).lock().unwrap_or_else(|p| p.into_inner());
+    LAST.get_or_init(Default::default)
+}
+
+/// How long since the previous checkpoint request for `token` that wrote (`Duration::MAX` for the
+/// first), recording this one.
+fn since_last_checkpoint_request(token: &str) -> std::time::Duration {
+    let mut m = checkpoint_requests().lock().unwrap_or_else(|p| p.into_inner());
     let now = std::time::Instant::now();
     m.insert(token.to_string(), now).map_or(std::time::Duration::MAX, |prev| now.duration_since(prev))
+}
+
+/// Whether a checkpoint request for `token` wrote within `d` (not recording anything).
+fn last_checkpoint_request_within(token: &str, d: std::time::Duration) -> bool {
+    checkpoint_requests().lock().unwrap_or_else(|p| p.into_inner()).get(token).is_some_and(|t| t.elapsed() < d)
 }
 
 /// `throttle`: a request is asking (see [`request_flush_due`]); shutdown saves everything.
@@ -21485,6 +21494,11 @@ async fn checkpoint(
     // frozen or killed first. Ask the pass to stop after its page and save; a wallet already
     // saved by it then counts as saved here.
     let asked = std::time::Instant::now();
+    // A repeat within the request interval: the save of the previous request stands. Answered at
+    // once; it used to wait up to 10 s below for a pass that was never asked to save.
+    if last_checkpoint_request_within(&token, REQUEST_FLUSH_MIN_INTERVAL) {
+        return Ok(Json(serde_json::json!({ "saved": 0, "resident": 1, "blocks": 0, "repeat": true })));
+    }
     let resident = state.wallets.lock().await.get(&token).cloned();
     if resident.is_some() {
         state.checkpoint_wanted.lock().unwrap_or_else(|p| p.into_inner()).insert(token.clone());
@@ -26664,6 +26678,8 @@ mod reopen_fast_tests {
         let again = since_last_checkpoint_request(&tok);
         assert!(!request_flush_due(true, again), "an immediate repeat does not write again");
         assert_eq!(since_last_checkpoint_request(&format!("{tok}-other")), Duration::MAX, "per wallet");
+        assert!(last_checkpoint_request_within(&tok, REQUEST_FLUSH_MIN_INTERVAL), "a repeat is answered at once");
+        assert!(!last_checkpoint_request_within(&format!("{tok}-never"), REQUEST_FLUSH_MIN_INTERVAL));
     }
 
     /// E9: a memory warning takes the page cache and leaves every wallet's witness cache, so the
