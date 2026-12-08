@@ -2964,7 +2964,9 @@ fn note_node_page(limit: u64, blocks: usize, rpc: std::time::Duration) {
         // Back to the bigger page: as many round trips, more blocks each.
         let next = cur * 2;
         NODE_PAGE_LIMIT.store(next, Relaxed);
-        NODE_PAGE_COST_MS.store(known(next).max(1), Relaxed);
+        // Flat time: the bigger page is expected to cost what this one did (never less, or the
+        // read-ahead would queue a dozen pages on a link that carries one at a time).
+        NODE_PAGE_COST_MS.store(ewma.max(known(next)).max(1), Relaxed);
         log::info!(
             "node pages: {cur} blocks took ~{:.1} s, about what {next} took (~{:.1} s): the link is bound by round trips, not bytes; asking for {next} at a time",
             ewma as f64 / 1e3,
@@ -7089,7 +7091,10 @@ impl WalletEntry {
         // A single-wallet engine also takes one page per call: `sync_one_wallet` reads each page
         // with the wallet UNLOCKED before calling here, so a payment, a status call or the mempool
         // preview never waits behind a page on a slow link (they did: up to 30 s per page).
-        let pages = if token == CHAIN_TREE_TOKEN || tip_hold_enabled() { 1 } else { PAGES_PER_CHUNK };
+        // Far behind (a long gap), the chunk keeps its pages: measured on a 6 h reopen, one page per
+        // call cost ~15 s of 85 (the first page of each pass is still read unlocked).
+        let near_tip = self.chain_len == 0 || self.chain_len.saturating_sub(self.scanned as u64) <= TIP_HOLD_MAX_BEHIND;
+        let pages = if token == CHAIN_TREE_TOKEN || (tip_hold_enabled() && near_tip) { 1 } else { PAGES_PER_CHUNK };
         let mut pages_left = pages;
         // A tip page that finds the newest held block reorged away re-reads from the cursor at
         // once, in the same call, rather than ending the pass short of the tip (once).
@@ -12746,8 +12751,11 @@ async fn sync_one_wallet(state: Arc<AppState>, token: String, w: Wallet, chain_l
     let pass_started = std::time::Instant::now();
     let mut was_caught_up = was_caught_up;
     let mut chain_tree_pages = 0usize;
+    let mut first_page = true;
     loop {
-        if unlocked_reads {
+        let near_tip = chain_len.saturating_sub(e.scanned as u64) <= TIP_HOLD_MAX_BEHIND;
+        if unlocked_reads && (first_page || near_tip) {
+            first_page = false;
             let (g, ahead) = read_ahead_unlocked(&state, &sync_client, &token, &w, e).await;
             e = g;
             e.chain_len = chain_len;
