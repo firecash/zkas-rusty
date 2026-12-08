@@ -1243,7 +1243,9 @@ pub struct ChainFiles {
     probe_mode: std::sync::atomic::AtomicBool,
     /// The usable tail pieces ([`usable_tail`]), cached like `manifest` for `TAIL_MANIFEST_TTL`.
     tail: tokio::sync::Mutex<Option<(std::time::Instant, Arc<Vec<TailPiece>>)>>,
-    tail_failed: Mutex<Option<std::time::Instant>>,
+    /// When every mirror last failed to serve a usable tail manifest, and how long that holds
+    /// (`tail_retry_after`: longer when every mirror said it has none).
+    tail_failed: Mutex<Option<(std::time::Instant, std::time::Duration)>>,
     /// Decoded tail pieces, held apart from `loaded` so they never evict a segment.
     tail_loaded: Mutex<VecDeque<Arc<Loaded>>>,
     /// Pieces being loaded, by `(segment, piece)`.
@@ -2432,6 +2434,16 @@ pub const TAIL_MANIFEST_FILE: &str = "tail-v1.json";
 const TAIL_MANIFEST_VERSION: u32 = 1;
 /// How long a fetched tail manifest is used before it is fetched again (it changes every 15 min).
 const TAIL_MANIFEST_TTL: std::time::Duration = std::time::Duration::from_secs(120);
+/// How long "no mirror publishes a tail" (every mirror answered 404) is believed before asking
+/// again. A phone asked both mirrors every ~65 s while no tail publisher was deployed: two HTTPS
+/// round trips a minute on a slow link, for nothing. A tail that appears is used at most this late.
+const TAIL_ABSENT_RETRY: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// How long a failed tail-manifest fetch holds: [`TAIL_ABSENT_RETRY`] when every mirror said the
+/// file does not exist (HTTP 404), [`MANIFEST_RETRY`] for anything else (a timeout, a bad file).
+fn tail_retry_after(errors: &[String]) -> std::time::Duration {
+    if !errors.is_empty() && errors.iter().all(|e| e.starts_with("HTTP 404")) { TAIL_ABSENT_RETRY } else { MANIFEST_RETRY }
+}
 const MAX_TAIL_MANIFEST_BYTES: u64 = 2 * 1024 * 1024;
 /// Largest piece file accepted (a 15-minute piece is ~100-300 KB).
 const MAX_TAIL_PIECE_BYTES: u64 = 32 * 1024 * 1024;
@@ -2760,10 +2772,11 @@ impl ChainFiles {
         {
             return Some(c.clone());
         }
-        if self.tail_failed.lock().unwrap().is_some_and(|at| at.elapsed() < MANIFEST_RETRY) {
+        if self.tail_failed.lock().unwrap().is_some_and(|(at, wait)| at.elapsed() < wait) {
             return held.as_ref().map(|(_, c)| c.clone());
         }
         let man = self.manifest().await?;
+        let mut errors = Vec::new();
         for base in &self.bases {
             match self.tail_manifest_from(base).await {
                 Ok(tm) => {
@@ -2782,10 +2795,17 @@ impl ChainFiles {
                     *self.tail_failed.lock().unwrap() = None;
                     return Some(chain);
                 }
-                Err(e) => log::debug!("chain tail: manifest from {base} not used ({e})"),
+                Err(e) => {
+                    log::debug!("chain tail: manifest from {base} not used ({e})");
+                    errors.push(e);
+                }
             }
         }
-        *self.tail_failed.lock().unwrap() = Some(std::time::Instant::now());
+        let wait = tail_retry_after(&errors);
+        if wait > MANIFEST_RETRY && held.is_none() {
+            log::debug!("chain tail: not published on any mirror; asking again in {} min", wait.as_secs() / 60);
+        }
+        *self.tail_failed.lock().unwrap() = Some((std::time::Instant::now(), wait));
         held.as_ref().map(|(_, c)| c.clone())
     }
 
@@ -2973,6 +2993,18 @@ fn insert_bounded(loaded: &mut VecDeque<Arc<Loaded>>, seg: Arc<Loaded>, cap: usi
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// R4: a tail no mirror publishes (every mirror answered 404) is asked for again after ten
+    /// minutes, not every minute; any other failure keeps the one-minute retry.
+    #[test]
+    fn an_unpublished_tail_is_asked_for_every_ten_minutes() {
+        let e = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(tail_retry_after(&e(&["HTTP 404 Not Found", "HTTP 404 Not Found"])), TAIL_ABSENT_RETRY);
+        assert_eq!(TAIL_ABSENT_RETRY, std::time::Duration::from_secs(600));
+        assert_eq!(tail_retry_after(&e(&["HTTP 404 Not Found", "operation timed out"])), MANIFEST_RETRY, "one mirror unreachable: it may have one");
+        assert_eq!(tail_retry_after(&e(&["HTTP 503 Service Unavailable"])), MANIFEST_RETRY);
+        assert_eq!(tail_retry_after(&[]), MANIFEST_RETRY);
+    }
 
     #[tokio::test]
     async fn a_cached_segment_is_served_from_disk_and_a_stale_one_is_dropped() {
