@@ -45,7 +45,7 @@ pub use orchard::keys::FullViewingKey as WalletFvk;
 
 use crate::coinbase::CoinbaseNoteDesc;
 use crate::tree::FrontierState;
-use crate::wallet::scan::{CompactActionRecord, ReceivedNote, decompress_epk, ivk_agreement_scalar, scan_compact_cpu};
+use crate::wallet::scan::{AddressRecogniser, CompactActionRecord, ReceivedNote, decompress_epk, ivk_agreement_scalar, scan_compact_cpu};
 use crate::walletdb::{BlockMeta, Credit, HistoryEntry, HistoryKind, OwnedNote, PendingSpend, WalletDb};
 
 // =====================================================================================
@@ -1018,8 +1018,8 @@ impl WalletLite {
         }
     }
 
-    /// `WalletDb::recover_coinbase_note` minus the address test (the engine's recipient map
-    /// already matched it).
+    /// `WalletDb::recover_coinbase_note` minus the address test (`coinbase_owners_of` already
+    /// matched it).
     fn coinbase_note(desc: &CoinbaseNoteDesc, value: u64) -> Option<Note> {
         let addr = Option::<Address>::from(Address::from_raw_address_bytes(&desc.recipient))?;
         let rho = Option::<Rho>::from(Rho::from_bytes(&desc.rho))?;
@@ -1117,9 +1117,13 @@ pub struct ScanEngine {
     key_index: HashMap<[u8; 64], u32>,
     key_wallets: Vec<Vec<WalletId>>,
     wallet_key: Vec<u32>,
-    /// Recipient → wallets, over each wallet's `COINBASE_DIVERSIFIER_SCAN` addresses (the
-    /// same set `WalletDb::known_addresses` holds, for parity).
-    addr_map: HashMap<[u8; 43], Vec<WalletId>>,
+    /// One per key, in `keys` order: whether a coinbase recipient is an address of that key,
+    /// at any index below 2^64 (`WalletDb::owns_recipient`, for parity).
+    recognisers: Vec<AddressRecogniser>,
+    /// Coinbase recipient → its wallets (empty: nobody's), decided once per recipient over every
+    /// key, since pools pay the same few addresses (700 distinct on mainnet, 9 Dec). A wallet
+    /// registered later is added to the recipients already decided.
+    coinbase_owners: HashMap<[u8; 43], Vec<WalletId>>,
     /// Nullifier of every unspent or pending note of every wallet → its owners.
     owned_nf: HashMap<[u8; 32], Vec<WalletId>>,
     kernel: Box<dyn AgreeKernel>,
@@ -1142,7 +1146,8 @@ impl ScanEngine {
             key_index: HashMap::new(),
             key_wallets: Vec::new(),
             wallet_key: Vec::new(),
-            addr_map: HashMap::new(),
+            recognisers: Vec::new(),
+            coinbase_owners: HashMap::new(),
             owned_nf: HashMap::new(),
             kernel,
             stats: EngineStats::default(),
@@ -1171,30 +1176,56 @@ impl ScanEngine {
         let ivk = wallet.fvk.to_ivk(Scope::External);
         let id = self.wallets.len() as WalletId;
         let kid = match self.key_index.get(&ivk.to_bytes()) {
-            Some(&k) => k,
+            Some(&k) => {
+                // Another wallet of the same key: it owns what that key's wallets own.
+                let peers = self.key_wallets[k as usize].clone();
+                for ws in self.coinbase_owners.values_mut() {
+                    if ws.iter().any(|w| peers.contains(w)) {
+                        ws.push(id);
+                    }
+                }
+                k
+            }
             None => {
                 let key = IvkKey::from_ivk(&ivk)?;
                 let k = self.keys.len() as u32;
                 self.key_index.insert(key.id, k);
                 self.keys.push(key);
                 self.key_wallets.push(Vec::new());
+                let rec = AddressRecogniser::new(&ivk);
+                for (r, ws) in self.coinbase_owners.iter_mut() {
+                    if rec.index_of(r).is_some() {
+                        ws.push(id);
+                    }
+                }
+                self.recognisers.push(rec);
                 k
             }
         };
         self.key_wallets[kid as usize].push(id);
         self.wallet_key.push(kid);
-        let mut addrs: HashSet<[u8; 43]> =
-            (0..crate::walletdb::COINBASE_DIVERSIFIER_SCAN).map(|i| wallet.fvk.address_at(i, Scope::External).to_raw_address_bytes()).collect();
-        addrs.insert(wallet.my_address);
-        for a in addrs {
-            self.addr_map.entry(a).or_default().push(id);
-        }
         let owned: Vec<[u8; 32]> = wallet.notes.iter().map(|n| n.nullifier()).chain(wallet.pending_spends.iter().map(|p| p.note.nullifier())).collect();
         self.wallets.push(wallet);
         for nf in owned {
             self.own(nf, id);
         }
         Some(id)
+    }
+
+    /// The wallets a coinbase to `recipient` pays: every wallet of each key that derives it,
+    /// decided on first sight and remembered.
+    fn coinbase_owners_of(&mut self, recipient: &[u8; 43]) -> Vec<WalletId> {
+        if let Some(ws) = self.coinbase_owners.get(recipient) {
+            return ws.clone();
+        }
+        let mut ws = Vec::new();
+        for (k, rec) in self.recognisers.iter().enumerate() {
+            if rec.index_of(recipient).is_some() {
+                ws.extend_from_slice(&self.key_wallets[k]);
+            }
+        }
+        self.coinbase_owners.insert(*recipient, ws.clone());
+        ws
     }
 
     pub fn chain(&self) -> &SharedChain {
@@ -1247,7 +1278,8 @@ impl ScanEngine {
     /// Heap held by the engine: the shared chain once, plus each wallet's private part.
     pub fn approx_heap_bytes(&self) -> (usize, usize) {
         let per_wallet: usize = self.wallets.iter().map(|w| w.approx_heap_bytes()).sum::<usize>()
-            + self.addr_map.capacity() * (43 + 24 + 8)
+            + self.coinbase_owners.capacity() * (43 + 24 + 8)
+            + self.recognisers.len() * std::mem::size_of::<AddressRecogniser>()
             + self.owned_nf.capacity() * (32 + 24 + 8)
             + self.keys.len() * (std::mem::size_of::<IvkKey>() + 7 * 2 * COMB_MAX_DIGITS * 2);
         (self.chain.approx_heap_bytes(), per_wallet)
@@ -1337,7 +1369,7 @@ impl ScanEngine {
         let mut block_nfs: HashSet<[u8; 32]> = HashSet::new();
         // Coinbase leaves come first, at size0 + k.
         for (k, (desc, value, _cmx)) in b.coinbase.iter().enumerate() {
-            let Some(ws) = self.addr_map.get(&desc.recipient).cloned() else { continue };
+            let ws = self.coinbase_owners_of(&desc.recipient);
             for w in ws {
                 if !live(&self.wallets, w) {
                     continue;
@@ -1676,7 +1708,9 @@ mod tests {
                 let mut coinbase = Vec::new();
                 for c in 0..2 {
                     let to = if r.next() % 5 == 0 {
-                        fvks[(r.next() % n_wallets as u64) as usize].address_at((r.next() % 256) as u32, Scope::External).to_raw_address_bytes()
+                        // The old window (0..256) and random 63-bit indices, as Receive hands out.
+                        let index = if r.next() % 2 == 0 { r.next() % 256 } else { r.next() >> 1 };
+                        fvks[(r.next() % n_wallets as u64) as usize].address_at(index, Scope::External).to_raw_address_bytes()
                     } else {
                         stranger.to_raw_address_bytes()
                     };
@@ -1790,6 +1824,38 @@ mod tests {
                 assert_eq!(format!("{pa:?}"), format!("{pb:?}"), "wallet {w} witness at {p}");
             }
         }
+    }
+
+    /// A coinbase to any address of a key (not only indices 0..256) is credited by the shared
+    /// engine, also to a wallet registered after that recipient was already decided as nobody's,
+    /// and to a second wallet of a key registered after its recipients were decided.
+    #[test]
+    fn the_engine_credits_a_coinbase_to_any_address_also_for_wallets_registered_later() {
+        let mut r = Det(17);
+        let early = fvk(&mut r);
+        let late = fvk(&mut r);
+        let fs0 = FrontierState { size: 0, leaf: None, ommers: Vec::new() };
+        let mut eng = ScanEngine::new(SharedChain::from_frontier(&fs0).unwrap(), Box::new(LadderKernel));
+        let e = eng.register(early.clone()).unwrap();
+        let late_addr = late.address_at(0x7123_4567_89ab_cdefu64, Scope::External).to_raw_address_bytes();
+        let early_addr = early.address_at(0x0bad_cafe_f00du64, Scope::External).to_raw_address_bytes();
+        let block = |to: [u8; 43], r: &mut Det, daa: u64| {
+            let desc = derive_desc(to, &r.b32());
+            let cmx = coinbase_note_commitment(&desc, 1_000).expect("commitment");
+            SharedBlock { hash: r.b32(), blue_score: daa, daa_score: daa, coinbase: vec![(desc, 1_000, cmx)], txs: Vec::new(), meta: None }
+        };
+        let page = |blocks: Vec<SharedBlock>| SharedPage::new(blocks);
+        eng.ingest_page(&page(vec![block(late_addr, &mut r, 1), block(early_addr, &mut r, 2)]));
+        assert_eq!(eng.wallet(e).balance(), 1_000, "the early wallet's address at a random index");
+        let l = eng.register(late.clone()).unwrap();
+        eng.ingest_page(&page(vec![block(late_addr, &mut r, 3), block(early_addr, &mut r, 4)]));
+        assert_eq!(eng.wallet(l).balance(), 1_000, "paid after it registered, though its address was decided as nobody's before");
+        assert_eq!(eng.wallet(e).balance(), 2_000);
+        let twin = eng.register(early.clone()).unwrap();
+        eng.ingest_page(&page(vec![block(early_addr, &mut r, 5)]));
+        assert_eq!(eng.wallet(twin).balance(), 1_000, "a second wallet of the key, registered after its recipient was decided");
+        assert_eq!(eng.wallet(e).balance(), 3_000);
+        assert_eq!(eng.wallet(l).balance(), 1_000, "never credited with another key's coinbase");
     }
 
     /// Two per-wallet databases with identical observable state.

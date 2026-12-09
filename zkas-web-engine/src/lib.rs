@@ -1273,6 +1273,9 @@ impl Engine {
                     "vote": kaspa_shielded_core::vote::chunk_label(&h.memo).map(|(k, p)| serde_json::json!({ "kind": k.name(), "poll": hex::encode(p) })),
                     "credits": h.credits.iter().map(|c| serde_json::json!({
                         "recipient": addr_string(&c.recipient),
+                        // Which of this wallet's addresses was paid (its index, as walletd's
+                        // history says it): null for a sent row's payee.
+                        "index": if h.kind == HistoryKind::Sent { None } else { self.db.address_index_of(&c.recipient) },
                         "amountSompi": c.value,
                         "amountSompiExact": c.value.to_string(),
                         "amountZkas": c.value as f64 / SOMPI_PER_ZKAS,
@@ -2319,7 +2322,11 @@ mod send_tests {
         let sk = [26u8; 32];
         let (mut payer, notes) = funded(sk);
         let payee_seed = [27u8; 32];
-        let payee_addr = address_bytes_from_seed(payee_seed).unwrap();
+        // Paid at one of Receive's addresses, not the main one: every address of the key is found,
+        // and the row names which one was paid.
+        let payee_index = 4_000_000_000_123u64;
+        let payee_addr = WalletDb::from_seed(payee_seed).unwrap().address_bytes_at_index(payee_index);
+        assert_ne!(payee_addr, address_bytes_from_seed(payee_seed).unwrap());
         let receiver = || {
             let mut db = WalletDb::from_seed(payee_seed).unwrap();
             db.ingest_block(&notes, &[]);
@@ -2362,6 +2369,8 @@ mod send_tests {
 
         assert_eq!(row(&live)["memo"], "rent march", "read while pending");
         assert_eq!(row(&live)["credits"][0]["memo"], "rent march");
+        assert_eq!(row(&live)["credits"][0]["recipient"], zkas(&payee_addr));
+        assert_eq!(row(&live)["credits"][0]["index"], payee_index.to_string(), "which of its addresses was paid");
 
         // The receiver that was away: the row waits for the detail chunk of its hour.
         assert!(row(&late)["memo"].is_null());

@@ -524,6 +524,41 @@ pub mod scan {
             .collect()
     }
 
+    /// Recognises a key's addresses from the address alone, at any diversifier index below
+    /// 2^64 (every index this software issues; Receive's random ones are below 2^63).
+    ///
+    /// A coinbase names its recipient in the clear, so it is matched by address, not by trial
+    /// decryption. A list of derived addresses covers only that list (indices 0..256 were) and
+    /// misses a payout to any other address of the wallet. Here the diversifier decrypts to its
+    /// index under the key's `dk` (FF1-AES256, as in [`light_filter`]); an index below 2^64 is
+    /// confirmed by deriving the address again. A stranger's address passes the index test with
+    /// probability 2^-24 and then fails the comparison. Measured on mainnet (9 Dec): ~11 us per
+    /// address checked, ~146 us to confirm one of ours; 10.7 M coinbase outputs over 700
+    /// distinct recipients, so callers decide each recipient once.
+    pub struct AddressRecogniser {
+        ff: fpe::ff1::FF1<aes::Aes256>,
+        ivk: IncomingViewingKey,
+    }
+
+    impl AddressRecogniser {
+        pub fn new(ivk: &IncomingViewingKey) -> Self {
+            let mut dk = [0u8; 32];
+            dk.copy_from_slice(&ivk.to_bytes()[..32]);
+            Self { ff: fpe::ff1::FF1::<aes::Aes256>::new(&dk, 2).expect("radix 2 is valid"), ivk: ivk.clone() }
+        }
+
+        /// The index at which this key derives `address`, or `None`: not this key's, or an index
+        /// of 2^64 or more, which this software never issues.
+        pub fn index_of(&self, address: &[u8; 43]) -> Option<u64> {
+            let j = self.ff.decrypt(&[], &fpe::ff1::BinaryNumeralString::from_bytes_le(&address[..11])).ok()?.to_bytes_le();
+            if j.len() != 11 || j[8..].iter().any(|&b| b != 0) {
+                return None;
+            }
+            let index = u64::from_le_bytes(j[..8].try_into().ok()?);
+            (self.ivk.address_at(index).to_raw_address_bytes() == *address).then_some(index)
+        }
+    }
+
     /// The CPU path: orchard's batch API, unchanged. Also what the GPU filter uses to
     /// confirm its candidates, which is why it is separate — calling the public entry
     /// point there would recurse.

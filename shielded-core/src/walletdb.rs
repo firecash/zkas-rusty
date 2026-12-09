@@ -50,7 +50,8 @@ use crate::bundle::ShieldedBundle;
 use crate::coinbase::{CoinbaseNoteDesc, coinbase_note_commitment};
 use crate::tree::{FrontierState, GlobalTree, TREE_DEPTH};
 use crate::wallet::scan::{
-    CompactActionRecord, ReceivedNote, reconstruct_action, scan_bundle_prepared, scan_compact_auto, scan_compact_auto_cached, scan_compact_prepared, trim_memo,
+    AddressRecogniser, CompactActionRecord, ReceivedNote, reconstruct_action, scan_bundle_prepared, scan_compact_auto, scan_compact_auto_cached,
+    scan_compact_prepared, trim_memo,
 };
 
 /// A note the wallet owns and can spend. The membership witness is **not** held
@@ -938,21 +939,15 @@ pub struct WalletDb {
     fvk: FullViewingKey,
     /// This wallet's raw external address — matches coinbase recipients.
     my_address: [u8; 43],
-    /// Every diversified address this wallet can plausibly have handed out, so a
-    /// coinbase paid to one is recognised. See [`Self::recover_coinbase_note`].
-    ///
-    /// Derived eagerly for indices `0..COINBASE_DIVERSIFIER_SCAN` because the hot path
-    /// must stay a hash lookup: a coinbase note publishes its recipient in the clear,
-    /// so the alternative is FF1-decrypting the diversifier for a candidate index and
-    /// confirming with `address_at(j)` — a scalar multiplication, on roughly half of
-    /// all leaves, for every stranger's coinbase as well as ours.
-    ///
-    /// ⚠️ **This is a bound, not a proof.** An address issued above the bound and not
-    /// requested again in this process's lifetime is still missed. Closing that gap
-    /// properly means persisting the issued-index set in the checkpoint, which is a
-    /// format change; two other changes are already contending for the next
-    /// `CHECKPOINT_VERSION`, so it is deliberately not done here.
-    known_addresses: std::collections::HashSet<[u8; 43]>,
+    /// Recognises a coinbase paid to ANY address of this wallet's key, at any index below 2^64
+    /// ([`AddressRecogniser`]). It replaced a set of the addresses at indices 0..256, which
+    /// missed a payout to every other address (Receive hands out random ones).
+    recogniser: AddressRecogniser,
+    /// What [`Self::recogniser`] said about each address asked about: its index if it is ours.
+    /// Pools pay the same few addresses block after block (700 distinct over 10.7 M coinbase
+    /// outputs on mainnet, 9 Dec), and history names the same addresses on every refresh, so
+    /// each is decided once. Bounded by [`RECIPIENTS_SEEN_CAP`].
+    recipients_seen: std::sync::Mutex<HashMap<[u8; 43], Option<u64>>>,
     /// A running mirror of the global tree, used only to report the current tip
     /// [`anchor`](Self::anchor) cheaply (one append per leaf). Initialised from
     /// [`base_frontier`](Self::base_frontier), so it already reflects everything up
@@ -1517,33 +1512,25 @@ impl SubtreeCache {
 /// checkpoint blob.
 pub(crate) const HISTORY_CAP: usize = 20_000;
 
-/// How many diversified addresses to derive up front for coinbase recognition.
-///
-/// Each costs one scalar multiplication at wallet load (~256 of them is a few ms,
-/// paid once), and buys a coinbase check that is a hash lookup rather than a curve
-/// operation on half of every block's leaves. 256 covers per-customer deposit
-/// addresses at the scale this daemon actually serves; see `known_addresses` for
-/// what it does not cover.
-pub(crate) const COINBASE_DIVERSIFIER_SCAN: u32 = 256;
+/// Most addresses a wallet remembers deciding ([`WalletDb::recipients_seen`]); past it the memory
+/// starts over (mainnet had 700 distinct coinbase recipients in its whole history, 9 Dec).
+pub(crate) const RECIPIENTS_SEEN_CAP: usize = 1 << 16;
 
 impl WalletDb {
     /// Build a wallet view from a 32-byte seed. Returns `None` if the seed is not
     /// a valid Orchard spending key (negligibly rare).
     pub fn from_seed(seed: [u8; 32]) -> Option<Self> {
         let sk = Option::<SpendingKey>::from(SpendingKey::from_bytes(seed))?;
-        Some(Self::with_fvk(FullViewingKey::from(&sk), true))
+        Some(Self::with_fvk(FullViewingKey::from(&sk)))
     }
 
-    /// One constructor for every key source. `scan_addresses = false` leaves the coinbase
-    /// recognition set empty: only for a read-only view that never ingests
-    /// ([`Self::view_from_parts`]); deriving the 256 addresses is most of a construction.
-    fn with_fvk(fvk: FullViewingKey, scan_addresses: bool) -> Self {
+    /// One constructor for every key source.
+    fn with_fvk(fvk: FullViewingKey) -> Self {
         let ivk = fvk.to_ivk(Scope::External);
         let prepared_ivk = ivk.prepare();
         let agree_scalar = crate::wallet::ivk_agreement_scalar(&ivk);
         let my_address = fvk.address_at(0u32, Scope::External).to_raw_address_bytes();
-        let known_addresses =
-            if scan_addresses { (0..COINBASE_DIVERSIFIER_SCAN).map(|i| fvk.address_at(i, Scope::External).to_raw_address_bytes()).collect() } else { HashSet::new() };
+        let recogniser = AddressRecogniser::new(&ivk);
         let ovk = fvk.to_ovk(Scope::External);
         let prepared_ivk_internal = fvk.to_ivk(Scope::Internal).prepare();
         let internal_address = fvk.address_at(0u32, Scope::Internal).to_raw_address_bytes();
@@ -1554,7 +1541,8 @@ impl WalletDb {
             internal_address,
             fvk,
             my_address,
-            known_addresses,
+            recogniser,
+            recipients_seen: std::sync::Mutex::new(HashMap::new()),
             tree: CommitmentTree::empty(),
             mirror_pending: Vec::new(),
             base_frontier: Frontier::empty(),
@@ -1604,7 +1592,7 @@ impl WalletDb {
     /// are not a valid full viewing key.
     pub fn from_fvk(fvk_bytes: &[u8; 96]) -> Option<Self> {
         let fvk = FullViewingKey::from_bytes(fvk_bytes)?;
-        Some(Self::with_fvk(fvk, true))
+        Some(Self::with_fvk(fvk))
     }
 
     /// A read-only VIEW of a wallet for rendering its API answers: its own private state on a
@@ -1621,7 +1609,7 @@ impl WalletDb {
         last_daa: u64,
         tip: &FrontierState,
     ) -> Option<Self> {
-        let mut db = Self::with_fvk(fvk.clone(), false);
+        let mut db = Self::with_fvk(fvk.clone());
         if tip.size > 0 {
             let gt = GlobalTree::from_state(tip).ok()?;
             db.base_frontier = gt.frontier().clone();
@@ -1705,6 +1693,12 @@ impl WalletDb {
     /// address itself (the diversifier decrypts to its index, and the re-derived address must
     /// match), so an exchange needs no address book to attribute a deposit to its customer.
     pub fn address_index_of(&self, address: &[u8; 43]) -> Option<String> {
+        // Below 2^64 (everything this software issues): the cached answer, no curve work after
+        // the first time. History asks about the same addresses on every refresh.
+        if let Some(index) = self.recipient_index(address) {
+            return Some(index.to_string());
+        }
+        // 2^64 and above: not issued by this software, but still this key's address.
         let addr = Option::<Address>::from(Address::from_raw_address_bytes(address))?;
         let j = self.incoming_viewing_key().diversifier_index(&addr)?;
         let b: &[u8; 11] = j.as_bytes();
@@ -3884,7 +3878,30 @@ impl WalletDb {
     /// Whether a coinbase output to `recipient` would be this wallet's (the address test of
     /// [`Self::recover_coinbase_note`]): a light page holding one is read whole from the node.
     pub fn is_coinbase_recipient(&self, recipient: &[u8; 43]) -> bool {
-        !self.leaves_only && (recipient == &self.my_address || self.known_addresses.contains(recipient))
+        !self.leaves_only && self.owns_recipient(recipient)
+    }
+
+    /// Whether `recipient` is an address of this wallet's key: the default address, or any other
+    /// at an index below 2^64 ([`AddressRecogniser`]).
+    fn owns_recipient(&self, recipient: &[u8; 43]) -> bool {
+        self.recipient_index(recipient).is_some()
+    }
+
+    /// The index of `address` if it is this wallet's (below 2^64), decided once per address.
+    fn recipient_index(&self, address: &[u8; 43]) -> Option<u64> {
+        if address == &self.my_address {
+            return Some(0);
+        }
+        let mut seen = self.recipients_seen.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(&index) = seen.get(address) {
+            return index;
+        }
+        let index = self.recogniser.index_of(address);
+        if seen.len() >= RECIPIENTS_SEEN_CAP {
+            seen.clear();
+        }
+        seen.insert(*address, index);
+        index
     }
 
     /// A detached copy of what trial-decrypting a page for this wallet needs, so pages can be
@@ -4743,12 +4760,9 @@ impl WalletDb {
     /// silently never recognised. The funds are on chain and this wallet holds the
     /// key; the balance simply never showed them.
     ///
-    /// The check is a set membership against addresses derived once at load
-    /// ([`Self::known_addresses`]), so it stays as cheap as the byte compare it
-    /// replaces. That matters: coinbase is roughly half of all leaves, and the old
-    /// comparison returning before any curve work is why coinbase scanning costs
-    /// nothing today. Deriving per candidate instead would have put a scalar
-    /// multiplication on that path.
+    /// The check reads the address's index back with the key ([`Self::owns_recipient`]), once
+    /// per distinct recipient, so it stays as cheap as a byte compare on this path: coinbase is
+    /// roughly half of all leaves. A scalar multiplication runs only for an address of ours.
     /// A coinbase output of OURS, with its caller-supplied commitment checked against the
     /// one derived here — the one place a coinbase note becomes income.
     ///
@@ -4772,7 +4786,7 @@ impl WalletDb {
     }
 
     fn recover_coinbase_note(&self, desc: &CoinbaseNoteDesc, value: u64) -> Option<Note> {
-        if desc.recipient != self.my_address && !self.known_addresses.contains(&desc.recipient) {
+        if !self.owns_recipient(&desc.recipient) {
             return None;
         }
         let addr = Option::<Address>::from(Address::from_raw_address_bytes(&desc.recipient))?;
@@ -6875,8 +6889,10 @@ mod tests {
     /// A coinbase publishes its recipient in the clear and was compared for raw
     /// equality against `address_at(0)` alone — so a coinbase paid to an issued
     /// per-customer deposit address was silently invisible, with the funds on chain
-    /// and the key in hand. This asserts the diversified case and pins the bound:
-    /// an address beyond `COINBASE_DIVERSIFIER_SCAN` is still missed, by design.
+    /// and the key in hand. This asserts the diversified case. Indices 0..256 were a derived
+    /// list, so a payout to index 257 was missed; any index below 2^64 is ours now (Receive
+    /// hands out random ones below 2^63), and 2^64 and above, which no software of ours issues,
+    /// is the documented limit (the light filter has the same one).
     #[test]
     fn a_coinbase_paid_to_a_diversified_address_is_recognised() {
         let mine = [7u8; 32];
@@ -6899,12 +6915,47 @@ mod tests {
         assert_eq!(db.notes().len(), 3, "index 0, 1 and 37 are all ours; the stranger is not");
         assert_eq!(db.balance(), 7_000, "1000 + 2000 + 4000, and none of the stranger's 8000");
 
-        // The bound is a bound. An index past the pre-derived window is still missed,
-        // which is why `known_addresses` says so out loud rather than implying coverage.
-        let beyond = at(COINBASE_DIVERSIFIER_SCAN + 1);
+        // Past the old window of 0..256, and a random index of the kind Receive issues: ours.
+        let wide = |i: u64| fvk.address_at(i, Scope::External).to_raw_address_bytes();
         let mut far = WalletDb::from_seed(mine).unwrap();
-        far.ingest_block(&[coinbase_for(beyond, b"d||far", 5_000)], &[]);
-        assert_eq!(far.balance(), 0, "beyond the derived window — documented limitation, not a silent one");
+        far.ingest_block(
+            &[
+                coinbase_for(wide(257), b"d||257", 5_000),
+                coinbase_for(wide(0x5a3c_91d7_0e42_b6f1), b"d||rnd", 6_000),
+                coinbase_for(wide(u64::MAX), b"d||max", 7_000),
+                coinbase_for(wide(257), b"d||257b", 1),
+            ],
+            &[],
+        );
+        assert_eq!(far.balance(), 18_001, "index 257, a random 63-bit index and 2^64 - 1 are all ours; 257 paid twice");
+
+        // 2^64 and above: no software of ours issues such an index, and it is not recognised.
+        let mut j = [0u8; 11];
+        j[8] = 1;
+        let huge = fvk.address_at(orchard::keys::DiversifierIndex::from(j), Scope::External).to_raw_address_bytes();
+        let mut over = WalletDb::from_seed(mine).unwrap();
+        over.ingest_block(&[coinbase_for(huge, b"d||huge", 9_000)], &[]);
+        assert_eq!(over.balance(), 0, "an index of 2^64 is outside what is recognised — the documented limit");
+    }
+
+    /// A stranger's coinbase is never claimed, however many of them pass by, and a recipient is
+    /// decided once: the same answer for the same address on every later block.
+    #[test]
+    fn coinbase_recipients_of_other_keys_are_never_claimed() {
+        let mine = [7u8; 32];
+        let mut db = WalletDb::from_seed(mine).unwrap();
+        let blocks: Vec<_> = (0u8..64)
+            .map(|k| {
+                let mut s = [11u8; 32];
+                s[0] = k;
+                let other = FullViewingKey::from(&SpendingKey::from_bytes(s).unwrap());
+                coinbase_for(other.address_at(k as u64 * 1_000_003, Scope::External).to_raw_address_bytes(), &[b'x', k], 1_000)
+            })
+            .collect();
+        db.ingest_block(&blocks, &[]);
+        db.ingest_block(&blocks[..8].iter().map(|c| coinbase_for(c.0.recipient, b"again", 1)).collect::<Vec<_>>(), &[]);
+        assert_eq!(db.balance(), 0);
+        assert!(db.notes().is_empty());
     }
 
     /// The wallet recognises a coinbase note paid to it, ignores one paid to a
