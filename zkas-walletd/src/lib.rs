@@ -13882,22 +13882,42 @@ async fn sync_loop(state: Arc<AppState>) {
                 let (tip, at) = *state.node_tip.lock().await;
                 (tip_hold_enabled() && tip > 0 && at.elapsed() < std::time::Duration::from_secs(5)).then_some(tip)
             };
+            // Asked again on the new channel if the channels are replaced meanwhile: right after a
+            // thaw the held tip is minutes old, so this question went out on the connection that had
+            // died during the freeze and waited its whole 30 s (measured on the shaped phone link:
+            // every reopen of a frozen app sat ~30 s without reading a page).
             let chain_len = match fresh_tip {
                 Some(tip) => tip,
-                None => match tokio::time::timeout(SYNC_RPC_TIMEOUT, async {
-                    match state.sync_client().await {
-                        Some(c) => {
-                            rpc_count(&NODE_RPC.dag_info);
-                            c.get_block_dag_info().await
+                None => {
+                    let mut asked = None;
+                    for _ in 0..2 {
+                        let epoch0 = channel_epoch();
+                        let ask = tokio::time::timeout(SYNC_RPC_TIMEOUT, async {
+                            match state.sync_client().await {
+                                Some(c) => {
+                                    rpc_count(&NODE_RPC.dag_info);
+                                    c.get_block_dag_info().await
+                                }
+                                None => Err(kaspa_rpc_core::RpcError::General("node unavailable".into())),
+                            }
+                        });
+                        match tokio::select! {
+                            r = ask => Some(r),
+                            _ = channel_replaced(epoch0) => None,
+                        } {
+                            Some(Ok(Ok(d))) => {
+                                asked = Some(d.virtual_daa_score);
+                                break;
+                            }
+                            Some(_) => break,
+                            None => log::debug!("node connection replaced while the tip was asked; asking the new one"),
                         }
-                        None => Err(kaspa_rpc_core::RpcError::General("node unavailable".into())),
                     }
-                })
-                .await
-                {
-                    Ok(Ok(d)) => d.virtual_daa_score,
-                    _ => state.node_tip.lock().await.0,
-                },
+                    match asked {
+                        Some(tip) => tip,
+                        None => state.node_tip.lock().await.0,
+                    }
+                }
             };
             if chain_len > 0 {
                 *state.node_tip.lock().await = (chain_len, std::time::Instant::now());
