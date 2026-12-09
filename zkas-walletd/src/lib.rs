@@ -551,6 +551,10 @@ pub struct Config {
 
 #[derive(Clone, Debug)]
 pub struct ResourceLimits {
+    /// An engine on the user's own device ([`ResourceLimits::device_engine`]): its app going to the
+    /// background and coming back is noticed from its status polls (a first poll after a silence is
+    /// a resume). A hosted daemon's polls come from many users and say nothing of the kind.
+    pub device: bool,
     /// Serve the loopback operator routes (`/api/admin/*`). Off by default, so an engine embedded
     /// in an app (whose loopback port any other app on the device can reach) has none; the
     /// `zkas-walletd` daemon turns them on (`--no-operator-routes` turns them off there).
@@ -671,6 +675,7 @@ impl Default for ResourceLimits {
         // than baking a hosted-machine size into the binary.
         let max_resident_wallets = mem_available_mb().map(|mb| (mb / 192).clamp(4, 256) as usize).unwrap_or(32);
         Self {
+            device: false,
             operator_routes: false,
             max_full_scan_blocks: None,
             sync_wallets: cores.saturating_sub(1).clamp(1, 8),
@@ -726,6 +731,7 @@ impl ResourceLimits {
         r.page_cache_entries = r.prefetch_depth + 2;
         r.max_full_scan_blocks = Some(1_500_000);
         r.idle_evict_secs = DEVICE_IDLE_EVICT_SECS;
+        r.device = true;
         r
     }
 }
@@ -14418,8 +14424,9 @@ async fn status(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Json<
         // read "node disconnected" through a catch-up that was flowing (rc34 audit P2-7).
         (tip > 0 && (at.elapsed() < std::time::Duration::from_secs(30) || node_pages_flowing(std::time::Duration::from_secs(30))), tip)
     };
-    // The first poll after a long silence is the app coming back: check the node now (see `resumed`).
-    {
+    // On a device, the first poll after a long silence is the app coming back: check the node now
+    // (see `resumed`). Not on a hosted daemon, whose polls come from many users.
+    if state.resources.device {
         let now_ms = now_unix_ms();
         let prev = LAST_STATUS_MS.swap(now_ms, std::sync::atomic::Ordering::Relaxed);
         if prev > 0 && now_ms.saturating_sub(prev) >= STATUS_SILENCE_RESUME.as_millis() as u64 {
@@ -26659,6 +26666,7 @@ mod reopen_fast_tests {
         assert_eq!((phone.prefetch_depth, phone.page_cache_entries, phone.page_cache_ttl_secs), (8, 10, 60));
         assert_eq!(phone.page_decode_threads, 8);
         assert_eq!(phone.max_full_scan_blocks, Some(1_500_000));
+        assert!(phone.device && !hosted.device, "a resume is read from status polls on a device only");
         assert!(phone.chain_files.is_none(), "the caller's choice");
     }
 
