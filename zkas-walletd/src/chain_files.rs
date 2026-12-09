@@ -3977,6 +3977,51 @@ mod tests {
         }
     }
 
+    /// The hourly export does not rewrite a manifest that has nothing new: the light manifest (and,
+    /// by the same rule, the segment list and the slice roots) keeps its bytes, signature and mtime,
+    /// so a mirror's validators stay put and an engine revalidating it gets "not modified". (A fresh
+    /// Schnorr signature differs every time it is made, so a rewrite would change the bytes even
+    /// with nothing new.)
+    #[test]
+    fn an_export_with_nothing_new_leaves_the_light_manifest_untouched() {
+        let kp = secp256k1::Keypair::from_seckey_slice(secp256k1::SECP256K1, &[0x3c; 32]).unwrap();
+        let m = manifest_for_test();
+        let g: RpcHash = m.genesis.parse().unwrap();
+        let s = &m.segments[0];
+        let mut lm = light::LightManifest {
+            zkas_light_files: light::LIGHT_MANIFEST_VERSION,
+            genesis: g.to_string(),
+            segments: vec![light::LightEntry {
+                index: s.index,
+                file: "lgt-7.zkl".into(),
+                sha256: "cd".repeat(32),
+                bytes: 1,
+                blocks: s.blocks,
+                keep_every: light::KEEP_EVERY,
+                segment_sha256: s.sha256.clone(),
+                from_block: s.from.block.clone(),
+                to_block: s.to.block.clone(),
+                probe_file: Some("prb-7.zkp".into()),
+                probe_sha256: Some("ef".repeat(32)),
+                probe_bytes: Some(1),
+            }],
+            signature: None,
+        };
+        lm.signature = Some(hex::encode(secp256k1::SECP256K1.sign_schnorr(&schnorr_digest(&lm.signing_payload()), &kp).as_ref()));
+        let dir = std::env::temp_dir().join(format!("cf-norewrite-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(light::LIGHT_MANIFEST_FILE);
+        let bytes = serde_json::to_vec_pretty(&lm).unwrap();
+        std::fs::write(&path, &bytes).unwrap();
+        let mtime = std::fs::metadata(&path).unwrap().modified().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        assert_eq!(export_light(&dir, &m, &g, Some(&kp)), Ok(0));
+        assert_eq!(std::fs::read(&path).unwrap(), bytes, "same bytes, same signature");
+        assert_eq!(std::fs::metadata(&path).unwrap().modified().unwrap(), mtime, "not rewritten");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// The signature covers every field a client acts on, survives the JSON round trip the
     /// file goes through, and only the publisher's key verifies it.
     #[test]
