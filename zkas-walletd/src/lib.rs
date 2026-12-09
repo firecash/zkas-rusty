@@ -5734,6 +5734,10 @@ struct WalletEntry {
     /// Bumped whenever `files_unverified` is set: a tree check asked at an earlier cursor (off the
     /// critical path, see `read_ahead_unlocked`) clears the flag only if no file page came since.
     files_gen: u64,
+    /// The next tree check runs in the pass itself (`files_tree_check` at the page), not asked
+    /// ahead: set when an answer for an earlier cursor differed, so the full handling runs at the
+    /// cursor even while the scan keeps moving.
+    files_check_inline: bool,
     /// Balance effect of the blocks between the settled cutoff and the tip — value
     /// arriving and owned value being spent, seen by trial-decryption without touching
     /// the append-only tree. This is what makes a payment visible ~1 second after it is
@@ -6458,6 +6462,7 @@ impl WalletEntry {
             files_check_at: None,
             files_check_logged: false,
             files_gen: 0,
+            files_check_inline: false,
             preview: Preview::default(),
             mempool: Preview::default(),
             unsettled_nulls: HashSet::new(),
@@ -6740,6 +6745,7 @@ impl WalletEntry {
             return Ok(());
         }
         self.files_check_at = Some(std::time::Instant::now());
+        self.files_check_inline = false;
         let not_yet = |why: String, logged: &mut bool| {
             if !*logged {
                 *logged = true;
@@ -12979,6 +12985,7 @@ async fn read_ahead_unlocked<'a>(
     // tree-state answer queued behind the page download on the same 60 KB/s: a 60-minute reopen sat
     // ~20 s without moving until "tree verified", then took the page that had long arrived.
     if e.files_unverified
+        && !e.files_check_inline
         && e.files_check_at.is_none_or(|t| t.elapsed() >= FILES_CHECK_EVERY)
         && let Some(mine) = e.db.tip_frontier_state()
         && let Some(rc) = state.request_client().await
@@ -13123,6 +13130,7 @@ fn spawn_tree_check(state: &Arc<AppState>, client: &GrpcClient, w: &Wallet, toke
                             token_p = log_pseudonym(&token)
                         );
                         g.files_check_at = None;
+                        g.files_check_inline = true;
                     }
                 }
             }
