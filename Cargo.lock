@@ -10271,6 +10271,7 @@ dependencies = [
  "kaspa-consensus-core",
  "kaspa-core",
  "kaspa-grpc-client",
+ "kaspa-notify",
  "kaspa-rpc-core",
  "kaspa-shielded-core",
  "kaspa-shielded-wallet",

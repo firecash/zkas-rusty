@@ -872,6 +872,10 @@ async fn submit_guarded(state: &AppState, client: &GrpcClient, tx: &Transaction)
     // payment in flight had failed, and its retry paid again from other coins.
     let txid = tx.id();
     let txid_text = txid.to_string();
+    // Watched from before the node has it: the chain notifications are subscribed to while the
+    // node verifies the proofs, so the block that accepts it is not missed (see
+    // `acceptance_notify_loop`). A refused payment is taken off again below.
+    watch_acceptance(state, txid.as_bytes(), None);
     let mut unknown: Option<String> = None;
     for attempt in 0..=SUBMIT_REBROADCASTS {
         // A resend takes the CURRENT channel: the one that failed may be the dead one the health
@@ -910,7 +914,10 @@ async fn submit_guarded(state: &AppState, client: &GrpcClient, tx: &Transaction)
             // proves nothing about that attempt (a node that took it may refuse the copy by its
             // nullifiers), so it stays unknown.
             Err(e) => match unknown {
-                None => return Err(e),
+                None => {
+                    lock_ok(&state.acceptance_watch).remove(&txid.as_bytes());
+                    return Err(e);
+                }
                 Some(first) => {
                     log::error!("submit: OUTCOME UNKNOWN — first attempt failed in transport ({first}), a resend was refused");
                     return Ok(Submitted { id: txid, presumed: true });
@@ -9086,6 +9093,13 @@ struct AppState {
     /// For pending payments not yet seen accepted: the chain DAA score up to which the virtual
     /// chain was inspected without finding them.
     unseen_upto: std::sync::Mutex<HashMap<[u8; 32], u64>>,
+    /// This daemon's own payments the chain has not accepted yet, as the node's chain
+    /// notifications are matched against them (see `acceptance_notify_loop`): txid -> its wallet
+    /// (when known: a submit registers the txid before its wallet records the spend) and when it
+    /// was registered.
+    acceptance_watch: std::sync::Mutex<HashMap<[u8; 32], WatchedTx>>,
+    /// Woken when a payment is registered in `acceptance_watch`.
+    acceptance_kick: tokio::sync::Notify,
     /// The shared tree's BASE — the oldest position it can witness. Published alongside
     /// `chain_tree_size` for the same lock-free reason.
     ///
@@ -11902,6 +11916,7 @@ async fn chain_block_at_or_below_daa(client: &GrpcClient, daa: u64) -> Option<Rp
 /// after an hour. Also what `GET /api/wallet/requests/{id}` answers "landed" from.
 async fn acceptance_loop(state: Arc<AppState>) {
     let single = state.resources.sync_wallets <= 1;
+    let mut last_look = std::time::Instant::now();
     loop {
         // A single-wallet engine looks every few seconds (no node call while nothing is out): the app shows
         // "confirming" until this answers (a phone: 161 s after submit, its scan 7,306 blocks
@@ -11911,8 +11926,9 @@ async fn acceptance_loop(state: Arc<AppState>) {
         // Pending payments across the resident wallets (busy ones are read next time; a
         // single-wallet engine waits a moment for its wallet, whose pass locks it only to ingest).
         let mut pending: HashMap<[u8; 32], u64> = HashMap::new();
-        let wallets: Vec<Wallet> = state.wallets.lock().await.values().cloned().collect();
-        for w in wallets {
+        let mut owners: HashMap<[u8; 32], String> = HashMap::new();
+        let wallets: Vec<(String, Wallet)> = state.wallets.lock().await.iter().map(|(t, w)| (t.clone(), w.clone())).collect();
+        for (token, w) in wallets {
             let e = match w.try_lock() {
                 Ok(e) => Some(e),
                 Err(_) if single => tokio::time::timeout(std::time::Duration::from_secs(2), w.lock()).await.ok(),
@@ -11923,6 +11939,7 @@ async fn acceptance_loop(state: Arc<AppState>) {
                     if p.txid != [0u8; 32] && p.submitted_daa != 0 {
                         let at = pending.entry(p.txid).or_insert(p.submitted_daa);
                         *at = (*at).min(p.submitted_daa);
+                        owners.insert(p.txid, token.clone());
                     }
                 }
             }
@@ -11932,9 +11949,19 @@ async fn acceptance_loop(state: Arc<AppState>) {
             acc.retain(|_, (_, _, at)| at.elapsed() < std::time::Duration::from_secs(24 * 3600));
             pending.retain(|t, _| !acc.contains_key(t));
         }
+        // What the chain notifications are matched against: the payments still out, with their
+        // wallets (see `acceptance_notify_loop`).
+        sync_acceptance_watch(&mut lock_ok(&state.acceptance_watch), &pending, &owners);
         if pending.is_empty() {
             continue;
         }
+        // While the node's chain notifications arrive (they record an acceptance within a block),
+        // this poll is only the fallback: at the multi-wallet cadence, not every 3 s (each look
+        // reads the virtual chain since the oldest payment, the most a phone link carries then).
+        if chain_notifications_flowing() && last_look.elapsed() < ACCEPTANCE_POLL {
+            continue;
+        }
+        last_look = std::time::Instant::now();
         let Some(client) = state.request_client().await else { continue };
         let tip = state.node_tip.lock().await.0;
         if tip == 0 {
@@ -11966,6 +11993,11 @@ async fn acceptance_loop(state: Arc<AppState>) {
             }
         }
         for (txid, h) in &found {
+            // Already recorded from the node's notification while this look was out.
+            if lock_ok(&state.accepted_txs).contains_key(txid) {
+                lock_ok(&state.unseen_upto).remove(txid);
+                continue;
+            }
             let daa = match tokio::time::timeout(SYNC_RPC_TIMEOUT, client.get_block(*h, false)).await {
                 Ok(Ok(b)) => b.header.daa_score,
                 _ => upto,
@@ -11986,6 +12018,262 @@ async fn acceptance_loop(state: Arc<AppState>) {
             }
         }
         unseen.retain(|t, _| pending.contains_key(t));
+    }
+}
+
+/// A payment watched for acceptance (see `AppState::acceptance_watch`).
+#[derive(Clone, Debug)]
+struct WatchedTx {
+    /// The wallet that sent it, once known (the acceptance loop learns it from the wallet's pending
+    /// spends; a submit registers the txid before the wallet records it).
+    token: Option<String>,
+    /// When it was registered.
+    since: std::time::Instant,
+}
+
+/// How long a txid registered by a submit stays watched without its wallet listing it as pending
+/// (the wallet records the spend just after the node takes it).
+const WATCH_UNLISTED_FOR: std::time::Duration = std::time::Duration::from_secs(120);
+/// How long the chain notifications stay subscribed after the last watched payment: a payment
+/// usually follows another, and a subscription costs a round trip before it delivers.
+const WATCH_LINGER: std::time::Duration = std::time::Duration::from_secs(60);
+/// With payments out, no chain notification for this long means the stream stopped (a dropped
+/// subscription, a channel that died quietly): subscribed again, and the poll takes over meanwhile.
+const CHAIN_NOTIFY_STALE: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// Unix ms of the last virtual-chain notification (0 = none).
+static LAST_CHAIN_NOTIFY_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Whether the node's chain notifications are arriving (one within the last 10 s).
+fn chain_notifications_flowing() -> bool {
+    let last = LAST_CHAIN_NOTIFY_MS.load(std::sync::atomic::Ordering::Relaxed);
+    last > 0 && now_unix_ms().saturating_sub(last) < 10_000
+}
+
+/// Register `txid` as one of this daemon's payments waiting for the chain (`token` when known).
+fn watch_acceptance(state: &AppState, txid: [u8; 32], token: Option<String>) {
+    if txid == [0u8; 32] {
+        return;
+    }
+    {
+        let mut w = lock_ok(&state.acceptance_watch);
+        let e = w.entry(txid).or_insert_with(|| WatchedTx { token: None, since: std::time::Instant::now() });
+        if token.is_some() {
+            e.token = token;
+        }
+    }
+    state.acceptance_kick.notify_one();
+}
+
+/// The watch after one acceptance-loop look: every payment still out (`pending`, not yet accepted)
+/// with its wallet, plus what a submit registered moments ago that its wallet does not list yet.
+fn sync_acceptance_watch(watch: &mut HashMap<[u8; 32], WatchedTx>, pending: &HashMap<[u8; 32], u64>, owners: &HashMap<[u8; 32], String>) {
+    watch.retain(|t, w| pending.contains_key(t) || (w.token.is_none() && w.since.elapsed() < WATCH_UNLISTED_FOR));
+    for t in pending.keys() {
+        let e = watch.entry(*t).or_insert_with(|| WatchedTx { token: None, since: std::time::Instant::now() });
+        if let Some(o) = owners.get(t) {
+            e.token = Some(o.clone());
+        }
+    }
+}
+
+/// The watched payments a virtual-chain notification reports accepted: (txid, accepting chain block).
+fn accepted_in_notification(
+    watch: &HashMap<[u8; 32], WatchedTx>,
+    accepted: &[kaspa_rpc_core::RpcAcceptedTransactionIds],
+) -> Vec<([u8; 32], RpcHash)> {
+    let mut out = Vec::new();
+    for a in accepted {
+        for id in &a.accepted_transaction_ids {
+            let b = id.as_bytes();
+            if watch.contains_key(&b) && !out.iter().any(|(t, _)| *t == b) {
+                out.push((b, a.accepting_block_hash));
+            }
+        }
+    }
+    out
+}
+
+/// Fold one virtual-chain notification into what `GET /api/wallet/requests/{id}` answers from:
+/// each watched payment it reports accepted is `landed` at once (`accepted_txs`, and durably in the
+/// wallet's `.txout` when the wallet is known), and an acceptance whose chain block the notification
+/// takes off the selected chain is forgotten (the poll or a later notification finds the block that
+/// accepts it instead). Returns the payments recorded and the wallets still to be found for some.
+fn apply_chain_notification(
+    state: &AppState,
+    removed: &[RpcHash],
+    accepted: &[kaspa_rpc_core::RpcAcceptedTransactionIds],
+    tip_daa: u64,
+) -> Vec<([u8; 32], RpcHash, Option<String>)> {
+    if !removed.is_empty() {
+        let gone: HashSet<RpcHash> = removed.iter().copied().collect();
+        let mut acc = lock_ok(&state.accepted_txs);
+        let before = acc.len();
+        acc.retain(|_, (h, _, _)| !gone.contains(h));
+        if acc.len() != before {
+            log::info!("acceptance: {} accepted payment(s) left the selected chain with their block; watched again", before - acc.len());
+        }
+    }
+    let found: Vec<([u8; 32], RpcHash, Option<String>)> = {
+        let watch = lock_ok(&state.acceptance_watch);
+        let acc = lock_ok(&state.accepted_txs);
+        accepted_in_notification(&watch, accepted)
+            .into_iter()
+            .filter(|(t, _)| !acc.contains_key(t))
+            .map(|(t, h)| (t, h, watch.get(&t).and_then(|w| w.token.clone())))
+            .collect()
+    };
+    for (txid, block, token) in &found {
+        lock_ok(&state.accepted_txs).insert(*txid, (*block, tip_daa, std::time::Instant::now()));
+        lock_ok(&state.unseen_upto).remove(txid);
+        if let Some(t) = token {
+            record_tx_outcomes(&state.wallet_dir, t, "landed", &[*txid]);
+        }
+        let waited = lock_ok(&state.acceptance_watch).get(txid).map(|w| w.since.elapsed().as_millis());
+        log::info!(
+            "acceptance: a payment was accepted by the chain (node notification, {} ms after it was submitted)",
+            waited.map_or_else(|| "?".to_string(), |ms| ms.to_string())
+        );
+    }
+    found
+}
+
+/// The wallet whose pending spends include `txid`, looked for among the resident wallets for up to
+/// `within` (the wallet that just sent it may still hold its lock).
+async fn owner_of_pending(state: &AppState, txid: [u8; 32], within: std::time::Duration) -> Option<String> {
+    let t0 = std::time::Instant::now();
+    loop {
+        if let Some(t) = lock_ok(&state.acceptance_watch).get(&txid).and_then(|w| w.token.clone()) {
+            return Some(t);
+        }
+        let wallets: Vec<(String, Wallet)> = state.wallets.lock().await.iter().map(|(t, w)| (t.clone(), w.clone())).collect();
+        for (token, w) in wallets {
+            if let Ok(e) = w.try_lock()
+                && e.db.pending_spends().iter().any(|p| p.txid == txid)
+            {
+                return Some(token);
+            }
+        }
+        if t0.elapsed() >= within {
+            return None;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    }
+}
+
+/// The node tells this daemon when its payments are accepted, instead of the daemon asking.
+///
+/// A sent payment read "landed" when the acceptance poll (every 3 s on a phone, 15 s hosted) next
+/// read the virtual chain, ~2-5 s after the block, and the app showed "Confirmed" when that or the
+/// explorer index (~2 s behind) said so. Here, while a payment is out, the request connection is
+/// subscribed to the node's virtual-chain notifications with accepted transaction ids; the one
+/// that lists the payment records it `landed` at once, the same records the request route reads
+/// (`accepted_txs`, and the wallet's `.txout`). Subscribed only while something is out (plus
+/// `WATCH_LINGER`): a phone at rest receives nothing. Subscribed again on a new channel (a
+/// reconnect, a resume) and when the stream goes quiet; the poll stays as the fallback.
+async fn acceptance_notify_loop(state: Arc<AppState>) {
+    use kaspa_notify::{listener::ListenerId, scope::VirtualChainChangedScope};
+    let scope = || kaspa_notify::scope::Scope::VirtualChainChanged(VirtualChainChangedScope { include_accepted_transaction_ids: true });
+    // The subscribed client, the channel epoch it belongs to, its notification stream, and when the
+    // last notification (or the subscription) came.
+    let mut sub: Option<(GrpcClient, u64, _, std::time::Instant)> = None;
+    let mut idle_since: Option<std::time::Instant> = None;
+    loop {
+        let watched = !lock_ok(&state.acceptance_watch).is_empty();
+        if watched {
+            idle_since = None;
+        } else {
+            let idle = *idle_since.get_or_insert_with(std::time::Instant::now);
+            if idle.elapsed() >= WATCH_LINGER {
+                if let Some((c, _, _, _)) = sub.take() {
+                    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), c.stop_notify(ListenerId::default(), scope())).await;
+                    LAST_CHAIN_NOTIFY_MS.store(0, std::sync::atomic::Ordering::Relaxed);
+                    log::debug!("acceptance: no payment out; chain notifications unsubscribed");
+                }
+                let _ = tokio::time::timeout(std::time::Duration::from_secs(5), state.acceptance_kick.notified()).await;
+                continue;
+            }
+        }
+        // A replaced channel (reconnect, resume) or a stream gone quiet: subscribe again.
+        let stale = sub.as_ref().is_some_and(|(_, epoch, _, last)| *epoch != channel_epoch() || (watched && last.elapsed() >= CHAIN_NOTIFY_STALE));
+        if stale && let Some((c, epoch, _, _)) = sub.take() {
+            if epoch == channel_epoch() {
+                log::info!("acceptance: no chain notification for {} s; subscribing again (the poll covers meanwhile)", CHAIN_NOTIFY_STALE.as_secs());
+                let _ = tokio::time::timeout(std::time::Duration::from_secs(5), c.stop_notify(ListenerId::default(), scope())).await;
+            }
+            LAST_CHAIN_NOTIFY_MS.store(0, std::sync::atomic::Ordering::Relaxed);
+        }
+        if sub.is_none() {
+            if !watched {
+                let _ = tokio::time::timeout(std::time::Duration::from_secs(5), state.acceptance_kick.notified()).await;
+                continue;
+            }
+            let epoch = channel_epoch();
+            let Some(c) = state.request_client().await else {
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                continue;
+            };
+            let rx = c.notification_channel_receiver();
+            while rx.try_recv().is_ok() {}
+            match tokio::time::timeout(std::time::Duration::from_secs(10), c.start_notify(ListenerId::default(), scope())).await {
+                Ok(Ok(())) => {
+                    log::info!("acceptance: subscribed to the node's chain notifications while a payment is out");
+                    sub = Some((c, epoch, rx, std::time::Instant::now()));
+                }
+                Ok(Err(e)) => {
+                    log::warn!("acceptance: the node refused the chain notification subscription ({e}); polling only, trying again in 10 s");
+                    tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+                    continue;
+                }
+                Err(_) => {
+                    log::debug!("acceptance: the chain notification subscription got no answer in 10 s; trying again");
+                    continue;
+                }
+            }
+        }
+        let Some((_, _, rx, last)) = sub.as_mut() else { continue };
+        tokio::select! {
+            n = rx.recv() => match n {
+                Ok(kaspa_rpc_core::Notification::VirtualChainChanged(v)) => {
+                    *last = std::time::Instant::now();
+                    LAST_CHAIN_NOTIFY_MS.store(now_unix_ms(), std::sync::atomic::Ordering::Relaxed);
+                    let tip = NODE_TIP_DAA.load(std::sync::atomic::Ordering::Relaxed);
+                    let found = apply_chain_notification(&state, &v.removed_chain_block_hashes, &v.accepted_transaction_ids, tip);
+                    if !found.is_empty() {
+                        let state = state.clone();
+                        tokio::spawn(async move { settle_notified_acceptances(&state, found).await });
+                    }
+                }
+                Ok(_) => {}
+                Err(_) => {
+                    // The stream closed (the client was shut down): subscribe on the current one.
+                    sub = None;
+                }
+            },
+            _ = state.acceptance_kick.notified() => {}
+            _ = tokio::time::sleep(std::time::Duration::from_secs(1)) => {}
+        }
+    }
+}
+
+/// After a notified acceptance: the accepting block's own DAA score (the record took the tip's,
+/// at most a block or two above it), and the wallet of a payment registered before its wallet was
+/// known, for its durable `.txout` record.
+async fn settle_notified_acceptances(state: &AppState, found: Vec<([u8; 32], RpcHash, Option<String>)>) {
+    for (txid, block, token) in found {
+        if let Some(c) = state.request_client().await
+            && let Ok(Ok(b)) = tokio::time::timeout(SYNC_RPC_TIMEOUT, c.get_block(block, false)).await
+            && let Some(e) = lock_ok(&state.accepted_txs).get_mut(&txid)
+            && e.0 == block
+        {
+            e.1 = b.header.daa_score;
+        }
+        if token.is_none() {
+            match owner_of_pending(state, txid, std::time::Duration::from_secs(30)).await {
+                Some(t) => record_tx_outcomes(&state.wallet_dir, &t, "landed", &[txid]),
+                None => log::debug!("acceptance: the wallet of a notified payment was not found; its durable record waits for the scan"),
+            }
+        }
     }
 }
 
@@ -15465,7 +15753,8 @@ async fn wallet_history(
     let token = token_from(&headers, state.allow_default_token)?;
     let w = state.get_wallet(&token).await.ok_or_else(|| err(StatusCode::NOT_FOUND, "no wallet loaded"))?;
     let e = w.lock().await;
-    Ok(Json(history_json(state.prefix, &e, query.limit, query.offset)))
+    let accepted = lock_ok(&state.accepted_txs).iter().map(|(t, (b, d, _))| (*t, (*b, *d))).collect::<HashMap<_, _>>();
+    Ok(Json(history_json(state.prefix, &e, query.limit, query.offset, &accepted)))
 }
 
 /// `/api/wallet/history` for one wallet entry (see [`balance_resp`]).
@@ -15475,7 +15764,10 @@ fn row_recipient(h: &kaspa_shielded_core::walletdb::HistoryEntry) -> Option<[u8;
     if several { None } else { h.recipient }
 }
 
-fn history_json(prefix: Prefix, e: &WalletEntry, limit: Option<usize>, offset: Option<usize>) -> serde_json::Value {
+/// `accepted`: this daemon's payments the chain has accepted (`AppState::accepted_txs`): a pending
+/// outgoing row carries `accepted` (and the block) from the moment the node reports it, before the
+/// scan reaches that block and settles the row.
+fn history_json(prefix: Prefix, e: &WalletEntry, limit: Option<usize>, offset: Option<usize>, accepted: &HashMap<[u8; 32], (RpcHash, u64)>) -> serde_json::Value {
     let history_page = limit.unwrap_or(500).clamp(1, 5_000);
     let offset = offset.unwrap_or(0);
     let rows: Vec<serde_json::Value> =
@@ -15534,11 +15826,17 @@ fn history_json(prefix: Prefix, e: &WalletEntry, limit: Option<usize>, offset: O
         e.db.pending_spends()
             .iter()
             .map(|p| {
+                let acc = accepted.get(&p.txid);
                 serde_json::json!({
                     "txid": hex(&p.txid),
                     "amountSompi": p.note.value(),
                     "amountZkas": p.note.value() as f64 / SOMPI_PER_ZKAS as f64,
                     "submittedDaa": p.submitted_daa,
+                    // Accepted by a chain block (the payment landed; the scan settles the row when
+                    // it reaches that block).
+                    "accepted": acc.is_some(),
+                    "acceptedBlock": acc.map(|(b, _)| b.to_string()),
+                    "acceptedDaa": acc.map(|(_, d)| *d),
                 })
             })
             .collect();
@@ -20955,6 +21253,8 @@ pub async fn serve(cfg: Config, mut shutdown: tokio::sync::oneshot::Receiver<()>
         accepted_txs: std::sync::Mutex::new(HashMap::new()),
         recent_fill: std::sync::Mutex::new(HashMap::new()),
         unseen_upto: std::sync::Mutex::new(HashMap::new()),
+        acceptance_watch: std::sync::Mutex::new(HashMap::new()),
+        acceptance_kick: tokio::sync::Notify::new(),
         chain_tree_base: std::sync::atomic::AtomicU64::new(0),
         chain_tree_frontier: Mutex::new(None),
         wallet_dir,
@@ -21172,6 +21472,7 @@ pub async fn serve(cfg: Config, mut shutdown: tokio::sync::oneshot::Receiver<()>
     // (see mempool_loop): it must never queue behind block scanning.
     let mempool_task = tokio::spawn(mempool_loop(state.clone()));
     let acceptance_task = tokio::spawn(acceptance_loop(state.clone()));
+    let acceptance_notify_task = tokio::spawn(acceptance_notify_loop(state.clone()));
     // No-op unless --auto-consolidate is set; returns immediately when it is not.
     let consolidate_task = tokio::spawn(consolidate_loop(state.clone()));
     let warm_sweep_task = tokio::spawn(warm_sweep_loop(state.clone()));
@@ -21496,6 +21797,7 @@ pub async fn serve(cfg: Config, mut shutdown: tokio::sync::oneshot::Receiver<()>
     eviction_task.abort();
     mempool_task.abort();
     acceptance_task.abort();
+    acceptance_notify_task.abort();
     tip_task.abort();
     connector_task.abort();
     consolidate_task.abort();
@@ -26899,5 +27201,42 @@ mod reopen_fast_tests {
         let (pages, _) = release_for_memory_warning(None, std::iter::once(&mut db));
         assert_eq!(pages, 0);
         assert!(db.subtree_cache_ready(size), "and still there after the memory warning");
+    }
+}
+
+#[cfg(test)]
+mod acceptance_notify_tests {
+    use super::*;
+    use std::time::Duration;
+
+    /// What the chain notifications are matched against, and how a notification is read.
+    #[test]
+    fn the_acceptance_watch_follows_the_payments_out_and_reads_a_notification() {
+        let (a, b, c) = ([1u8; 32], [2u8; 32], [3u8; 32]);
+        let mut watch: HashMap<[u8; 32], WatchedTx> = HashMap::new();
+        // A submit registers its txid before the wallet lists the spend.
+        watch.insert(c, WatchedTx { token: None, since: std::time::Instant::now() });
+        // An old unlisted registration (a submit whose wallet never recorded it) is dropped.
+        watch.insert([7u8; 32], WatchedTx { token: None, since: std::time::Instant::now() - WATCH_UNLISTED_FOR - Duration::from_secs(1) });
+        // A payment of a wallet: kept with its owner; a payment no longer pending (accepted, settled) leaves.
+        watch.insert(b, WatchedTx { token: Some("w".into()), since: std::time::Instant::now() });
+        let pending: HashMap<[u8; 32], u64> = [(a, 100u64)].into_iter().collect();
+        let owners: HashMap<[u8; 32], String> = [(a, "w".to_string())].into_iter().collect();
+        sync_acceptance_watch(&mut watch, &pending, &owners);
+        let mut keys: Vec<_> = watch.keys().copied().collect();
+        keys.sort();
+        assert_eq!(keys, vec![a, c]);
+        assert_eq!(watch[&a].token.as_deref(), Some("w"));
+        assert!(watch[&c].token.is_none(), "the submit's own registration stays until its wallet lists it");
+
+        let h1 = RpcHash::from_bytes([0x11; 32]);
+        let h2 = RpcHash::from_bytes([0x22; 32]);
+        let n = vec![
+            kaspa_rpc_core::RpcAcceptedTransactionIds { accepting_block_hash: h1, accepted_transaction_ids: vec![RpcHash::from_bytes([9; 32]), RpcHash::from_bytes(c)] },
+            kaspa_rpc_core::RpcAcceptedTransactionIds { accepting_block_hash: h2, accepted_transaction_ids: vec![RpcHash::from_bytes(a), RpcHash::from_bytes(c)] },
+        ];
+        let got = accepted_in_notification(&watch, &n);
+        assert_eq!(got, vec![(c, h1), (a, h2)], "each watched payment once, with the chain block that accepted it; others ignored");
+        assert!(accepted_in_notification(&HashMap::new(), &n).is_empty(), "nothing watched: nothing recorded");
     }
 }

@@ -45,6 +45,7 @@ kaspa-grpc-client.workspace = true
 # definition for), and Apple forbids its calls there.
 sysinfo = { version = "0.31.2", default-features = false, features = ["system"] }
 kaspa-rpc-core.workspace = true
+kaspa-notify.workspace = true
 # The shielded engine: WalletDb (scan/witness/balance), the real Halo 2 payment
 # builder (circuit feature), coinbase-note reconstruction, and message sign/verify.
 kaspa-shielded-core = { workspace = true, features = ["circuit"] }

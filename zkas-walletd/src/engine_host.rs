@@ -230,7 +230,7 @@ pub(crate) fn render(prefix: Prefix, network: &str, address: String, e: &WalletE
     [
         serde_json::to_vec(&resp).unwrap_or_default(),
         serde_json::to_vec(&balance_resp(prefix, e, true)).unwrap_or_default(),
-        serde_json::to_vec(&history_json(prefix, e, Some(5_000), None)).unwrap_or_default(),
+        serde_json::to_vec(&history_json(prefix, e, Some(5_000), None, &HashMap::new())).unwrap_or_default(),
     ]
 }
 
@@ -1223,7 +1223,7 @@ async fn engine_history(State(host): HostState, headers: HeaderMap, Query(query)
     let h = host.lock().unwrap_or_else(|p| p.into_inner());
     let token = engine_token(&h, &headers)?;
     let e = h.entry(&token).ok_or_else(|| err(StatusCode::SERVICE_UNAVAILABLE, "wallet not yet registered in the engine"))?;
-    Ok(Json(history_json(h.prefix, &e, query.limit, query.offset)))
+    Ok(Json(history_json(h.prefix, &e, query.limit, query.offset, &HashMap::new())))
 }
 
 async fn engine_address(State(host): HostState, headers: HeaderMap, Query(query): Query<AddressQuery>) -> Result<Json<AddressResp>, (StatusCode, Json<serde_json::Value>)> {
