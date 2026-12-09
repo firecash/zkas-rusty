@@ -4492,19 +4492,34 @@ fn load_backoff_allows(token: &str) -> bool {
 /// After a load that did not complete: when the node connections do not exist yet, wait for them
 /// (up to `NODE_WAIT_FOR_LOAD`) and say so (`true`: try the load again now). `false` when the node
 /// was connected all along (a real failure, backed off as before) or does not come in time.
-async fn load_waits_for_node(state: &AppState) -> bool {
+///
+/// The same for a node channel that was not usable during the load: replaced while it ran
+/// (`epoch0`, the channel epoch when it began: a resume, a dead connection), or a resume whose
+/// node answer is still awaited (the channel held across a freeze may be dead). Measured on the
+/// shaped phone link: a load started on the thaw failed on the dead channel ("cannot verify a
+/// checkpoint cursor"), then waited 2 s and 4 s of backoff after the new channel was up.
+async fn load_waits_for_node(state: &AppState, epoch0: u64) -> bool {
     let connected = async || state.request_client().await.is_some() && state.sync_client().await.is_some();
-    if connected().await {
+    let usable = async || connected().await && !AWAITING_NODE_AFTER_RESUME.load(std::sync::atomic::Ordering::SeqCst);
+    if !load_failure_was_the_channel(connected().await, AWAITING_NODE_AFTER_RESUME.load(std::sync::atomic::Ordering::SeqCst), channel_epoch() != epoch0) {
         return false;
     }
     let t0 = std::time::Instant::now();
-    while t0.elapsed() < NODE_WAIT_FOR_LOAD {
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        if connected().await {
+    loop {
+        if usable().await {
             return true;
         }
+        if t0.elapsed() >= NODE_WAIT_FOR_LOAD {
+            return false;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
-    false
+}
+
+/// Whether a load that did not complete failed for want of a node channel (retried the moment one
+/// is usable, no backoff) rather than for a reason of its own (backed off).
+fn load_failure_was_the_channel(connected: bool, awaiting_resume_answer: bool, channel_replaced: bool) -> bool {
+    !connected || awaiting_resume_answer || channel_replaced
 }
 
 /// Tokens whose load is waiting for the node connection (see `spawn_load`).
@@ -5709,6 +5724,9 @@ struct WalletEntry {
     files_check_at: Option<std::time::Instant>,
     /// Whether "not checkable yet" was already logged since the last verification.
     files_check_logged: bool,
+    /// Bumped whenever `files_unverified` is set: a tree check asked at an earlier cursor (off the
+    /// critical path, see `read_ahead_unlocked`) clears the flag only if no file page came since.
+    files_gen: u64,
     /// Balance effect of the blocks between the settled cutoff and the tip — value
     /// arriving and owned value being spent, seen by trial-decryption without touching
     /// the append-only tree. This is what makes a payment visible ~1 second after it is
@@ -6432,6 +6450,7 @@ impl WalletEntry {
             files_unverified: true,
             files_check_at: None,
             files_check_logged: false,
+            files_gen: 0,
             preview: Preview::default(),
             mempool: Preview::default(),
             unsettled_nulls: HashSet::new(),
@@ -7182,6 +7201,7 @@ impl WalletEntry {
                             self.boundary_blocks.retain(|blue, _| *blue >= oldest_blue);
                         }
                         self.files_unverified = true;
+                self.files_gen += 1;
                         self.mempool_cache.clear();
                         continue;
                     }
@@ -7846,10 +7866,12 @@ impl WalletEntry {
                 }
                 if advanced {
                     self.files_unverified = true;
+                self.files_gen += 1;
                 }
             }
             if resp.light && advanced {
                 self.files_unverified = true;
+                self.files_gen += 1;
             }
             // A wallet holding no note keeps no leaves. The near-tip warm below is the only other
             // place the base rolls, so a long catch-up of an empty wallet held every leaf since its
@@ -10814,12 +10836,19 @@ impl AppState {
             // and the log said nothing at all — leaving "it just says Opening forever"
             // with no thread to pull. One line here is the difference between a diagnosis
             // and a guess.
+            let epoch0 = channel_epoch();
             let mut loaded = state.get_wallet_internal(&token).await.is_some();
-            // Not connected to the node yet (the first seconds after a start): that is not a failed
-            // load to back off from (2 s, then 4 s, measured on a phone link as most of the wait
-            // after a reopen), it waits for the connection and tries again the moment it is there.
-            if !loaded && lock_ok(load_waiting()).insert(token.clone()) {
-                if load_waits_for_node(&state).await {
+            // Not connected to the node yet (the first seconds after a start), or the channel was
+            // replaced under the load: that is not a failed load to back off from (2 s, then 4 s,
+            // measured on a phone link as most of the wait after a reopen), it waits for the
+            // connection and tries again the moment it is there.
+            if !loaded {
+                if !lock_ok(load_waiting()).insert(token.clone()) {
+                    // Another attempt for this wallet (two status polls raced past the check above)
+                    // is already waiting for the node and retries then: not a failure to back off.
+                    return;
+                }
+                if load_waits_for_node(&state, epoch0).await {
                     loaded = state.get_wallet_internal(&token).await.is_some();
                 }
                 lock_ok(load_waiting()).remove(&token);
@@ -12637,7 +12666,7 @@ fn drop_held_leaves(state: &AppState, token: &str, e: &mut WalletEntry) -> bool 
 ///      anchor, and it used to arrive only with the first page (80 s after a load on a phone);
 ///   2. the node's tree state at the cursor, when the chain-files check is due, on the REQUEST
 ///      connection (the sync connection answers one call at a time, behind the pages) — applied
-///      at once, so the check is done before the catch-up rather than after its first page;
+///      whenever it comes, never waited for here (`spawn_tree_check`);
 ///   3. the page itself, into the shared page cache, where the pass then finds it.
 /// Returns the guard and `false` when the page did not come within `SYNC_RPC_TIMEOUT`: the pass
 /// ends as one whose page timed out (it keeps arriving, and the next pass takes it).
@@ -12648,7 +12677,7 @@ async fn read_ahead_unlocked<'a>(
     w: &'a Wallet,
     e: tokio::sync::MutexGuard<'a, WalletEntry>,
 ) -> (tokio::sync::MutexGuard<'a, WalletEntry>, Ahead) {
-    let e = e;
+    let mut e = e;
     if e.db.poisoned() || e.audit_retire || e.reload_from_checkpoint {
         return (e, Ahead::Ready);
     }
@@ -12657,10 +12686,20 @@ async fn read_ahead_unlocked<'a>(
     // Pages the published files serve are not the node's to wait on (and at a segment start a probe
     // may skip the segment without any page).
     let page = (!req.files).then_some(req);
-    let tree_at = (e.files_unverified && e.files_check_at.is_none_or(|t| t.elapsed() >= FILES_CHECK_EVERY) && e.db.tip_frontier_state().is_some())
-        .then_some(e.low);
+    // The tree check (chain-files rule 3) is asked here and answered OFF the critical path: the pass
+    // does not wait for it. It used to be joined before the page was taken, and on a phone link the
+    // tree-state answer queued behind the page download on the same 60 KB/s: a 60-minute reopen sat
+    // ~20 s without moving until "tree verified", then took the page that had long arrived.
+    if e.files_unverified
+        && e.files_check_at.is_none_or(|t| t.elapsed() >= FILES_CHECK_EVERY)
+        && let Some(mine) = e.db.tip_frontier_state()
+        && let Some(rc) = state.request_client().await
+    {
+        e.files_check_at = Some(std::time::Instant::now());
+        spawn_tree_check(state, client, w, token, rc, e.low, mine, e.files_gen);
+    }
     let want_sink = !e.sink_live;
-    if page.is_none() && tree_at.is_none() && !want_sink {
+    if page.is_none() && !want_sink {
         return (e, Ahead::Ready);
     }
     drop(e);
@@ -12674,33 +12713,21 @@ async fn read_ahead_unlocked<'a>(
         }
         None => None,
     };
-    if want_sink || tree_at.is_some() {
+    if want_sink {
         let rc = state.request_client().await;
         let sink = async {
-            match (&rc, want_sink) {
-                (Some(c), true) => {
+            match &rc {
+                Some(c) => {
                     rpc_count(&NODE_RPC.sink);
                     tokio::time::timeout(std::time::Duration::from_secs(10), c.get_sink_blue_score()).await.ok().and_then(|r| r.ok())
                 }
-                _ => None,
+                None => None,
             }
         };
-        let tree = async {
-            match (&rc, tree_at) {
-                (Some(c), Some(low)) => {
-                    rpc_count(&NODE_RPC.tree_state);
-                    match tokio::time::timeout(SYNC_RPC_TIMEOUT, c.get_shielded_tree_state(Some(low))).await {
-                        Ok(r) => Some((low, r.map_err(|e| e.to_string()))),
-                        Err(_) => None,
-                    }
-                }
-                _ => None,
-            }
-        };
-        // Not past a replacement of the channel they were asked on (see `CHANNEL_EPOCH`).
-        let (sink, tree) = tokio::select! {
-            r = async { tokio::join!(sink, tree) } => r,
-            _ = channel_replaced(epoch0) => (None, None),
+        // Not past a replacement of the channel it was asked on (see `CHANNEL_EPOCH`).
+        let sink = tokio::select! {
+            r = sink => r,
+            _ = channel_replaced(epoch0) => None,
         };
         let mut g = w.lock().await;
         if let Some(s) = sink.filter(|s| *s > 0)
@@ -12710,13 +12737,6 @@ async fn read_ahead_unlocked<'a>(
             // choice (`matured_boundary`, `anchor_in_window`) is the one it would make after a page.
             g.sink_blue = s;
             g.sink_live = true;
-        }
-        if let Some((low, answer)) = tree
-            && g.low == low
-        {
-            g.tree_answer = Some((low, answer));
-            let cache = &state.page_cache;
-            let _ = g.files_tree_check(client, cache, state, token).await;
         }
         drop(g);
     }
@@ -12765,6 +12785,85 @@ async fn read_ahead_unlocked<'a>(
 }
 
 /// What [`read_ahead_unlocked`] leaves the pass to do.
+/// Ask the node's tree at `low` (chain-files rule 3) on the request connection and apply the answer
+/// whenever it comes, without holding up the sync pass (see `read_ahead_unlocked`). `mine` is this
+/// wallet's frontier at `low` and `gen` its `files_gen` when asked.
+///
+/// The answer for the cursor the wallet still stands at goes through `files_tree_check` as before
+/// (a match verifies, a real difference rebuilds or suspects the node). Once the wallet has moved on,
+/// the answer is compared with the frontier it had at `low`: a match clears `files_unverified` if no
+/// file page came since (`gen`); a difference makes the next pass check at its own cursor at once,
+/// where the full handling runs. No answer (timeout, a replaced channel): asked again after
+/// `FILES_CHECK_EVERY`, as before.
+fn spawn_tree_check(state: &Arc<AppState>, client: &GrpcClient, w: &Wallet, token: &str, rc: GrpcClient, low: RpcHash, mine: FrontierState, gen_: u64) {
+    let (state, client, w, token) = (state.clone(), client.clone(), w.clone(), token.to_string());
+    tokio::spawn(async move {
+        rpc_count(&NODE_RPC.tree_state);
+        let Ok(answer) = tokio::time::timeout(SYNC_RPC_TIMEOUT, rc.get_shielded_tree_state(Some(low))).await else { return };
+        let answer = answer.map_err(|e| e.to_string());
+        let mut g = w.lock().await;
+        if !g.files_unverified {
+            return;
+        }
+        if g.low == low {
+            g.tree_answer = Some((low, answer));
+            g.files_check_at = None;
+            let _ = g.files_tree_check(&client, &state.page_cache, &state, &token).await;
+            return;
+        }
+        match answer {
+            Ok(ts) if ts.block_hash == low => {
+                let node = FrontierState { size: ts.size, leaf: (ts.size > 0).then(|| ts.leaf.as_bytes()), ommers: ts.ommers.iter().map(|o| o.as_bytes()).collect() };
+                match tree_check_verdict(&mine, &node, gen_, g.files_gen) {
+                    TreeVerdict::Verified => {
+                        g.files_unverified = false;
+                        g.files_check_logged = false;
+                        log::info!(
+                            "wallet {token_p}: tree verified: equals the node's at block {low} ({} leaves), checked while the scan went on",
+                            node.size,
+                            token_p = log_pseudonym(&token)
+                        );
+                    }
+                    TreeVerdict::VerifiedBelowNewerFiles => {
+                        log::debug!("wallet {}: tree equals the node's at block {low}; file pages read since are checked next", log_pseudonym(&token));
+                    }
+                    TreeVerdict::Differs => {
+                        log::warn!(
+                            "wallet {token_p}: the tree at block {low} ({} leaves) is not the node's ({}); checking at the current cursor now",
+                            mine.size,
+                            node.size,
+                            token_p = log_pseudonym(&token)
+                        );
+                        g.files_check_at = None;
+                    }
+                }
+            }
+            _ => {}
+        }
+    });
+}
+
+/// What a tree answer for an earlier cursor says (see [`spawn_tree_check`]).
+#[derive(Debug, PartialEq, Eq)]
+enum TreeVerdict {
+    /// Equal, and no file page since: the wallet's tree is verified.
+    Verified,
+    /// Equal, but file pages were read since the question: those are checked later.
+    VerifiedBelowNewerFiles,
+    /// Not equal: checked again at once at the current cursor.
+    Differs,
+}
+
+fn tree_check_verdict(mine: &FrontierState, node: &FrontierState, gen_asked: u64, gen_now: u64) -> TreeVerdict {
+    if mine.size != node.size || mine.leaf != node.leaf || mine.ommers != node.ommers {
+        TreeVerdict::Differs
+    } else if gen_asked == gen_now {
+        TreeVerdict::Verified
+    } else {
+        TreeVerdict::VerifiedBelowNewerFiles
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum Ahead {
     /// Go on with the page (read, or for the pass to ask itself).
@@ -26755,6 +26854,29 @@ mod reopen_fast_tests {
         assert_eq!(since_last_checkpoint_request(&format!("{tok}-other")), Duration::MAX, "per wallet");
         assert!(last_checkpoint_request_within(&tok, REQUEST_FLUSH_MIN_INTERVAL), "a repeat is answered at once");
         assert!(!last_checkpoint_request_within(&format!("{tok}-never"), REQUEST_FLUSH_MIN_INTERVAL));
+    }
+
+    /// E4: a load that failed for want of a node channel is retried the moment one is usable, not
+    /// backed off; one that failed on a working channel is backed off as before.
+    #[test]
+    fn a_load_that_failed_for_want_of_a_channel_is_retried_not_backed_off() {
+        assert!(load_failure_was_the_channel(false, false, false), "no channel yet (a cold start)");
+        assert!(load_failure_was_the_channel(true, true, false), "a resume whose node answer is awaited: the held channel may be dead");
+        assert!(load_failure_was_the_channel(true, false, true), "the channel was replaced under the load");
+        assert!(!load_failure_was_the_channel(true, false, false), "a working channel: a failure of its own, backed off");
+    }
+
+    /// E6: a tree answer for an earlier cursor verifies the wallet only if no file page came since,
+    /// and a difference makes the pass check again at its own cursor.
+    #[test]
+    fn a_tree_answer_for_an_earlier_cursor_is_judged_against_the_frontier_of_then() {
+        let mine = FrontierState { size: 10, leaf: Some([1; 32]), ommers: vec![[2; 32]] };
+        assert_eq!(tree_check_verdict(&mine, &mine.clone(), 4, 4), TreeVerdict::Verified);
+        assert_eq!(tree_check_verdict(&mine, &mine.clone(), 4, 5), TreeVerdict::VerifiedBelowNewerFiles);
+        let other = FrontierState { size: 10, leaf: Some([9; 32]), ommers: vec![[2; 32]] };
+        assert_eq!(tree_check_verdict(&mine, &other, 4, 4), TreeVerdict::Differs);
+        let shorter = FrontierState { size: 9, ..mine.clone() };
+        assert_eq!(tree_check_verdict(&mine, &shorter, 4, 4), TreeVerdict::Differs);
     }
 
     /// E9: a memory warning takes the page cache and leaves every wallet's witness cache, so the
