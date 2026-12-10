@@ -15,3 +15,7 @@ rand = "0.10"
 kaspa-shielded-core.workspace = true
 orchard = { package = "zakura-orchard", version = "=2.2.0", default-features = false, features = ["std"] }
 zeroize.workspace = true
+
+[dev-dependencies]
+# The memo-check test seals a note the way walletd's builder does.
+zcash_note_encryption = "0.4"

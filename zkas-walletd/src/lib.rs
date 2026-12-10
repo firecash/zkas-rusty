@@ -54,7 +54,7 @@ pub use engine_host::{EngineConfig, serve_engine};
 
 use axum::{
     Json, Router,
-    extract::{Path as AxumPath, Query, Request, State},
+    extract::{DefaultBodyLimit, Path as AxumPath, Query, Request, State},
     http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header},
     middleware::{Next, from_fn, from_fn_with_state},
     response::{IntoResponse, Response},
@@ -16148,6 +16148,13 @@ async fn wallet_scan_receipt_export(
     })))
 }
 
+/// Largest `POST /api/wallet/scan-receipt` body. A receipt is about 1,200 bytes per note, twice
+/// that as the hex it travels in, and an exporter writes up to 4,096 notes (`RECEIPT_MAX_NOTES`):
+/// about 9.8 MB. axum's 2 MB default refused every receipt past about 850 notes, so a wallet
+/// with many coins could export a receipt no daemon would take. (The edge in front of the hosted
+/// daemon needs the same allowance for this one path.)
+const SCAN_RECEIPT_BODY_MAX: usize = 12 * 1024 * 1024;
+
 /// Adopt a scan receipt into THIS wallet, so it resumes where the exporting daemon
 /// stopped instead of rescanning from its birthday.
 ///
@@ -21602,7 +21609,10 @@ pub async fn serve(cfg: Config, mut shutdown: tokio::sync::oneshot::Receiver<()>
         .route("/api/wallet/settings", post(wallet_settings))
         .route("/api/wallet/rescan", post(wallet_rescan))
         .route("/api/wallet/delete", post(wallet_delete))
-        .route("/api/wallet/scan-receipt", get(wallet_scan_receipt_export).post(wallet_scan_receipt_import))
+        .route(
+            "/api/wallet/scan-receipt",
+            get(wallet_scan_receipt_export).post(wallet_scan_receipt_import).layer(DefaultBodyLimit::max(SCAN_RECEIPT_BODY_MAX)),
+        )
         .route("/api/wallet/send", post(wallet_send))
         .route("/api/wallet/send_many", post(wallet_send_many))
         .route("/api/wallet/consolidate", post(wallet_consolidate))

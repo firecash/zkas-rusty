@@ -10221,6 +10221,7 @@ dependencies = [
  "kaspa-shielded-core",
  "rand 0.10.1",
  "zakura-orchard",
+ "zcash_note_encryption",
  "zeroize",
 ]
 

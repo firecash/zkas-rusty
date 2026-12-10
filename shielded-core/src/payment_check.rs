@@ -72,6 +72,16 @@ pub enum PaymentCheckError {
     /// disclosed note. The commitment can be right while the ciphertext is garbage; such a note
     /// exists on chain but no wallet can ever find it, so the change would be lost.
     ChangeNotDecryptable(usize),
+    /// The payment goes to one of this wallet's own addresses (a consolidation, or one of its
+    /// receive addresses) and does not decrypt under this wallet's key to the disclosed note. The
+    /// whole amount would be on chain and found by nobody.
+    PaymentToSelfNotDecryptable(usize),
+    /// A second note, worth nothing, goes to the recipient. It carries a memo nobody approved, and
+    /// the recipient's wallet may show that memo instead of the payment's.
+    ExtraNoteToRecipient(usize),
+    /// The recipient's note is not the disclosed note encrypted with the agreed memo: the recipient
+    /// would never find the payment, or would read another memo.
+    RecipientNoteMismatch(usize),
 }
 
 impl core::fmt::Display for PaymentCheckError {
@@ -79,6 +89,13 @@ impl core::fmt::Display for PaymentCheckError {
         match self {
             Self::ActionCountMismatch => write!(f, "prover disclosed the wrong number of actions"),
             Self::ChangeNotDecryptable(i) => write!(f, "action {i}: the change note does not decrypt with this wallet's key"),
+            Self::PaymentToSelfNotDecryptable(i) => {
+                write!(f, "action {i}: the payment to this wallet's own address does not decrypt with this wallet's key")
+            }
+            Self::ExtraNoteToRecipient(i) => write!(f, "action {i} sends the recipient a second note the payment does not need"),
+            Self::RecipientNoteMismatch(i) => {
+                write!(f, "action {i}: the recipient's note is not encrypted to them with the agreed memo")
+            }
             Self::CommitmentMismatch(i) => write!(f, "action {i}: the note it creates is not the one disclosed"),
             Self::ValueCommitmentMismatch(i) => write!(f, "action {i}: value commitment does not match the disclosed amounts"),
             Self::ValueImbalance => write!(f, "spends minus outputs does not equal the bundle's value balance"),
@@ -135,6 +152,9 @@ pub fn check_prepared_payment(
     // own money exactly as external change is, and it is held to the same decryptability check
     // (6) under the internal viewing key.
     let mine_internal = fvk.address_at(0u32, Scope::Internal).to_raw_address_bytes();
+    // Whether the recipient is this wallet itself, at any of its addresses: a consolidation pays
+    // address 0, and Receive hands out a new address of the same key each time.
+    let to_scope = own_scope(fvk, to);
 
     let mut spent_total: i128 = 0;
     let mut out_total: i128 = 0;
@@ -167,6 +187,12 @@ pub fn check_prepared_payment(
         // (3) Every created note goes to the recipient, back to us, or nowhere.
         if d.out_recipient == *to && d.out_value == amount {
             paid_recipient += 1;
+        } else if d.out_recipient == *to && d.out_value == 0 && amount != 0 && to_scope.is_none() {
+            // (3b) ...and nothing else goes to the recipient. A note worth nothing may go anywhere
+            // (padding), but padding goes to random addresses, never to the recipient: a second
+            // note there only carries a memo nobody approved, which the recipient may read as the
+            // payment's. (Paying this wallet itself, a zero note to it is padding of its own.)
+            return Err(PaymentCheckError::ExtraNoteToRecipient(i));
         } else if d.out_recipient != mine && d.out_recipient != mine_internal && d.out_value != 0 {
             return Err(PaymentCheckError::UnexpectedRecipient(i));
         }
@@ -203,24 +229,109 @@ pub fn check_prepared_payment(
     if paid_recipient > 1 {
         return Err(PaymentCheckError::RecipientPaidTwice { times: paid_recipient });
     }
-    // (6) Every non-zero change note decrypts, under this wallet's own viewing key, to exactly the
-    // disclosed value. Checks (1)-(2) pin the commitment and the amounts but say nothing about the
-    // ciphertext the sighash signs over, so a malicious prover could otherwise burn the change.
-    let received = crate::wallet::scan::scan_bundle(&fvk.to_ivk(Scope::External), wire);
-    let received_internal = if disclosure.iter().any(|d| d.out_recipient == mine_internal && d.out_value != 0) {
-        crate::wallet::scan::scan_bundle(&fvk.to_ivk(Scope::Internal), wire)
-    } else {
-        Vec::new()
-    };
-    for (i, d) in disclosure.iter().enumerate() {
-        let own = d.out_recipient == mine || d.out_recipient == mine_internal;
-        if own && d.out_value != 0 && !(d.out_recipient == *to && d.out_value == amount) {
-            let pool = if d.out_recipient == mine_internal { &received_internal } else { &received };
-            let found = pool.iter().any(|r| r.action_index == i && r.note.value().inner() == d.out_value);
-            if !found {
-                return Err(PaymentCheckError::ChangeNotDecryptable(i));
-            }
+    // (6) Every non-zero note this wallet pays ITSELF decrypts, under its own viewing key, to
+    // exactly the disclosed value: change, and the payment too when it goes to one of this
+    // wallet's own addresses (a consolidation, which carries nearly the whole balance, or a move
+    // to one of its receive addresses). Checks (1)-(2) pin the commitment and the amounts but say
+    // nothing about the ciphertext the sighash signs over, so a malicious prover could otherwise
+    // put those notes on chain where no wallet finds them, and hold them to ransom.
+    let scope = |d: &ActionDisclosure| -> Option<Scope> {
+        if d.out_value == 0 {
+            None
+        } else if d.out_recipient == mine {
+            Some(Scope::External)
+        } else if d.out_recipient == mine_internal {
+            Some(Scope::Internal)
+        } else if d.out_recipient == *to {
+            to_scope
+        } else {
+            None
         }
+    };
+    let decrypts = own_notes_decrypt(fvk, wire, disclosure, |_, d| scope(d));
+    for (i, d) in disclosure.iter().enumerate() {
+        if scope(d).is_some() && !decrypts(i) {
+            return Err(if d.out_recipient == *to && d.out_value == amount {
+                PaymentCheckError::PaymentToSelfNotDecryptable(i)
+            } else {
+                PaymentCheckError::ChangeNotDecryptable(i)
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Which of this wallet's scopes `raw` is an address of, at any diversifier index; `None` for
+/// anyone else's address (or bytes that are no address).
+fn own_scope(fvk: &FullViewingKey, raw: &[u8; 43]) -> Option<Scope> {
+    let addr = Option::<Address>::from(Address::from_raw_address_bytes(raw))?;
+    [Scope::External, Scope::Internal].into_iter().find(|s| fvk.to_ivk(*s).diversifier_index(&addr).is_some())
+}
+
+/// Trial-decrypt `wire` under each of this wallet's scopes that `scope_of` names for some action,
+/// and answer, per action, whether it decrypted under its scope to exactly the disclosed value.
+fn own_notes_decrypt<'a>(
+    fvk: &FullViewingKey,
+    wire: &ShieldedBundle,
+    disclosure: &'a [ActionDisclosure],
+    scope_of: impl Fn(usize, &ActionDisclosure) -> Option<Scope>,
+) -> impl Fn(usize) -> bool + 'a {
+    let wanted: Vec<Option<Scope>> = disclosure.iter().enumerate().map(|(i, d)| scope_of(i, d)).collect();
+    let scan = |s: Scope| {
+        if wanted.contains(&Some(s)) { crate::wallet::scan::scan_bundle(&fvk.to_ivk(s), wire) } else { Vec::new() }
+    };
+    let (external, internal) = (scan(Scope::External), scan(Scope::Internal));
+    move |i: usize| {
+        let pool = match wanted.get(i).copied().flatten() {
+            Some(Scope::External) => &external,
+            Some(Scope::Internal) => &internal,
+            None => return false,
+        };
+        pool.iter().any(|r| r.action_index == i && r.note.value().inner() == disclosure[i].out_value)
+    }
+}
+
+/// [`check_prepared_payment`], and the payment's own note is the one its recipient will find:
+/// the disclosed note, encrypted to the recipient with `memo` (the 512 bytes the payment was
+/// asked to carry: the memo text's bytes, zero-padded; no memo is all zeros, as walletd writes it).
+///
+/// Without this a prover can pass every other check and still write any ciphertext into the
+/// recipient's output: the recipient never finds the payment (the amount is gone, and only the
+/// prover knows the note), or reads a memo the user never wrote, which matters wherever a memo
+/// routes a deposit. The note's encryption is deterministic from its own seed (ZIP 212), so the
+/// device rebuilds it exactly, without any key of the recipient's.
+///
+/// A payment of 0 (a vote carrier's first chunk) carries what the vote puts there and is not
+/// re-encrypted.
+pub fn check_prepared_payment_with_memo(
+    wire: &ShieldedBundle,
+    disclosure: &[ActionDisclosure],
+    fvk: &FullViewingKey,
+    to: &[u8; 43],
+    amount: u64,
+    fee: u64,
+    memo: &[u8; 512],
+) -> Result<(), PaymentCheckError> {
+    use orchard::note::{RandomSeed, Rho};
+    use orchard::note_encryption::{OrchardDomain, OrchardNoteEncryption};
+    use zcash_note_encryption::Domain;
+
+    check_prepared_payment(wire, disclosure, fvk, to, amount, fee)?;
+    if amount == 0 {
+        return Ok(());
+    }
+    let i = disclosure.iter().position(|d| d.out_recipient == *to && d.out_value == amount).ok_or(PaymentCheckError::RecipientNotPaid)?;
+    let (act, d) = (&wire.actions[i], &disclosure[i]);
+    let rho = Option::<Rho>::from(Rho::from_bytes(&act.nullifier)).ok_or(PaymentCheckError::Malformed(i))?;
+    let rseed = Option::<RandomSeed>::from(RandomSeed::from_bytes(d.out_rseed, &rho)).ok_or(PaymentCheckError::Malformed(i))?;
+    let recipient = Option::<Address>::from(Address::from_raw_address_bytes(&d.out_recipient)).ok_or(PaymentCheckError::Malformed(i))?;
+    let note = Option::<Note>::from(Note::from_parts(recipient, NoteValue::from_raw(d.out_value), rho, rseed, orchard::note::NoteVersion::V2))
+        .ok_or(PaymentCheckError::Malformed(i))?;
+    // The outgoing key only shapes `out_ciphertext` (the sender's own copy); `epk` and the
+    // recipient's ciphertext follow from the note and the memo alone.
+    let enc = OrchardNoteEncryption::new(None, note, *memo);
+    if OrchardDomain::epk_bytes(enc.epk()).0 != act.ephemeral_key || enc.encrypt_note_plaintext().as_ref() != act.enc_ciphertext.as_ref() {
+        return Err(PaymentCheckError::RecipientNoteMismatch(i));
     }
     Ok(())
 }
@@ -246,7 +357,9 @@ pub fn check_prepared_multi(wire: &ShieldedBundle, disclosure: &[ActionDisclosur
     let mine = fvk.address_at(0u32, Scope::External).to_raw_address_bytes();
     let mine_internal = fvk.address_at(0u32, Scope::Internal).to_raw_address_bytes();
     let mut unpaid: Vec<([u8; 43], u64)> = payees.to_vec();
-    let mut change: Vec<usize> = Vec::new();
+    // Notes this wallet pays itself, with the scope that must decrypt them: change, and any
+    // approved payee that is one of this wallet's own addresses.
+    let mut own: Vec<(usize, Scope)> = Vec::new();
     let mut spent_total: i128 = 0;
     let mut out_total: i128 = 0;
 
@@ -267,9 +380,14 @@ pub fn check_prepared_multi(wire: &ShieldedBundle, disclosure: &[ActionDisclosur
         // Where it goes: an approved payee (once each), back to this wallet, or nowhere.
         if let Some(k) = unpaid.iter().position(|(a, v)| *a == d.out_recipient && *v == d.out_value) {
             unpaid.swap_remove(k);
+            if d.out_value != 0 {
+                if let Some(s) = own_scope(fvk, &d.out_recipient) {
+                    own.push((i, s));
+                }
+            }
         } else if d.out_value == 0 {
         } else if d.out_recipient == mine || d.out_recipient == mine_internal {
-            change.push(i);
+            own.push((i, if d.out_recipient == mine_internal { Scope::Internal } else { Scope::External }));
         } else {
             return Err(PaymentCheckError::UnexpectedRecipient(i));
         }
@@ -286,15 +404,13 @@ pub fn check_prepared_multi(wire: &ShieldedBundle, disclosure: &[ActionDisclosur
     if !unpaid.is_empty() {
         return Err(PaymentCheckError::RecipientNotPaid);
     }
-    // Change must decrypt under this wallet's own key, as for a payment.
-    if !change.is_empty() {
-        let received = crate::wallet::scan::scan_bundle(&fvk.to_ivk(Scope::External), wire);
-        let received_internal = crate::wallet::scan::scan_bundle(&fvk.to_ivk(Scope::Internal), wire);
-        for i in change {
-            let d = &disclosure[i];
-            let pool = if d.out_recipient == mine_internal { &received_internal } else { &received };
-            if !pool.iter().any(|r| r.action_index == i && r.note.value().inner() == d.out_value) {
-                return Err(PaymentCheckError::ChangeNotDecryptable(i));
+    // What this wallet pays itself must decrypt under its own key, as for a payment.
+    if !own.is_empty() {
+        let decrypts = own_notes_decrypt(fvk, wire, disclosure, |i, _| own.iter().find(|(j, _)| *j == i).map(|(_, s)| *s));
+        for &(i, _) in &own {
+            if !decrypts(i) {
+                let to_change = disclosure[i].out_recipient == mine || disclosure[i].out_recipient == mine_internal;
+                return Err(if to_change { PaymentCheckError::ChangeNotDecryptable(i) } else { PaymentCheckError::PaymentToSelfNotDecryptable(i) });
             }
         }
     }
@@ -491,6 +607,99 @@ mod tests {
         let (b, mut d) = bundle(vec![action([9; 32], 1_100, 1_000, to)], 100);
         d.clear();
         assert_eq!(check_prepared_payment(&b, &d, &fvk, &to, 1_000, 100), Err(PaymentCheckError::ActionCountMismatch));
+    }
+
+    /// [`action`] as a wallet would read it: a valid `rk` (an identity `rk` makes the action
+    /// unreadable before any decryption), and the output encrypted to its recipient with `memo` as
+    /// walletd's builder does it, or, with `None`, a ciphertext of zeros that nobody decrypts.
+    fn sealed_action(nullifier: [u8; 32], spend_value: u64, out_value: u64, to: [u8; 43], memo: Option<[u8; 512]>) -> (ActionWire, ActionDisclosure) {
+        use orchard::note_encryption::{OrchardDomain, OrchardNoteEncryption};
+        use zcash_note_encryption::Domain;
+        let (mut act, d) = action(nullifier, spend_value, out_value, to);
+        act.rk.copy_from_slice(&fvk_for([5; 32]).to_bytes()[..32]); // a spend validating key: a valid point
+        let Some(memo) = memo else { return (act, d) };
+        let rho = Option::<Rho>::from(Rho::from_bytes(&nullifier)).unwrap();
+        let rseed = Option::<RandomSeed>::from(RandomSeed::from_bytes(d.out_rseed, &rho)).unwrap();
+        let recipient = Option::<Address>::from(Address::from_raw_address_bytes(&to)).unwrap();
+        let note = Option::<Note>::from(Note::from_parts(recipient, NoteValue::from_raw(out_value), rho, rseed, orchard::note::NoteVersion::V2)).unwrap();
+        let enc = OrchardNoteEncryption::new(None, note, memo);
+        act.ephemeral_key = OrchardDomain::epk_bytes(enc.epk()).0;
+        act.enc_ciphertext.copy_from_slice(enc.encrypt_note_plaintext().as_ref());
+        (act, d)
+    }
+
+    fn memo_of(text: &str) -> [u8; 512] {
+        let mut m = [0u8; 512];
+        m[..text.len()].copy_from_slice(text.as_bytes());
+        m
+    }
+
+    /// A consolidation pays the wallet's own address 0 nearly its whole balance. That note used to
+    /// be exempt from the decryption check (it was "the payment", not change), so a prover could
+    /// write garbage into it and the device signed: every coin merged, then found by nobody.
+    #[test]
+    fn a_payment_to_this_wallet_itself_must_decrypt_for_it() {
+        let fvk = fvk_for([1; 32]);
+        let mine = fvk.address_at(0u32, Scope::External).to_raw_address_bytes();
+        let (b, d) = bundle(vec![sealed_action([9; 32], 5_000, 4_900, mine, None)], 100);
+        assert_eq!(check_prepared_payment(&b, &d, &fvk, &mine, 4_900, 100), Err(PaymentCheckError::PaymentToSelfNotDecryptable(0)));
+        let (b, d) = bundle(vec![sealed_action([9; 32], 5_000, 4_900, mine, Some([0; 512]))], 100);
+        assert_eq!(check_prepared_payment(&b, &d, &fvk, &mine, 4_900, 100), Ok(()));
+        // The same for one of the addresses Receive hands out (any index of the same key).
+        let far = fvk.address_at(6_501_211_423_170_836_209u64, Scope::External).to_raw_address_bytes();
+        let (b, d) = bundle(vec![sealed_action([9; 32], 5_000, 4_900, far, None)], 100);
+        assert_eq!(check_prepared_payment(&b, &d, &fvk, &far, 4_900, 100), Err(PaymentCheckError::PaymentToSelfNotDecryptable(0)));
+        let (b, d) = bundle(vec![sealed_action([9; 32], 5_000, 4_900, far, Some(memo_of("to myself")))], 100);
+        assert_eq!(check_prepared_payment(&b, &d, &fvk, &far, 4_900, 100), Ok(()));
+        // ...and in the several-payee check, where a payee can be this wallet too.
+        let (b, d) = bundle(vec![sealed_action([9; 32], 5_000, 5_000, far, None)], 0);
+        assert_eq!(check_prepared_multi(&b, &d, &fvk, &[(far, 5_000)], 0), Err(PaymentCheckError::PaymentToSelfNotDecryptable(0)));
+        let (b, d) = bundle(vec![sealed_action([9; 32], 5_000, 5_000, far, Some([0; 512]))], 0);
+        assert_eq!(check_prepared_multi(&b, &d, &fvk, &[(far, 5_000)], 0), Ok(()));
+    }
+
+    /// Padding notes (worth nothing) may go anywhere, but never a second note to the recipient: it
+    /// would carry a memo nobody approved, read by the recipient as the payment's.
+    #[test]
+    fn a_second_note_to_the_recipient_is_refused() {
+        let fvk = fvk_for([1; 32]);
+        let to = fvk_for([2; 32]).address_at(0u32, Scope::External).to_raw_address_bytes();
+        let stranger = fvk_for([3; 32]).address_at(0u32, Scope::External).to_raw_address_bytes();
+        let (b, d) = bundle(vec![action([9; 32], 1_100, 1_000, to), action([8; 32], 0, 0, stranger)], 100);
+        assert_eq!(check_prepared_payment(&b, &d, &fvk, &to, 1_000, 100), Ok(()));
+        let (b, d) = bundle(vec![action([9; 32], 1_100, 1_000, to), action([8; 32], 0, 0, to)], 100);
+        assert_eq!(check_prepared_payment(&b, &d, &fvk, &to, 1_000, 100), Err(PaymentCheckError::ExtraNoteToRecipient(1)));
+        // A payment of 0 (a vote carrier) is not that case.
+        let (b, d) = bundle(vec![action([9; 32], 100, 0, to), action([8; 32], 0, 0, to)], 100);
+        assert_eq!(check_prepared_payment(&b, &d, &fvk, &to, 0, 100), Err(PaymentCheckError::RecipientPaidTwice { times: 2 }));
+    }
+
+    /// The recipient's note must be the disclosed note encrypted with the memo the user wrote. The
+    /// commitment and amounts can all be right while the ciphertext is garbage (the recipient never
+    /// finds the payment) or carries another memo.
+    #[test]
+    fn the_recipients_note_carries_the_agreed_memo_and_decrypts_for_them() {
+        let fvk = fvk_for([1; 32]);
+        let to_key = fvk_for([2; 32]);
+        let to = to_key.address_at(0u32, Scope::External).to_raw_address_bytes();
+        let memo = memo_of("invoice 7");
+        let (b, d) = bundle(vec![sealed_action([9; 32], 1_100, 1_000, to, Some(memo))], 100);
+        assert_eq!(check_prepared_payment_with_memo(&b, &d, &fvk, &to, 1_000, 100, &memo), Ok(()));
+        // The recipient does find it, with that memo.
+        let found = crate::wallet::scan::scan_bundle(&to_key.to_ivk(Scope::External), &b);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].memo, b"invoice 7".to_vec());
+        // Another memo, no memo, or a ciphertext that is not the note's: refused.
+        assert_eq!(check_prepared_payment_with_memo(&b, &d, &fvk, &to, 1_000, 100, &memo_of("invoice 8")), Err(PaymentCheckError::RecipientNoteMismatch(0)));
+        assert_eq!(check_prepared_payment_with_memo(&b, &d, &fvk, &to, 1_000, 100, &[0; 512]), Err(PaymentCheckError::RecipientNoteMismatch(0)));
+        let (garbled, gd) = bundle(vec![sealed_action([9; 32], 1_100, 1_000, to, None)], 100);
+        assert_eq!(check_prepared_payment(&garbled, &gd, &fvk, &to, 1_000, 100), Ok(()), "the memo-less check cannot see this");
+        assert_eq!(check_prepared_payment_with_memo(&garbled, &gd, &fvk, &to, 1_000, 100, &memo), Err(PaymentCheckError::RecipientNoteMismatch(0)));
+        let mut other_epk = b.clone();
+        other_epk.actions[0].ephemeral_key[0] ^= 1;
+        assert_eq!(check_prepared_payment_with_memo(&other_epk, &d, &fvk, &to, 1_000, 100, &memo), Err(PaymentCheckError::RecipientNoteMismatch(0)));
+        // Every other check still runs first.
+        assert_eq!(check_prepared_payment_with_memo(&b, &d, &fvk, &to, 1_000, 50, &memo), Err(PaymentCheckError::FeeMismatch { got: 100, want: 50 }));
     }
 
     #[test]

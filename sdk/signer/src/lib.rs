@@ -7,7 +7,7 @@
 use kaspa_shielded_core::{
     bundle::ShieldedBundle,
     message::{FVK_LEN, SignedMessage, fvk_bytes_from_seed, sign_message, sign_spend_auth_from_seed},
-    payment_check::{ActionDisclosure, PaymentCheckError, check_prepared_multi, check_prepared_payment},
+    payment_check::{ActionDisclosure, PaymentCheckError, check_prepared_multi, check_prepared_payment, check_prepared_payment_with_memo},
     verify::sighash,
     vote::{BallotError, Poll, PollError, SALT_LEN, ballot_sighash_with},
     wallet::address_bytes_from_seed,
@@ -231,10 +231,37 @@ impl SoftwareSigner {
 
     /// Verify user intent and authorize a prepared payment. `expected_network`
     /// comes from trusted application configuration, never from the prover.
+    ///
+    /// This does not check the recipient's ciphertext, which needs the memo: prefer
+    /// [`Self::verify_and_sign_with_memo`], which also refuses a payment its recipient would
+    /// never find or would read with another memo.
     pub fn verify_and_sign(
         &self,
         expected_network: &[u8; 32],
         intent: &PaymentIntent,
+        prepared: &PreparedPayment,
+    ) -> Result<Vec<DeviceSignature>, SignerError> {
+        self.verify_and_sign_inner(expected_network, intent, None, prepared)
+    }
+
+    /// [`Self::verify_and_sign`], and the recipient's note must be the disclosed note encrypted
+    /// to them with `memo`: the 512 bytes the payment was asked to carry (the memo text's bytes,
+    /// zero-padded; no memo is all zeros). See `check_prepared_payment_with_memo`.
+    pub fn verify_and_sign_with_memo(
+        &self,
+        expected_network: &[u8; 32],
+        intent: &PaymentIntent,
+        memo: &[u8; 512],
+        prepared: &PreparedPayment,
+    ) -> Result<Vec<DeviceSignature>, SignerError> {
+        self.verify_and_sign_inner(expected_network, intent, Some(memo), prepared)
+    }
+
+    fn verify_and_sign_inner(
+        &self,
+        expected_network: &[u8; 32],
+        intent: &PaymentIntent,
+        memo: Option<&[u8; 512]>,
         prepared: &PreparedPayment,
     ) -> Result<Vec<DeviceSignature>, SignerError> {
         if prepared.version != PreparedPayment::VERSION {
@@ -269,8 +296,11 @@ impl SoftwareSigner {
         }
 
         let fvk = FullViewingKey::from_bytes(&self.full_viewing_key()).ok_or(SignerError::InvalidViewingKey)?;
-        check_prepared_payment(&prepared.bundle, &prepared.disclosure, &fvk, &intent.recipient, intent.amount, fee)
-            .map_err(SignerError::PaymentRejected)?;
+        match memo {
+            Some(memo) => check_prepared_payment_with_memo(&prepared.bundle, &prepared.disclosure, &fvk, &intent.recipient, intent.amount, fee, memo),
+            None => check_prepared_payment(&prepared.bundle, &prepared.disclosure, &fvk, &intent.recipient, intent.amount, fee),
+        }
+        .map_err(SignerError::PaymentRejected)?;
 
         let action_count = prepared.bundle.actions.len();
         let mut seen = vec![false; action_count];
@@ -475,6 +505,68 @@ mod tests {
         match signer.verify_and_sign(&[1; 32], &approved, &prepared(100, claimed)) {
             Err(SignerError::FeeAboveApprovedMaximum { fee: 100, max_fee: 50 }) => {}
             other => panic!("expected fee refusal, got {other:?}"),
+        }
+    }
+
+    /// One action paying `to` `amount` out of a spent note worth `amount + fee`, its output
+    /// encrypted with `memo` exactly as walletd's builder writes it, or left as zeros.
+    fn paying(to: [u8; 43], amount: u64, fee: u64, memo: Option<[u8; 512]>) -> (ShieldedBundle, Vec<ActionDisclosure>) {
+        use kaspa_shielded_core::bundle::ActionWire;
+        use orchard::{
+            Address, Note,
+            note::{ExtractedNoteCommitment, RandomSeed, Rho},
+            note_encryption::{OrchardDomain, OrchardNoteEncryption},
+            value::{NoteValue, ValueCommitTrapdoor, ValueCommitment},
+        };
+        use zcash_note_encryption::Domain;
+        let nullifier = [9u8; 32];
+        let rho = Option::<Rho>::from(Rho::from_bytes(&nullifier)).unwrap();
+        let rseed = Option::<RandomSeed>::from(RandomSeed::from_bytes([7; 32], &rho)).unwrap();
+        let recipient = Option::<Address>::from(Address::from_raw_address_bytes(&to)).unwrap();
+        let note = Option::<Note>::from(Note::from_parts(recipient, NoteValue::from_raw(amount), rho, rseed, orchard::note::NoteVersion::V2)).unwrap();
+        let rcv = Option::<ValueCommitTrapdoor>::from(ValueCommitTrapdoor::from_bytes([3; 32])).unwrap();
+        let mut act = ActionWire {
+            nullifier,
+            rk: [0; 32],
+            cmx: ExtractedNoteCommitment::from(note.commitment()).to_bytes(),
+            cv_net: ValueCommitment::derive(NoteValue::from_raw(amount + fee) - NoteValue::from_raw(amount), rcv).to_bytes(),
+            ephemeral_key: [0; 32],
+            enc_ciphertext: [0; 580],
+            out_ciphertext: [0; 80],
+            spend_auth_sig: [0; 64],
+        };
+        if let Some(memo) = memo {
+            let enc = OrchardNoteEncryption::new(None, note, memo);
+            act.ephemeral_key = OrchardDomain::epk_bytes(enc.epk()).0;
+            act.enc_ciphertext.copy_from_slice(enc.encrypt_note_plaintext().as_ref());
+        }
+        let bundle = ShieldedBundle { actions: vec![act], flags: 3, value_balance: fee as i64, anchor: [0; 32], proof: vec![], binding_sig: [0; 64], burn: None, anchor_block: None };
+        let disclosure = vec![ActionDisclosure { spend_value: amount + fee, out_value: amount, out_recipient: to, out_rseed: [7; 32], rcv: [3; 32] }];
+        (bundle, disclosure)
+    }
+
+    #[test]
+    fn the_memo_check_holds_the_recipients_note_to_the_memo_the_user_wrote() {
+        let signer = SoftwareSigner::new([7; 32]).unwrap();
+        let to = SoftwareSigner::new([8; 32]).unwrap().address_bytes();
+        let approved = PaymentIntent { recipient: to, amount: 1_000, max_fee: 50 };
+        let claimed = ClaimedIntent { recipient: to, amount: 1_000, fee: 30 };
+        let mut memo = [0u8; 512];
+        memo[..9].copy_from_slice(b"invoice 7");
+        let envelope = |(bundle, disclosure): (ShieldedBundle, Vec<ActionDisclosure>)| PreparedPayment { bundle, disclosure, ..prepared(30, claimed) };
+
+        let honest = envelope(paying(to, 1_000, 30, Some(memo)));
+        assert!(signer.verify_and_sign_with_memo(&[1; 32], &approved, &memo, &honest).is_ok());
+        match signer.verify_and_sign_with_memo(&[1; 32], &approved, &[0; 512], &honest) {
+            Err(SignerError::PaymentRejected(PaymentCheckError::RecipientNoteMismatch(0))) => {}
+            other => panic!("another memo must be refused, got {other:?}"),
+        }
+        // A recipient note nobody can decrypt passes the memo-less check and only this one.
+        let garbled = envelope(paying(to, 1_000, 30, None));
+        assert!(signer.verify_and_sign(&[1; 32], &approved, &garbled).is_ok());
+        match signer.verify_and_sign_with_memo(&[1; 32], &approved, &memo, &garbled) {
+            Err(SignerError::PaymentRejected(PaymentCheckError::RecipientNoteMismatch(0))) => {}
+            other => panic!("an undecryptable recipient note must be refused, got {other:?}"),
         }
     }
 
