@@ -2507,6 +2507,50 @@ pub mod build {
             ));
         }
 
+        /// What walletd's builder writes is what the device rebuilds. The payment-check unit tests
+        /// seal their notes with the same code the check uses, so only a real bundle shows the two
+        /// agree: a payment with a memo passes the memo check (with or without the sender's own
+        /// copy) and fails with any other memo, and a payment to the wallet itself (a consolidation
+        /// to address 0, a move to one of its receive addresses) passes the self-payment check.
+        #[test]
+        fn the_builders_payments_pass_the_device_checks_with_a_memo_and_to_the_wallet_itself() {
+            use crate::payment_check::check_prepared_payment_with_memo;
+            let keys = ShieldedKeys::from_seed([14u8; 32]).unwrap();
+            let net = [0x66u8; 32];
+            let ctx = b"zkas-memo-check";
+            let rho = Option::<Rho>::from(Rho::from_bytes(&canon(9))).unwrap();
+            let rseed = Option::<RandomSeed>::from(RandomSeed::from_bytes(canon(10), &rho)).unwrap();
+            let note = Option::<Note>::from(Note::from_parts(keys.address(), NoteValue::from_raw(10_000), rho, rseed, orchard::note::NoteVersion::V2)).unwrap();
+            let auth_path: [MerkleHashOrchard; 32] =
+                core::array::from_fn(|i| <MerkleHashOrchard as Hashable>::empty_root(Level::from(i as u8)));
+            let path = MerklePath::from_parts(0, auth_path);
+            let mut memo = [0u8; 512];
+            memo[..9].copy_from_slice(b"invoice 7");
+
+            let other = ShieldedKeys::from_seed([15u8; 32]).unwrap().address().to_raw_address_bytes();
+            for recoverable in [true, false] {
+                let paid = prepare_payment(&keys.fvk, vec![(note.clone(), path.clone())], other, 6_000, 1_000, &net, ctx, recoverable, memo).unwrap();
+                check_prepared_payment_with_memo(&paid.effects, &paid.disclosure, &keys.fvk, &other, 6_000, 1_000, &memo)
+                    .expect("the builder's payment carries the memo the device rebuilds");
+                assert!(matches!(
+                    check_prepared_payment_with_memo(&paid.effects, &paid.disclosure, &keys.fvk, &other, 6_000, 1_000, &[0u8; 512]),
+                    Err(PaymentCheckError::RecipientNoteMismatch(_))
+                ));
+            }
+
+            let mine = keys.address().to_raw_address_bytes();
+            let merged = prepare_payment(&keys.fvk, vec![(note.clone(), path.clone())], mine, 9_000, 1_000, &net, ctx, true, [0u8; 512]).unwrap();
+            check_prepared_payment(&merged.effects, &merged.disclosure, &keys.fvk, &mine, 9_000, 1_000)
+                .expect("a consolidation decrypts for the wallet");
+            check_prepared_payment_with_memo(&merged.effects, &merged.disclosure, &keys.fvk, &mine, 9_000, 1_000, &[0u8; 512])
+                .expect("a consolidation carries no memo");
+
+            let far = keys.fvk.address_at(6_501_211_423_170_836_209u64, orchard::keys::Scope::External).to_raw_address_bytes();
+            let moved = prepare_payment(&keys.fvk, vec![(note, path)], far, 6_000, 1_000, &net, ctx, true, memo).unwrap();
+            check_prepared_payment_with_memo(&moved.effects, &moved.disclosure, &keys.fvk, &far, 6_000, 1_000, &memo)
+                .expect("a move to one of the wallet's receive addresses decrypts for it, with its memo");
+        }
+
         /// A ballot-box carrier prepared by a wallet service for a device to sign: several
         /// zero-value notes whose memos carry a message, change back to the wallet. The device's
         /// ordinary payment check passes it as "0 to the first chunk's address" with the fee it
